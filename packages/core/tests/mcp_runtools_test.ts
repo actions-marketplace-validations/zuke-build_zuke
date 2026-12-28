@@ -13,28 +13,35 @@
  * @module
  */
 
-import { assertEquals, assertStringIncludes } from "./_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "../../../tests/_assert.ts";
 import { Build, discoverTargets } from "../src/build.ts";
 import { target, type TargetBuilder } from "../src/target.ts";
 import { execute } from "../src/executor.ts";
 import { externalSignal } from "../src/wait.ts";
 import { McpServer } from "../src/mcp/server.ts";
-import { callRunStateTool, type RunToolDeps } from "../src/mcp/runtools.ts";
+import {
+  callRunStateTool,
+  type RunToolClock,
+  type RunToolDeps,
+  WAIT_MAX_CONCURRENT,
+  type WaitCount,
+} from "../src/mcp/runtools.ts";
 import { acquireLease, RUN_LEASE_PREFIX } from "../src/state/run_lease.ts";
 import { LockConflictError } from "../src/state/lock.ts";
 import type { StateStore } from "../src/state/store.ts";
 import type { RunRecord } from "../src/state/types.ts";
-import { runRecord } from "./_fakes.ts";
-import { withTempStore as withStore } from "./_store.ts";
+import { recorder, runRecord } from "../../../tests/_fakes.ts";
+import { withTempStore as withStore } from "../../../tests/_store.ts";
+import { type ToolReply, toolReply } from "../../../tests/_mcp.ts";
 
 /** A JSON-RPC request with id 1. */
 function req(method: string, params?: unknown): Record<string, unknown> {
   return { jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) };
-}
-
-/** The `{ text, isError }` of a `tools/call` result (no casts). */
-function isRec(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Call a tool through the server and return its text block. */
@@ -42,21 +49,10 @@ async function call(
   server: McpServer,
   name: string,
   args: Record<string, unknown> = {},
-): Promise<{ text: string; isError: boolean }> {
-  const res = await server.handleMessage(
-    req("tools/call", { name, arguments: args }),
+): Promise<ToolReply> {
+  return toolReply(
+    await server.handleMessage(req("tools/call", { name, arguments: args })),
   );
-  if (!isRec(res) || !isRec(res.result)) {
-    throw new Error(`expected a result: ${JSON.stringify(res)}`);
-  }
-  const content = res.result.content;
-  if (
-    !Array.isArray(content) || !isRec(content[0]) ||
-    typeof content[0].text !== "string"
-  ) {
-    throw new Error("not a tool result");
-  }
-  return { text: content[0].text, isError: res.result.isError === true };
 }
 
 /** Execute `root` until it suspends at its gate, returning the run id. */
@@ -88,6 +84,7 @@ function makePipeline(): {
       .waitsFor((s) => s.on(externalSignal("approved")));
     promote = target().dependsOn(this.gate).executes((ctx) => {
       seen.push(ctx.signals.get("approved")?.data ?? null);
+      console.log("promoting");
     });
   }
   const build = new Pipeline();
@@ -100,7 +97,7 @@ async function seedRun(
   store: StateStore,
   id: string,
   rootTarget: string,
-  status: "suspended" | "failed",
+  status: "suspended" | "failed" | "running" | "succeeded",
   createdAt: string,
 ): Promise<string> {
   const record = runRecord({
@@ -119,7 +116,7 @@ async function seedRun(
   return id;
 }
 
-Deno.test("list_runs filters by status, target, and since; an unknown status is refused", async () => {
+test("list_runs filters by status, target, and since; an unknown status is refused", async () => {
   await withStore(async (store) => {
     const { build } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -166,7 +163,7 @@ Deno.test("list_runs filters by status, target, and since; an unknown status is 
   });
 });
 
-Deno.test("show_run returns the full record; a missing runId is a structured error", async () => {
+test("show_run returns the full record; a missing runId is a structured error", async () => {
   await withStore(async (store) => {
     const { build } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -197,13 +194,15 @@ Deno.test("show_run returns the full record; a missing runId is a structured err
   });
 });
 
-Deno.test("signal_run delivers the payload and resumes the run to completion", async () => {
+test("signal_run delivers the payload and resumes the run to completion", async () => {
   await withStore(async (store) => {
     const { build, root, seen } = makePipeline();
+    const log = recorder();
     const server = new McpServer(build, {
       allowRun: true,
       stateStore: store,
       actor: "op",
+      log,
     });
     const runId = await suspend(build, root, store);
 
@@ -223,10 +222,13 @@ Deno.test("signal_run delivers the payload and resumes the run to completion", a
     // …and the durable record settled.
     const loaded = await store.getRun(runId);
     assertEquals(loaded?.record.status, "succeeded");
+    // The resumed body's output went to the server's log, not the result.
+    assertEquals(result.text.includes("promoting"), false);
+    assertEquals(log.text().includes("promoting"), true);
   });
 });
 
-Deno.test("signal_run with no satisfying signal re-suspends and reports it", async () => {
+test("signal_run with no satisfying signal re-suspends and reports it", async () => {
   await withStore(async (store) => {
     const { build, root, seen } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -243,7 +245,7 @@ Deno.test("signal_run with no satisfying signal re-suspends and reports it", asy
   });
 });
 
-Deno.test("a lost resume race is a structured already_resumed, not a crash", async () => {
+test("a lost resume race is a structured already_resumed, not a crash", async () => {
   await withStore(async (store) => {
     const { build, root } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -276,7 +278,7 @@ Deno.test("a lost resume race is a structured already_resumed, not a crash", asy
   });
 });
 
-Deno.test("a lock conflict in the resumed run surfaces as structured lock_conflict", async () => {
+test("a lock conflict in the resumed run surfaces as structured lock_conflict", async () => {
   await withStore(async (store) => {
     const seenHolder = {
       actor: "rival",
@@ -309,7 +311,7 @@ Deno.test("a lock conflict in the resumed run surfaces as structured lock_confli
   });
 });
 
-Deno.test("a failing resumed target is a structured run_failed with the message", async () => {
+test("a failing resumed target is a structured run_failed with the message", async () => {
   await withStore(async (store) => {
     class Failing extends Build {
       gate = target().waitsFor((s) => s.on(externalSignal("approved")));
@@ -334,7 +336,7 @@ Deno.test("a failing resumed target is a structured run_failed with the message"
   });
 });
 
-Deno.test("resume_check re-checks one run, and a sweep covers every authorized run", async () => {
+test("resume_check re-checks one run, and a sweep covers every authorized run", async () => {
   await withStore(async (store) => {
     const { build, root } = makePipeline();
     const server = new McpServer(build, {
@@ -363,7 +365,7 @@ Deno.test("resume_check re-checks one run, and a sweep covers every authorized r
   });
 });
 
-Deno.test("a resume_check failure on one run is reported as structured run_failed", async () => {
+test("a resume_check failure on one run is reported as structured run_failed", async () => {
   await withStore(async (store) => {
     const { build, root } = makePipeline();
     const runId = await suspend(build, root, store);
@@ -379,6 +381,7 @@ Deno.test("a resume_check failure on one run is reported as structured run_faile
         throw "env backend offline";
       },
       authorize: () => null,
+      waits: { active: 0 },
     };
     const result = await callRunStateTool(deps, "resume_check", { runId });
     assertEquals(result?.isError, true);
@@ -392,7 +395,11 @@ Deno.test("a resume_check failure on one run is reported as structured run_faile
 /** Delegates to a real store, but `getRun` fails after the first read. */
 class FlakyStore implements StateStore {
   #reads = 0;
-  constructor(private readonly inner: StateStore) {}
+  private readonly inner: StateStore;
+
+  constructor(inner: StateStore) {
+    this.inner = inner;
+  }
   getRun(id: string): ReturnType<StateStore["getRun"]> {
     this.#reads += 1;
     if (this.#reads > 1) {
@@ -429,7 +436,7 @@ class FlakyStore implements StateStore {
   }
 }
 
-Deno.test("a store fault mid-cancel is a structured run_failed, not a crash", async () => {
+test("a store fault mid-cancel is a structured run_failed, not a crash", async () => {
   await withStore(async (inner) => {
     const { build } = makePipeline();
     await seedRun(
@@ -452,7 +459,61 @@ Deno.test("a store fault mid-cancel is a structured run_failed, not a crash", as
   });
 });
 
-Deno.test("signal_run accepts an explicit null payload and still resumes", async () => {
+test("cancel_run on a run another process is executing says that process runs the cleanup", async () => {
+  await withStore(async (store) => {
+    const { build } = makePipeline();
+    await seedRun(
+      store,
+      "run-live",
+      "promote",
+      "running",
+      "2026-01-01T00:00:00.000Z",
+    );
+    // The process executing the run holds its lease.
+    const lease = await acquireLease(
+      store,
+      RUN_LEASE_PREFIX,
+      "run-live",
+      "owner",
+      () => new Date().toISOString(),
+    );
+    if (lease === null) throw new Error("fixture could not take the lease");
+    try {
+      const server = new McpServer(build, {
+        allowRun: true,
+        stateStore: store,
+      });
+      const body = JSON.parse(
+        (await call(server, "cancel_run", { runId: "run-live" })).text,
+      );
+      assertEquals(body.status, "cancelled");
+      assertStringIncludes(body.note, "Another process is executing this run");
+    } finally {
+      await lease.release();
+    }
+  });
+});
+
+test("cancel_run on a run nobody is executing carries no such note", async () => {
+  await withStore(async (store) => {
+    const { build } = makePipeline();
+    await seedRun(
+      store,
+      "run-parked",
+      "promote",
+      "suspended",
+      "2026-01-01T00:00:00.000Z",
+    );
+    const server = new McpServer(build, { allowRun: true, stateStore: store });
+    const body = JSON.parse(
+      (await call(server, "cancel_run", { runId: "run-parked" })).text,
+    );
+    assertEquals(body.status, "cancelled");
+    assertEquals("note" in body, false);
+  });
+});
+
+test("signal_run accepts an explicit null payload and still resumes", async () => {
   await withStore(async (store) => {
     const { build, root, seen } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -472,7 +533,7 @@ Deno.test("signal_run accepts an explicit null payload and still resumes", async
   });
 });
 
-Deno.test("show_run masks run-held lock tokens", async () => {
+test("show_run masks run-held lock tokens", async () => {
   await withStore(async (store) => {
     const { build } = makePipeline();
     const server = new McpServer(build, { allowRun: true, stateStore: store });
@@ -496,5 +557,359 @@ Deno.test("show_run masks run-held lock tokens", async () => {
     assertEquals(shown.isError, false);
     assertEquals(shown.text.includes("s3cr3t-token"), false);
     assertEquals(JSON.parse(shown.text).locks[0].key, "k");
+  });
+});
+
+test("signal_run keeps the resumed body's output off the console", async () => {
+  await withStore(async (store) => {
+    class Pipeline extends Build {
+      gate = target().waitsFor((s) => s.on(externalSignal("approved")));
+      promote = target().dependsOn(this.gate).executes(() => {
+        console.log("resumed body output");
+      });
+    }
+    const build = new Pipeline();
+    discoverTargets(build);
+    const log = recorder();
+    const server = new McpServer(build, {
+      allowRun: true,
+      stateStore: store,
+      log,
+    });
+    const runId = await suspend(build, build.promote, store);
+    const printed: string[] = [];
+    const original = console.log;
+    console.log = (...data: unknown[]) => void printed.push(data.join(" "));
+    try {
+      const result = await call(server, "signal_run", {
+        runId,
+        signal: "approved",
+      });
+      assertEquals(JSON.parse(result.text).ok, true);
+    } finally {
+      console.log = original;
+    }
+    // Over stdio the console is the protocol channel: the body's line went to
+    // the server's log instead.
+    assertEquals(printed.includes("resumed body output"), false);
+    assertStringIncludes(log.text(), "resumed body output");
+  });
+});
+
+/**
+ * A fake clock: `sleep` records its duration in `slept`, advances `now`, then
+ * calls `onSleep` with how many sleeps there have been so far.
+ */
+function fakeClock(
+  onSleep: (sleeps: number) => Promise<void> = () => Promise.resolve(),
+): {
+  clock: RunToolClock;
+  slept: number[];
+} {
+  let now = 0;
+  const slept: number[] = [];
+  return {
+    slept,
+    clock: {
+      now: () => now,
+      sleep: async (ms) => {
+        slept.push(ms);
+        now += ms;
+        await onSleep(slept.length);
+      },
+    },
+  };
+}
+
+/** Run-tool deps over `store`, allowing everything, on `clock`. */
+function waitDeps(
+  build: Build,
+  store: StateStore,
+  clock: RunToolClock,
+  waits: WaitCount = { active: 0 },
+): RunToolDeps {
+  return {
+    store,
+    build,
+    readEnv: () => undefined,
+    authorize: () => null,
+    clock,
+    waits,
+  };
+}
+
+test("a run: tool whose run suspends says it has not finished, not that it succeeded", async () => {
+  await withStore(async (store, dir) => {
+    const { build } = makePipeline();
+    const server = new McpServer(build, {
+      allowRun: true,
+      stateStore: store,
+      // The run resolves its own store from the environment: the same one.
+      readEnv: (name) => name === "ZUKE_STATE_DIR" ? `${dir}/runs` : undefined,
+    });
+    const result = await call(server, "run:promote");
+    assertEquals(result.isError, false);
+    assertEquals(result.text.includes("succeeded"), false);
+    const runId = /Run (\S+) suspended/.exec(result.text)?.[1] ?? "?";
+    assertEquals((await store.getRun(runId))?.record.status, "suspended");
+    assertStringIncludes(
+      result.text,
+      `⏸ promote has not finished: run ${runId} is suspended`,
+    );
+    assertStringIncludes(result.text, "wait_run");
+  });
+});
+
+test("wait_run waits while a run is suspended and returns once another caller finishes it", async () => {
+  await withStore(async (store) => {
+    const { build, root } = makePipeline();
+    const runId = await suspend(build, root, store);
+    const resumer = waitDeps(build, store, fakeClock().clock);
+    const { clock, slept } = fakeClock(async (sleeps) => {
+      // Elsewhere, after the third poll, the approval arrives.
+      if (sleeps === 3) {
+        await callRunStateTool(resumer, "signal_run", {
+          runId,
+          signal: "approved",
+        });
+      }
+    });
+    const result = await callRunStateTool(
+      waitDeps(build, store, clock),
+      "wait_run",
+      { runId },
+    );
+    assertEquals(result?.isError, false);
+    assertEquals(JSON.parse(result?.text ?? "{}"), {
+      runId,
+      status: "succeeded",
+      finished: true,
+    });
+    assertEquals(slept, [1000, 1000, 1000]);
+  });
+});
+
+test("wait_run holds a bounded number of waits open, and frees a slot when one ends", async () => {
+  await withStore(async (store) => {
+    const { build, root } = makePipeline();
+    const runId = await suspend(build, root, store);
+    const waits: WaitCount = { active: 0 };
+    let open = () => {};
+    const gate = new Promise<void>((done) => (open = done));
+    // Each wait parks in its first sleep until the gate opens.
+    const parked = () =>
+      waitDeps(build, store, fakeClock(() => gate).clock, waits);
+    const held = Array.from(
+      { length: WAIT_MAX_CONCURRENT },
+      () =>
+        callRunStateTool(parked(), "wait_run", { runId, timeoutSeconds: 1 }),
+    );
+    await Promise.resolve();
+    assertEquals(waits.active, WAIT_MAX_CONCURRENT);
+    const refused = await callRunStateTool(parked(), "wait_run", { runId });
+    assertEquals(refused?.isError, true);
+    const body = JSON.parse(refused?.text ?? "{}");
+    assertEquals(body.error, "at_capacity");
+    assertEquals(body.limit, WAIT_MAX_CONCURRENT);
+    assertEquals(waits.active, WAIT_MAX_CONCURRENT);
+    open();
+    for (const result of await Promise.all(held)) {
+      assertEquals(result?.isError, false);
+    }
+    assertEquals(waits.active, 0);
+    // A slot is also given back when the wait throws part-way.
+    const failing = fakeClock(() => Promise.reject(new Error("clock failed")));
+    await assertRejects(() =>
+      callRunStateTool(
+        waitDeps(build, store, failing.clock, waits),
+        "wait_run",
+        { runId },
+      )
+    );
+    assertEquals(waits.active, 0);
+    const again = await callRunStateTool(
+      waitDeps(build, store, fakeClock().clock, waits),
+      "wait_run",
+      { runId, timeoutSeconds: 0 },
+    );
+    assertEquals(again?.isError, false);
+  });
+});
+
+test("wait_run stops waiting, mid-sleep, once the caller is gone", async () => {
+  await withStore(async (store) => {
+    const { build, root } = makePipeline();
+    const runId = await suspend(build, root, store);
+    const caller = new AbortController();
+    const waits: WaitCount = { active: 0 };
+    // The sleep never ends on its own: only the abort can end the wait.
+    const { clock } = fakeClock(() => {
+      caller.abort();
+      return new Promise<void>(() => {});
+    });
+    const result = await callRunStateTool(
+      { ...waitDeps(build, store, clock, waits), signal: caller.signal },
+      "wait_run",
+      { runId, timeoutSeconds: 1800 },
+    );
+    assertEquals(result?.isError, false);
+    assertEquals(JSON.parse(result?.text ?? "{}"), {
+      runId,
+      status: "suspended",
+      finished: false,
+      note: "Stopped waiting while suspended: the caller is gone.",
+    });
+    assertEquals(waits.active, 0);
+  });
+});
+
+test("wait_run gives up at its limit, capped, and says how to keep waiting", async () => {
+  await withStore(async (store) => {
+    const { build, root } = makePipeline();
+    const runId = await suspend(build, root, store);
+    const total = async (args: Record<string, unknown>) => {
+      const { clock, slept } = fakeClock();
+      const result = await callRunStateTool(
+        waitDeps(build, store, clock),
+        "wait_run",
+        { runId, ...args },
+      );
+      return {
+        body: JSON.parse(result?.text ?? "{}"),
+        waited: slept.reduce((a, b) => a + b, 0),
+      };
+    };
+    const byDefault = await total({});
+    assertEquals(byDefault.waited, 45_000);
+    assertEquals(byDefault.body.status, "suspended");
+    assertEquals(byDefault.body.finished, false);
+    assertStringIncludes(
+      byDefault.body.note,
+      "Still suspended after 45 s. Call wait_run again",
+    );
+    assertEquals((await total({ timeoutSeconds: 86_400 })).waited, 1_800_000);
+    // Zero checks once and returns.
+    const once = await total({ timeoutSeconds: 0 });
+    assertEquals(once.waited, 0);
+    assertEquals(once.body.finished, false);
+    for (const bad of [2.5, -1, "60"]) {
+      const refused = await callRunStateTool(
+        waitDeps(build, store, fakeClock().clock),
+        "wait_run",
+        {
+          runId,
+          timeoutSeconds: bad,
+        },
+      );
+      assertEquals(refused?.isError, true, String(bad));
+      assertEquals(JSON.parse(refused?.text ?? "{}"), {
+        error: "invalid_argument",
+        argument: "timeoutSeconds",
+      });
+    }
+  });
+});
+
+test("the server takes a wait_run out of its queue only when it has a store to wait on", async () => {
+  await withStore((store) => {
+    const { build } = makePipeline();
+    const wait = req("tools/call", {
+      name: "wait_run",
+      arguments: { runId: "r" },
+    });
+    assertEquals(
+      new McpServer(build, { stateStore: store }).unqueued(wait),
+      true,
+    );
+    assertEquals(new McpServer(build).unqueued(wait), false);
+    const show = req("tools/call", {
+      name: "show_run",
+      arguments: { runId: "r" },
+    });
+    assertEquals(
+      new McpServer(build, { stateStore: store }).unqueued(show),
+      false,
+    );
+    for (
+      const other of [
+        null,
+        "wait_run",
+        { method: "tools/call" },
+        { method: "tools/call", params: null },
+        req("tools/list"),
+      ]
+    ) {
+      assertEquals(
+        new McpServer(build, { stateStore: store }).unqueued(other),
+        false,
+      );
+    }
+    return Promise.resolve();
+  });
+});
+
+test("a server with no store says a run suspended without pointing to a wait_run it lacks", async () => {
+  await withStore(async (_store, dir) => {
+    const { build } = makePipeline();
+    const server = new McpServer(build, {
+      allowRun: true,
+      readEnv: (name) => name === "ZUKE_STATE_DIR" ? `${dir}/runs` : undefined,
+    });
+    const result = await call(server, "run:promote");
+    assertStringIncludes(result.text, "⏸ promote has not finished");
+    assertEquals(result.text.includes("wait_run"), false);
+    assertEquals(result.text.includes("succeeded"), false);
+  });
+});
+
+test("wait_run returns a finished run at once, and refuses a missing, unknown or audit run", async () => {
+  await withStore(async (store) => {
+    const { build } = makePipeline();
+    await seedRun(
+      store,
+      "run-done",
+      "promote",
+      "failed",
+      "2026-01-01T00:00:00.000Z",
+    );
+    const { clock, slept } = fakeClock();
+    const deps = waitDeps(build, store, clock);
+    const done = await callRunStateTool(deps, "wait_run", {
+      runId: "run-done",
+    });
+    assertEquals(JSON.parse(done?.text ?? "{}"), {
+      runId: "run-done",
+      status: "failed",
+      finished: true,
+    });
+    assertEquals(slept, []);
+    for (
+      const [args, error] of [
+        [{}, "missing_argument"],
+        [{ runId: "nope" }, "no_run"],
+        [{ runId: "MCP-audit" }, "not_readable"],
+      ] as const
+    ) {
+      const refused = await callRunStateTool(deps, "wait_run", args);
+      assertEquals(refused?.isError, true);
+      assertEquals(JSON.parse(refused?.text ?? "{}").error, error);
+    }
+  });
+});
+
+test("wait_run is a read tool: listed and callable without execution enabled", async () => {
+  await withStore(async (store) => {
+    const { build } = makePipeline();
+    await seedRun(
+      store,
+      "run-done",
+      "promote",
+      "succeeded",
+      "2026-01-01T00:00:00.000Z",
+    );
+    const server = new McpServer(build, { stateStore: store });
+    const result = await call(server, "wait_run", { runId: "run-done" });
+    assertEquals(result.isError, false);
+    assertEquals(JSON.parse(result.text).finished, true);
   });
 });

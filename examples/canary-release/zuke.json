@@ -1,3 +1,5 @@
 {
-  "name": "Release"
+  "name": "Release",
+  "build": "build.ts",
+  "runtime": "node"
 }

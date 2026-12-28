@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * Ergonomic process execution built on `Deno.Command`, exposed as the `$`
+ * Ergonomic process execution, exposed as the `$`
  * tagged template.
  *
  * ```ts
@@ -22,20 +22,47 @@
 import type { AbsolutePath, PathLike } from "./path.ts";
 import { ambientSignal } from "./ambient_signal.ts";
 import { ambientEcho } from "./ambient_echo.ts";
+import {
+  ambientOutput,
+  type OutputSink,
+  scopedOutput,
+} from "./ambient_output.ts";
 import { redactLine } from "./ambient_redactor.ts";
+import { type ChildProcess, spawnProcess } from "./process.ts";
+import type { CommandStatus, Signal } from "./signal.ts";
 import { terminateProcess, TERMINATION_GRACE_MS } from "./terminate.ts";
 import {
+  type Captured,
   captureStream,
   checkMaxCapturedBytes,
   DEFAULT_MAX_CAPTURED_BYTES,
-  truncationNotice,
+  drainStream,
+  truncatedText,
 } from "./capture.ts";
+import { WriteSettings } from "./file_settings.ts";
+import { openForWrite, type WritableFile } from "./fs.ts";
+import { messageOf } from "./internal.ts";
+import type { Configure } from "./tooling.ts";
+
+/** What stdout leaves to capture when {@link Command.stdoutToFile} took it. */
+const NOTHING_CAPTURED: Captured = { text: "", truncated: false };
+
+/**
+ * The stdin a child gets when nothing is written to it: none under a sink that
+ * detaches it (an MCP run's, whose stdin carries the client's requests), else
+ * the parent's. The one place `$` and `.spawn()` decide it.
+ */
+function inheritedStdin(sink: OutputSink | undefined): "null" | "inherit" {
+  return sink?.detachStdin === true ? "null" : "inherit";
+}
 
 /**
  * Split an already-written command string into argv with POSIX quoting rules —
  * for input that arrives as one line (a `package.json` script, a Makefile
  * recipe) rather than being constructed with `$`.
  */
+export type { ChildProcess } from "./process.ts";
+export type { CommandStatus, Signal } from "./signal.ts";
 export { ShellArgsError, splitShellArgs } from "./split_args.ts";
 
 /**
@@ -56,19 +83,25 @@ export type Interpolatable =
 export class CommandError extends Error {
   /** The error name. */
   override name = "CommandError";
+  /** The command line that failed (argv joined by spaces). */
+  readonly command: string;
+  /** The process exit code. */
+  readonly code: number;
+  /** Captured stderr, if any. */
+  readonly stderr: string;
   /** Build the error from the failed command line, exit code, and stderr. */
   constructor(
-    /** The command line that failed (argv joined by spaces). */
-    readonly command: string,
-    /** The process exit code. */
-    readonly code: number,
-    /** Captured stderr, if any. */
-    readonly stderr: string,
+    command: string,
+    code: number,
+    stderr: string,
   ) {
     super(
       `Command failed (exit ${code}): ${command}` +
         (stderr ? `\n${stderr.trimEnd()}` : ""),
     );
+    this.command = command;
+    this.code = code;
+    this.stderr = stderr;
   }
 }
 
@@ -80,45 +113,92 @@ export class CommandError extends Error {
 export class CommandTimeoutError extends Error {
   /** The error name. */
   override name = "CommandTimeoutError";
+  /** The command line that timed out (argv joined by spaces). */
+  readonly command: string;
+  /** The elapsed-time budget, in milliseconds, that was exceeded. */
+  readonly timeoutMs: number;
   /** Build the error from the command line and the elapsed-time budget. */
   constructor(
-    /** The command line that timed out (argv joined by spaces). */
-    readonly command: string,
-    /** The elapsed-time budget, in milliseconds, that was exceeded. */
-    readonly timeoutMs: number,
+    command: string,
+    timeoutMs: number,
   ) {
     super(`Command timed out after ${timeoutMs}ms: ${command}`);
+    this.command = command;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * Raised when the file a command's stdout is sent to ({@link
+ * Command.stdoutToFile}) cannot be opened. The command has not run. Its
+ * `cause` is the file system's own error, such as a missing directory, so the
+ * message names the file rather than reading as a tool that was not found.
+ */
+export class StdoutFileError extends Error {
+  /** The error name. */
+  override name = "StdoutFileError";
+  /** The command line that was not run, redirect included. */
+  readonly command: string;
+  /** The file that could not be opened. */
+  readonly path: string;
+  /** Build the error from the command line, the file and why it failed. */
+  constructor(command: string, path: string, cause: unknown) {
+    super(
+      redactLine(
+        `Cannot write the output of ${command}: ${path} could not be ` +
+          `opened (${messageOf(cause)}). The command was not run.`,
+      ),
+      { cause },
+    );
+    this.command = command;
+    this.path = path;
   }
 }
 
 /** The resolved result of a command, available when awaiting a {@link Command}. */
 export class CommandOutput {
+  /** The process exit code. */
+  readonly code: number;
+  /** Captured standard output. */
+  readonly stdout: string;
+  /** Captured standard error. */
+  readonly stderr: string;
+  /**
+   * Whether either captured stream hit the capture cap, in which case it holds
+   * only its tail — the newest bytes — and its beginning is gone. See
+   * {@link Command.maxCapturedBytes}.
+   */
+  readonly truncated: boolean;
+  /** The per-stream capture cap that applied, in bytes. */
+  readonly maxCapturedBytes: number;
   /** Build the output from the process exit code and captured streams. */
   constructor(
-    /** The process exit code. */
-    readonly code: number,
-    /** Captured standard output. */
-    readonly stdout: string,
-    /** Captured standard error. */
-    readonly stderr: string,
-    /**
-     * Whether either captured stream hit the capture cap, in which case it holds
-     * only its tail — the newest bytes — and its beginning is gone. See
-     * {@link Command.maxCapturedBytes}.
-     */
-    readonly truncated: boolean = false,
-    /** The per-stream capture cap that applied, in bytes. */
-    readonly maxCapturedBytes: number = DEFAULT_MAX_CAPTURED_BYTES,
-  ) {}
+    code: number,
+    stdout: string,
+    stderr: string,
+    truncated: boolean = false,
+    maxCapturedBytes: number = DEFAULT_MAX_CAPTURED_BYTES,
+  ) {
+    this.code = code;
+    this.stdout = stdout;
+    this.stderr = stderr;
+    this.truncated = truncated;
+    this.maxCapturedBytes = maxCapturedBytes;
+  }
 
   /**
    * Trimmed stdout, prefixed with a one-line notice when {@link truncated} — so
-   * a caller reading the output cannot mistake a tail for the whole of it.
+   * a caller reading the output cannot mistake a tail for the whole of it. A
+   * truncated capture also loses its first line, which the cap cut part-way
+   * (so output with no newline at all reads as the notice alone); read
+   * {@link stdout} for the raw tail.
    */
   text(): string {
-    const text = this.stdout.trim();
-    if (!this.truncated) return text;
-    return `${truncationNotice(this.maxCapturedBytes)}\n${text}`;
+    return truncatedText(
+      this.stdout,
+      this.truncated,
+      this.maxCapturedBytes,
+    ).trim();
   }
 }
 
@@ -128,17 +208,23 @@ export class CommandOutput {
  * {@link Command}, spawning does not wait for the process to exit; call
  * {@link SpawnedProcess.stop} to terminate it (which is also the default
  * service teardown). Its stdout/stderr are inherited so the process's own
- * output is visible.
+ * output is visible, except while its target runs alongside others: then the
+ * output goes to that target's block, and passes through live once the block
+ * has been printed.
  */
 export class SpawnedProcess {
   /** The child, or `undefined` for a no-op stub (a deep-dry-run echo). */
-  readonly #child?: Deno.ChildProcess;
+  readonly #child?: ChildProcess;
+
+  /** The command line the process was started with (argv joined by spaces). */
+  readonly commandLine: string;
 
   /** Wrap a spawned child process (or none, for a stub) and its command line. */
   constructor(
-    child: Deno.ChildProcess | undefined,
-    readonly commandLine: string,
+    child: ChildProcess | undefined,
+    commandLine: string,
   ) {
+    this.commandLine = commandLine;
     this.#child = child;
   }
 
@@ -148,7 +234,7 @@ export class SpawnedProcess {
   }
 
   /** Resolves when the process exits (immediate success for a dry-run stub). */
-  get status(): Promise<Deno.CommandStatus> {
+  get status(): Promise<CommandStatus> {
     return this.#child?.status ??
       Promise.resolve({ success: true, code: 0, signal: null });
   }
@@ -158,14 +244,19 @@ export class SpawnedProcess {
    * `SIGTERM`); if the process has not exited within `graceMs` (default 5s), it
    * escalates to `SIGKILL` so a process that ignores `SIGTERM` cannot hang
    * teardown. A process that has already exited is treated as stopped. A
-   * dry-run stub (no child) is a no-op.
+   * dry-run stub (no child) is a no-op. Rejects with the reason for a process
+   * that could not be started, where that was not already thrown by `spawn`.
    */
   stop(
-    signal: Deno.Signal = "SIGTERM",
+    signal: Signal = "SIGTERM",
     graceMs: number = TERMINATION_GRACE_MS,
   ): Promise<void> {
     const child = this.#child;
     if (child === undefined) return Promise.resolve(); // stub: nothing to stop.
+    // A child that never started has nothing to stop either, but it does
+    // have a reason, and this is the last place it can be told: on a runtime
+    // that learns of it late, nothing was thrown when it was spawned.
+    if (child.pid === -1) return child.status.then(() => {});
     return terminateProcess(child, signal, graceMs);
   }
 }
@@ -193,6 +284,13 @@ export class Command implements PromiseLike<CommandOutput> {
   #signal?: AbortSignal;
   /** Text to write to the child's stdin, or `undefined` to inherit it. */
   #stdin: string | undefined;
+  /** Where {@link stdoutToFile} sends stdout, or `undefined` to capture it. */
+  #stdoutFile?: {
+    readonly path: string;
+    readonly configure: Configure<WriteSettings>;
+  };
+  /** {@link stdoutToFile}'s settings, resolved on first use, then kept. */
+  #stdoutSettings?: WriteSettings;
 
   #maxCapturedBytes = DEFAULT_MAX_CAPTURED_BYTES;
   #result?: Promise<RunResult>;
@@ -258,6 +356,42 @@ export class Command implements PromiseLike<CommandOutput> {
   }
 
   /**
+   * Write the process's stdout to the file at `path`, as the shell's `cmd >
+   * path` does: byte for byte, as it arrives, neither echoed to the terminal
+   * nor captured, so {@link CommandOutput.stdout} is empty and a binary or
+   * multi-gigabyte output is written whole. stderr streams and is captured as
+   * usual. `configure` takes the {@link WriteSettings} `FileTasks.writeText`
+   * takes: `(s) => s.append()` adds to the file, as `>>` does.
+   *
+   * The file is opened before the process starts, so a path that cannot be
+   * written fails the command without running it; once open, it is replaced
+   * (or added to) even if the process then fails, as the shell's redirect is.
+   * A relative `path` resolves against the build's working directory, not
+   * {@link cwd}. A dry run writes nothing.
+   *
+   * Whatever reads stdout sees none: `.text()` is empty, and a tool wrapper
+   * that parses its output or registers the secrets it prints for redaction
+   * gets nothing to work on. So send a credential-printing command's output
+   * to a file only when nothing will print that file.
+   *
+   * @throws {StdoutFileError} When the file cannot be opened.
+   *
+   * Only affects the run paths, as {@link stdin} does.
+   *
+   * ```ts
+   * await $`marked-man man/marked.1.md`.stdoutToFile("man/marked.1");
+   * ```
+   */
+  stdoutToFile(
+    path: PathLike,
+    configure: Configure<WriteSettings> = (s) => s,
+  ): this {
+    this.#stdoutFile = { path: String(path), configure };
+    this.#stdoutSettings = undefined;
+    return this;
+  }
+
+  /**
    * Cap how much of **each** captured stream is kept in memory, in bytes
    * (default 8 MiB). Capture keeps the newest bytes: once the cap is reached the
    * oldest are dropped, {@link CommandOutput.truncated} is set, and
@@ -285,14 +419,19 @@ export class Command implements PromiseLike<CommandOutput> {
   }
 
   /**
-   * The command line, for diagnostics — argv joined by spaces, with the resolved
+   * The command line, for diagnostics — argv joined by spaces, then the
+   * {@link stdoutToFile} redirect as the shell writes it, with the resolved
    * value of every `secret` parameter of the enclosing run masked. This is the
    * only rendered form of the command (the echo under `--dry-run`, a
    * {@link CommandError} message), so a secret passed as an argv token cannot
    * leak through one. The argv given to the operating system is unchanged.
    */
   get commandLine(): string {
-    return redactLine(this.#argv.join(" "));
+    const target = this.#stdoutFile;
+    const redirect = target === undefined
+      ? ""
+      : ` ${this.#resolvedStdout(target).append_ ? ">>" : ">"} ${target.path}`;
+    return redactLine(this.#argv.join(" ") + redirect);
   }
 
   #run(): Promise<RunResult> {
@@ -328,22 +467,32 @@ export class Command implements PromiseLike<CommandOutput> {
     // we can raise a dedicated error.
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Opened first, as the shell opens a redirect's target before the command
+    // runs: a path that cannot be written fails here, with nothing started.
+    const file = await this.#openStdoutFile();
+    let written: { readonly failure: unknown } | undefined;
+    let completed = false;
 
     try {
-      const child = new Deno.Command(cmd, {
+      const child = spawnProcess(cmd, {
         args,
         cwd: this.#cwd,
         env: this.#env,
         // Piped only when there is something to write: otherwise the child keeps
         // the inherited stdin it has always had, so a tool that prompts still
         // works.
-        stdin: this.#stdin === undefined ? "inherit" : "piped",
+        // A sink that detaches stdin (an MCP run's) gives it none at all.
+        stdin: this.#stdin !== undefined
+          ? "piped"
+          : inheritedStdin(scopedOutput()),
         stdout: "piped",
         stderr: "piped",
         // Cancellation (an explicit `.signal()`, else the executor's ambient run
-        // signal) terminates the child too, independently of the timeout below.
+        // signal) terminates the child too, independently of the timeout below,
+        // and so does the timeout: both reach everything the command started.
+        tree: true,
         signal: this.#signal ?? ambientSignal(),
-      }).spawn();
+      });
 
       // A timeout terminates the child itself rather than aborting the spawn
       // signal, because that only ever delivers SIGTERM: a child that ignores it
@@ -363,19 +512,31 @@ export class Command implements PromiseLike<CommandOutput> {
       // Capture is bounded (per stream) so a runaway child cannot grow the buffer
       // until the run dies; the tee to the terminal above stays unbounded.
       const cap = this.#maxCapturedBytes;
+      // The terminal, or the target's own buffer when targets run concurrently,
+      // so this output stays inside its target's block.
+      const out = ambientOutput();
       // Written *concurrently* with the captures, not before them. A child that
       // writes more than a pipe buffer holds before reading its input would
       // block on its own output while this blocked on the write, and neither
       // side would ever move.
       const [stdout, stderr] = await Promise.all([
-        captureStream(child.stdout, streamStdout ? Deno.stdout : null, cap),
-        captureStream(child.stderr, streamStderr ? Deno.stderr : null, cap),
+        file === undefined
+          ? captureStream(child.stdout, streamStdout ? out.stdout : null, cap)
+          : drainStream(child.stdout, file).then((failed) => {
+            written = failed;
+            return NOTHING_CAPTURED;
+          }),
+        captureStream(child.stderr, streamStderr ? out.stderr : null, cap),
         this.#writeStdin(child),
       ]);
       const status = await child.status;
       if (timedOut && ms !== undefined) {
         throw new CommandTimeoutError(this.commandLine, ms);
       }
+      // A write that failed is reported once the process has exited, so a
+      // full disk is not mistaken for the tool's own failure.
+      if (written !== undefined) throw written.failure;
+      completed = true;
       return {
         code: status.code,
         stdout: stdout.text,
@@ -384,6 +545,35 @@ export class Command implements PromiseLike<CommandOutput> {
       };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      // A close that fails reports itself only when nothing else already has:
+      // it must not hide a timeout or a failed write behind it.
+      await file?.close().catch((error) => {
+        if (!completed) return;
+        throw error;
+      });
+    }
+  }
+
+  /**
+   * `target`'s settings, from its lambda run once: the redirect the command
+   * line shows and the one the file is opened with are always the same.
+   */
+  #resolvedStdout(target: {
+    readonly configure: Configure<WriteSettings>;
+  }): WriteSettings {
+    this.#stdoutSettings ??= target.configure(new WriteSettings());
+    return this.#stdoutSettings;
+  }
+
+  /** Open the {@link stdoutToFile} target, or `undefined` when there is none. */
+  async #openStdoutFile(): Promise<WritableFile | undefined> {
+    const target = this.#stdoutFile;
+    if (target === undefined) return undefined;
+    const s = this.#resolvedStdout(target);
+    try {
+      return await openForWrite(target.path, s.mode_, s.createNew_, s.append_);
+    } catch (error) {
+      throw new StdoutFileError(this.commandLine, target.path, error);
     }
   }
 
@@ -395,7 +585,7 @@ export class Command implements PromiseLike<CommandOutput> {
    * end-of-input, so leaving the stream open hangs the run rather than failing
    * it. The close therefore happens even when the write does not.
    */
-  async #writeStdin(child: Deno.ChildProcess): Promise<void> {
+  async #writeStdin(child: ChildProcess): Promise<void> {
     const text = this.#stdin;
     if (text === undefined) return;
     const writer = child.stdin.getWriter();
@@ -462,7 +652,12 @@ export class Command implements PromiseLike<CommandOutput> {
    * exit, returning a {@link SpawnedProcess} handle. Use this for a service —
    * a dev server, a database, `docker compose up` — that must keep running
    * while other targets execute; stop it with {@link SpawnedProcess.stop}.
-   * stdout/stderr are inherited so the process's output is visible.
+   * stdout/stderr are inherited so the process's output is visible. Inside a
+   * target that runs alongside others they are piped into that target's block
+   * instead, so the service's output does not land in another target's block.
+   * A piped service is not attached to a terminal, so it may drop colours or
+   * buffer its output, and one still running when the build exits loses its
+   * output stream: stop it in teardown rather than leaving it behind.
    */
   spawn(): SpawnedProcess {
     const [cmd, ...args] = this.#argv;
@@ -474,14 +669,37 @@ export class Command implements PromiseLike<CommandOutput> {
       echo(this.commandLine);
       return new SpawnedProcess(undefined, this.commandLine);
     }
-    const child = new Deno.Command(cmd, {
+    // Inherited unless a concurrent target's buffer is in effect, so a lone
+    // service keeps the terminal (and its colours) as it always has.
+    const sink = scopedOutput();
+    const stdio = sink === undefined ? "inherit" : "piped";
+    const child = spawnProcess(cmd, {
       args,
       cwd: this.#cwd,
       env: this.#env,
-      stdout: "inherit",
-      stderr: "inherit",
+      stdin: inheritedStdin(sink),
+      stdout: stdio,
+      stderr: stdio,
+      // Stopping the service stops what it started.
+      tree: true,
       signal: this.#signal ?? ambientSignal(),
-    }).spawn();
+    });
+    if (sink !== undefined) {
+      // Nothing is kept (a cap of 0): the pump only forwards. If the sink
+      // fails (a closed terminal), cancel the stream so the service gets a
+      // broken pipe, as it would writing to that terminal, rather than blocking
+      // on a pipe nobody reads.
+      for (
+        const [stream, writer] of [
+          [child.stdout, sink.stdout],
+          [child.stderr, sink.stderr],
+        ] as const
+      ) {
+        void captureStream(stream, writer, 0).catch(() =>
+          stream.cancel().catch(() => {})
+        );
+      }
+    }
     return new SpawnedProcess(child, this.commandLine);
   }
 }

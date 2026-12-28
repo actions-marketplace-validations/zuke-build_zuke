@@ -17,7 +17,15 @@
  * @module
  */
 
-import type { TargetContext, TargetStateHandle } from "@zuke/core";
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  type ChildProcess,
+  NetTasks,
+  ProcessTasks,
+  redactLine,
+  type TargetContext,
+  type TargetStateHandle,
+} from "@zuke/core";
 import { Command } from "@zuke/core/shell";
 import { ToolSettings } from "@zuke/core/tooling";
 import { MAX_LINE, Peer, RpcFailure } from "./peer.ts";
@@ -27,6 +35,7 @@ import {
   type ExecRequest,
   type Hello,
   type HookName,
+  INVALID_PARAMS,
   type LateSettings,
   type Manifest,
   type ManifestTarget,
@@ -44,8 +53,16 @@ import {
   parseStateWrite,
   parseSummary,
   parseTargeted,
+  parseToolCall,
   PROTOCOL_VERSION,
+  type ToolCall,
 } from "./protocol.ts";
+import {
+  callTool,
+  importTool,
+  type SpawnBase,
+  type ToolResolver,
+} from "./tools.ts";
 
 /** How the host starts its worker. */
 export interface WorkerOptions {
@@ -65,7 +82,30 @@ export interface WorkerOptions {
    * dropped, and the next run spawns its own worker and meets the error.
    */
   readonly prewarm?: boolean;
+  /**
+   * How a `tool.call` finds the wrapper release it names: a dynamic import of
+   * `jsr:@zuke/<package>@<version>` by default, which the workspace resolves
+   * locally for a member's own version. A test hands in a module of its own.
+   */
+  readonly tools?: ToolResolver;
+  /**
+   * The executable to start for the first word of {@link command}, asked
+   * before each spawn: the `zuke` binary finds (or installs) the `uv` a Python
+   * build runs this way. The word itself is started when omitted.
+   */
+  readonly resolveProgram?: (program: string) => Promise<string>;
 }
+
+/**
+ * The variables the engine sets for the worker alone. The worker's environment
+ * is the base of every spawn, so they are taken back out of it: a command a
+ * body runs is not the engine's worker, and must not hold the run's token.
+ */
+const ENGINE_VARIABLES = [
+  "ZUKE_ENGINE_ADDR",
+  "ZUKE_ENGINE_TOKEN",
+  "ZUKE_PROTOCOL",
+];
 
 /**
  * What a worker request is served with: the body's context while a body
@@ -195,7 +235,7 @@ function after(ms: number): Promise<false> {
   return new Promise((resolve) => setTimeout(() => resolve(false), ms));
 }
 
-function signal(child: Deno.ChildProcess, name: Deno.Signal): void {
+function signal(child: ChildProcess, name: "SIGTERM" | "SIGKILL"): void {
   try {
     child.kill(name);
   } catch {
@@ -208,7 +248,7 @@ function signal(child: Deno.ChildProcess, name: Deno.Signal): void {
  * grace period, so a worker that ignores the first never stalls the caller.
  */
 async function stopChild(
-  child: Deno.ChildProcess,
+  child: ChildProcess,
   graceMs: number,
 ): Promise<void> {
   const exited = child.status.then(() => true);
@@ -217,9 +257,33 @@ async function stopChild(
   await exited;
 }
 
+/**
+ * Where a worker's own stdout and stderr go: the engine's stderr, through the
+ * redactor of the run that last configured the worker.
+ *
+ * The lines are read outside any run's async context, so the ambient redactor
+ * a body's calls see is not in scope here; {@link WorkerOutput.adopt} captures
+ * the run's context when it configures the worker, and every line is redacted
+ * inside it. That redactor is the run's own, so a value registered later with
+ * `secret.register` is masked from then on too.
+ */
+class WorkerOutput {
+  #inRun: <R>(fn: () => R) => R = (fn) => fn();
+
+  /** Redact from now on with the redactor of the caller's run. */
+  adopt(): void {
+    this.#inRun = AsyncLocalStorage.snapshot();
+  }
+
+  /** Print one line of the worker's output, redacted. */
+  write(line: string): void {
+    console.error(`worker: ${this.#inRun(() => redactLine(line))}`);
+  }
+}
+
 /** One spawned worker: its process, connection and greeting. */
 interface Worker {
-  readonly child: Deno.ChildProcess;
+  readonly child: ChildProcess;
   readonly peer: Peer;
   readonly hello: Hello;
   readonly background: Promise<unknown>;
@@ -232,30 +296,43 @@ interface Worker {
  * its environment, and wait for its `hello`. The listener accepts exactly one
  * connection and closes.
  */
-async function spawn(options: WorkerOptions): Promise<Worker> {
-  const [program, ...args] = options.command;
-  if (program === undefined) {
+async function spawn(
+  options: WorkerOptions,
+  output: WorkerOutput,
+): Promise<Worker> {
+  const [word, ...args] = options.command;
+  if (word === undefined) {
     throw new Error("zuke: sdk.command in zuke.json must not be empty");
   }
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  // Resolved before listening, so a program that cannot be had leaks nothing.
+  const program = options.resolveProgram === undefined
+    ? word
+    : await options.resolveProgram(word);
+  const listener = await NetTasks.listen((s) => s.hostname("127.0.0.1"));
   const token = crypto.randomUUID();
-  const child = new Deno.Command(program, {
-    args,
-    cwd: options.cwd,
-    env: {
-      ZUKE_ENGINE_ADDR: `127.0.0.1:${listener.addr.port}`,
-      ZUKE_ENGINE_TOKEN: token,
-      ZUKE_PROTOCOL: String(PROTOCOL_VERSION),
-    },
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
+  let child: ChildProcess;
+  try {
+    child = ProcessTasks.spawn(program, (s) =>
+      s.args(...args)
+        .cwd(options.cwd)
+        .env("ZUKE_ENGINE_ADDR", `127.0.0.1:${listener.port}`)
+        .env("ZUKE_ENGINE_TOKEN", token)
+        .env("ZUKE_PROTOCOL", String(PROTOCOL_VERSION))
+        .stdin("null")
+        .stdout("piped")
+        .stderr("piped"));
+  } catch (error) {
+    // A program that cannot start throws here, before the try below: the
+    // listener would otherwise keep the event loop alive.
+    listener.close();
+    throw error;
+  }
   // The worker's own output is the build's log, never the protocol, and it
   // goes to stderr so `--list --json` on stdout stays machine-readable.
+  const write = (line: string) => output.write(line);
   const forwarding = Promise.all([
-    forwardLines(child.stdout, (l) => console.error(`worker: ${l}`)),
-    forwardLines(child.stderr, (l) => console.error(`worker: ${l}`)),
+    forwardLines(child.stdout, write),
+    forwardLines(child.stderr, write),
   ]);
   const exited = child.status.then((status) => status.code);
   const timeoutMs = options.connectTimeoutMs ?? 10_000;
@@ -285,7 +362,6 @@ async function spawn(options: WorkerOptions): Promise<Worker> {
   try {
     const conn = await Promise.race([listener.accept(), timeout, died]);
     listener.close();
-    conn.setNoDelay(true);
     const connected = new Peer(conn);
     peer = connected;
     const hello = new Promise<Hello>((resolve, reject) => {
@@ -319,6 +395,16 @@ async function spawn(options: WorkerOptions): Promise<Worker> {
   }
 }
 
+/**
+ * The async context the engine started in, under no run's ambient signal, echo
+ * sink or redactor: where a wrapper's module is imported. Deno runs a module's
+ * first dynamic import in the importer's `AsyncLocalStorage` context and that
+ * context outlives the import, so one made inside a dry-run body would leave
+ * every later run in this process, a test file's or an MCP server's, under its
+ * echo sink, spawning nothing. Seen in Deno 2.8.
+ */
+const outsideRuns = AsyncLocalStorage.snapshot();
+
 /** The worker host. Start one with {@link WorkerHost.start}. */
 export class WorkerHost {
   readonly #options: WorkerOptions;
@@ -327,12 +413,15 @@ export class WorkerHost {
   /** Aborted when the host is killed: the signal a service phase's execs get. */
   #aborter = new AbortController();
   readonly #registrar = new SecretRegistrar();
+  readonly #output: WorkerOutput;
   #worker: Worker;
   /** The exit code the current worker died with, until it is replaced. */
   #dead: number | undefined;
   /** Why no replacement will be spawned, once one was refused. */
   #fatal: Error | undefined;
   #finished = false;
+  /** The worker's calls being served, answered before `run.exit` goes out. */
+  #serving = new Set<Promise<unknown>>();
   /** Set by {@link close}: no worker is pre-warmed after it. */
   #closed = false;
   #replacing: Promise<void> | undefined;
@@ -340,8 +429,13 @@ export class WorkerHost {
   #manifest: string | undefined;
   #configured: ConfigureParams | undefined;
 
-  private constructor(options: WorkerOptions, worker: Worker) {
+  private constructor(
+    options: WorkerOptions,
+    output: WorkerOutput,
+    worker: Worker,
+  ) {
     this.#options = options;
+    this.#output = output;
     this.#graceMs = options.graceMs ?? 5_000;
     this.#worker = this.#adopt(worker);
   }
@@ -386,8 +480,14 @@ export class WorkerHost {
       run: (request: R, ctx: TargetContext) => Promise<unknown> | unknown,
     ) => serve(method, parse, (r, scope) => run(r, bodyOf(scope, method)));
     serve("exec", parseExec, (r, scope) => this.#exec(r, scope.signal));
+    serve(
+      "tool.call",
+      parseToolCall,
+      (r, scope) => this.#tool(r, scope.signal),
+    );
     serve("secret.register", parseSecret, (r) => registrar.register(r.value));
-    serve("log", parseLog, (r) => console.log(r.line));
+    // Served inside the body's async context, so the run's redactor applies.
+    serve("log", parseLog, (r) => console.log(redactLine(r.line)));
     inBody(
       "state.get",
       (p) => parseStateRead(p, "state.get"),
@@ -486,7 +586,7 @@ export class WorkerHost {
     // (it closed the connection, or shrugged off kill()'s SIGTERM): stop it,
     // so no worker outlives the run that spawned it.
     await this.#stop(this.#worker);
-    const worker = await spawn(this.#options);
+    const worker = await spawn(this.#options, this.#output);
     try {
       await this.#adoptReplacement(worker);
     } catch (error) {
@@ -516,7 +616,7 @@ export class WorkerHost {
   /** Spawn and describe the next worker ahead of the next run ({@link WorkerOptions.prewarm}). */
   async #prewarm(): Promise<void> {
     try {
-      await this.#adoptReplacement(await spawn(this.#options));
+      await this.#adoptReplacement(await spawn(this.#options, this.#output));
     } catch {
       // The next run spawns its own worker and meets the error itself.
     }
@@ -563,7 +663,8 @@ export class WorkerHost {
 
   /** Spawn the worker and wait for its `hello`. */
   static async start(options: WorkerOptions): Promise<WorkerHost> {
-    return new WorkerHost(options, await spawn(options));
+    const output = new WorkerOutput();
+    return new WorkerHost(options, output, await spawn(options, output));
   }
 
   /** Ask the worker to describe its build; a replacement must match it. */
@@ -580,6 +681,9 @@ export class WorkerHost {
     // A worker spawned for this call is configured by the call, not replayed
     // into first: the next run after a finished one starts here.
     await this.#live();
+    // Configured inside the run, so the worker's own output is redacted with
+    // the run's redactor from here on.
+    this.#output.adopt();
     this.#configured = params;
     await this.#ask("build.configure", params);
   }
@@ -730,6 +834,14 @@ export class WorkerHost {
     this.#finished = true;
     this.#configured = undefined;
     const worker = this.#worker;
+    // A call still being served, one the run's cancel cut short say, gets its
+    // answer before the worker is told the run is over; the grace bounds it.
+    if (this.#serving.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.#serving]),
+        after(this.#graceMs),
+      ]);
+    }
     await worker.peer.notify("run.exit", { code, suspended });
     worker.peer.close();
     const exited = worker.exited.then(() => true);
@@ -772,18 +884,56 @@ export class WorkerHost {
     if (channel === undefined) {
       throw new RpcFailure(-32000, `target "${target}" has no body running`);
     }
-    return new Promise((resolve, reject) => {
+    const served = new Promise((resolve, reject) => {
       channel.push({ run, settle: (run) => run().then(resolve, reject) });
     });
+    this.#serving.add(served);
+    served.finally(() => this.#serving.delete(served)).catch(() => {});
+    return served;
+  }
+
+  /** The worker's environment and directory, the base of every spawn for it. */
+  #base(): SpawnBase {
+    const env = { ...this.#worker.hello.env };
+    for (const name of ENGINE_VARIABLES) delete env[name];
+    return { env, cwd: this.#worker.hello.cwd };
+  }
+
+  async #tool(request: ToolCall, signal: AbortSignal): Promise<unknown> {
+    let module: Record<string, unknown>;
+    try {
+      module = await outsideRuns(() =>
+        (this.#options.tools ?? importTool)(request.package, request.version)
+      );
+    } catch (error) {
+      throw new RpcFailure(
+        INVALID_PARAMS,
+        `tool.call: no @zuke/${request.package}@${request.version}: ${
+          reasonOf(error)
+        }`,
+      );
+    }
+    let answer: unknown;
+    try {
+      answer = await callTool(module, request, this.#base());
+    } catch (error) {
+      // A wrapper whose command the cancel killed throws its own failure;
+      // the cancel is the cause, and the answer the worker gets, as for exec.
+      if (signal.aborted) throw new RpcFailure(CANCELLED, "cancelled");
+      throw error;
+    }
+    if (signal.aborted) throw new RpcFailure(CANCELLED, "cancelled");
+    return answer;
   }
 
   async #exec(request: ExecRequest, signal: AbortSignal): Promise<unknown> {
     // shortcut: the engine's own environment is not cleared, so a variable the
     // worker lacks but the engine has still reaches the child; add clearEnv
     // once a worker needs an exact environment.
+    const base = this.#base();
     let command = new Command([...request.argv])
-      .cwd(request.cwd ?? this.#worker.hello.cwd)
-      .env({ ...this.#worker.hello.env, ...request.env })
+      .cwd(request.cwd ?? base.cwd)
+      .env({ ...base.env, ...request.env })
       .noThrow()
       .signal(signal);
     if (request.stdin !== undefined) command = command.stdin(request.stdin);

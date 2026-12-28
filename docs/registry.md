@@ -50,18 +50,23 @@ excludes secrets by construction.
 
 The **location** is one of two forms:
 
-- `{ kind: "module", module, cwd, repo? }` — the entry module `deno run`
-  executes (a `file:`/`https:` URL or path), the working directory, and — in CI
-  — the `owner/name` repo slug. This is what `zuke register` writes, derived
-  from the running module, `Deno.cwd()`, and `GITHUB_REPOSITORY`.
+- `{ kind: "module", module, cwd, runtime?, repo? }` — the entry module (a
+  `file:`/`https:` URL or path), the working directory, the runtime it was
+  registered from (`node` or `deno`), and — in CI — the `owner/name` repo slug.
+  This is what `zuke register` writes, derived from the running module,
+  `process.cwd()`, the running runtime and `GITHUB_REPOSITORY`. The runner
+  launches it on that runtime: `node <module>`, or `deno run -A <module>`. A
+  descriptor with no `runtime`, written before the field existed, runs on Deno.
 - `{ kind: "command", command, cwd, repo? }` — an explicit tokenised launch argv
   (for a build fronted by a wrapper script). Hand-authored or produced by a
   custom registry; the runner honours it in the same way.
 
 > **A location is a launch command, so whoever writes the registry chooses what
 > `zuke mcp --registry` spawns.** A **remote** entry module — anything that is
-> not a local path or a `file:` URL, so `https:`, `jsr:`, `npm:`, `data:` — is
-> therefore **refused** unless the operator names its origin in
+> not a local path or a `file:` URL, so `https:`, `jsr:`, `npm:`, `data:`, and
+> also a UNC path (`\\host\share\x.ts`, `//host/x.ts`) or a `file:` URL whose
+> host is not `localhost`, which Windows fetches over SMB — is therefore
+> **refused** unless the operator names its origin in
 > `ZUKE_REGISTRY_LAUNCH_HOSTS` (comma- or space-separated; `*` allows any).
 > Otherwise a registry entry would be enough to run attacker-chosen code with
 > `deno run -A` in the operator's workspace. The allow-list token is the
@@ -69,7 +74,25 @@ The **location** is one of two forms:
 > allow-listed `http:` origin additionally needs `ZUKE_ALLOW_INSECURE_URL=1`,
 > and loopback needs no such opt-out. A refused launch is a structured tool
 > error and an audited `launch_origin_not_allowed` event — nothing is spawned.
-> Local modules, which is what `zuke register` writes, are unaffected.
+>
+> **A local module is confined by location**, because local is not the same as
+> trusted: on a shared host a registry writer can plant `/tmp/evil.ts` and name
+> it. The entry module and the working directory must both lie inside a
+> directory listed in `ZUKE_REGISTRY_LAUNCH_DIRS` (absolute paths,
+> comma-separated, since a path may contain a space; `*` turns the check off).
+> Unset, it is the serving `zuke mcp --registry`'s project root — the nearest
+> `zuke.json` above its working directory — which is where `zuke register` in
+> the same checkout writes both, so the ordinary setup needs nothing; a server
+> launching builds registered from other checkouts lists their roots. Paths are
+> compared segment by segment after every symlink is resolved, so `/repo-evil`
+> is not inside `/repo` and a link under the root pointing elsewhere does not
+> carry its target in. The working directory is confined for an allow-listed
+> remote module and for a `command` location too, since an allowed program run
+> from a writer-chosen directory still reads that directory's `deno.json`,
+> `package.json` or `Makefile`. A refusal is an audited `launch_dir_not_allowed`
+> event. The listed directories, and a filesystem registry directory itself,
+> must not be writable by any user you would not let run code as the server's
+> user.
 >
 > **A `command` location is refused the same way**, unless its program is named
 > in `ZUKE_REGISTRY_LAUNCH_COMMANDS` (comma-separated, since a program path may
@@ -82,11 +105,11 @@ The **location** is one of two forms:
 > program string, so matching `make` against `/tmp/anywhere/make` would point a
 > trusted name at a file of the writer's own. A refusal names the exact string
 > to add. Listing a program does not license it to fetch: an argument naming a
-> remote specifier still has to pass `ZUKE_REGISTRY_LAUNCH_HOSTS`, so
-> `deno run -A https://…` is refused by origin just as the module form is. What
-> remains is inherent to allow-listing — an approved program with local
-> arguments the writer chose — so prefer absolute programs, and know that
-> listing a shell hands over anything reachable locally. A refusal is an audited
+> remote specifier still has to pass `ZUKE_REGISTRY_LAUNCH_HOSTS`, so `deno run
+> -A https://…` is refused by origin just as the module form is. What remains is
+> inherent to allow-listing — an approved program with local arguments the
+> writer chose — so prefer absolute programs, and know that listing a shell
+> hands over anything reachable locally. A refusal is an audited
 > `launch_command_not_allowed` (or `launch_origin_not_allowed`) event.
 
 ## Backends
@@ -95,19 +118,20 @@ Two dependency-free backends ship, mirroring the state layer.
 
 ### `FileSystemBuildRegistry` — dev default
 
-Writes one `<id>.json` file per build under a directory (default
-`<repo root>/.zuke/builds`, a sibling of `.zuke/runs` — never colliding).
+Writes one `<id>.json` file per build under a directory (default `<repo
+root>/.zuke/builds`, a sibling of `.zuke/runs` — never colliding).
 Compare-and-swap uses an `O_EXCL` lock marker plus an atomic temp-file rename,
 so two processes registering at once cannot tear a write. Single-host by design.
+Whoever can write the directory chooses what `zuke mcp --registry` launches, so
+it must not be writable by other users.
 
 ### `HttpBuildRegistry` — hosted service
 
 Talks to a hosted service over the
-[`/builds` REST contract](./state-api.md#build-catalog-builds):
-`GET/PUT/DELETE /builds/:id` and `GET /builds`, with `ETag`/`If-Match`
-compare-and-swap and bearer auth. Its options mirror the state client —
-`{ url, token?, fetch? }` — and it is the production path. Point it only at a
-service you control.
+[`/builds` REST contract](./state-api.md#build-catalog-builds): `GET/PUT/DELETE
+/builds/:id` and `GET /builds`, with `ETag`/`If-Match` compare-and-swap and
+bearer auth. Its options mirror the state client — `{ url, token?, fetch? }` —
+and it is the production path. Point it only at a service you control.
 
 ## Configuration
 

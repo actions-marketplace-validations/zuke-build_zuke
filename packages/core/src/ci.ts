@@ -214,6 +214,12 @@ export interface CiBootstrap {
    */
   denoVersion?: string;
   /**
+   * Install this Node version, for a build whose `zuke.json` says
+   * `"runtime": "node"` and a job that runs `node` or `npm` directly rather
+   * than through the `./zuke` launcher (which bootstraps its own).
+   */
+  nodeVersion?: string;
+  /**
    * Expose the GitHub Actions cache to the build, so `envCacheStore` shares
    * target outputs through it with no further configuration. The runner hands
    * the cache service's token and URL to JavaScript actions only; this has the
@@ -396,6 +402,22 @@ export interface CiTriggers {
    * it changes what a check should see without pushing a commit. GitHub only.
    */
   pullRequestTypes?: string[];
+  /**
+   * Base branches whose pull requests trigger the pipeline through
+   * `pull_request_target`: the run uses the **base** branch's workflow and
+   * checkout, never the pull request's, and holds the repository's secrets —
+   * for a fork's pull request too. A job behind it must never execute the pull
+   * request's code; read it as data, and gate the job on the head repository
+   * when it must not run for forks. An empty array means every branch; omit
+   * the field to disable the trigger. GitHub only.
+   */
+  pullRequestTarget?: string[];
+  /**
+   * Which pull-request activity types fire the {@link pullRequestTarget}
+   * trigger — GitHub's default is `opened`, `synchronize`, `reopened`. GitHub
+   * only.
+   */
+  pullRequestTargetTypes?: string[];
   /** Allow manual runs (workflow dispatch / web). */
   manual?: boolean;
   /**
@@ -851,6 +873,9 @@ function bootstrapStep(
   if (bootstrap.denoVersion !== undefined) {
     inputs["deno-version"] = bootstrap.denoVersion;
   }
+  if (bootstrap.nodeVersion !== undefined) {
+    inputs["node-version"] = bootstrap.nodeVersion;
+  }
   if (bootstrap.actionsCache) inputs["actions-cache"] = "true";
   return {
     name: bootstrap.name ?? "Harden and check out with Zuke",
@@ -983,6 +1008,12 @@ function github(pipeline: CiPipeline): YamlValue {
       triggers.pullRequest,
       triggers.pullRequestTypes,
       prPaths,
+    );
+  }
+  if (triggers.pullRequestTarget) {
+    on.pull_request_target = githubTrigger(
+      triggers.pullRequestTarget,
+      triggers.pullRequestTargetTypes,
     );
   }
   if (triggers.manual) on.workflow_dispatch = {};

@@ -54,8 +54,72 @@ All share the same fluent `Reviewer` and return a `Validation`:
 
 `.provider("claude" | "openai" | "gemini")` and `.apiKey(...)` are the only
 required calls. The key is read from a `parameter().secret()` (so Zuke masks it
-in CI output) or a literal string. Defaults: Claude `claude-opus-4-8`, plus a
+in CI output) or a literal string. Defaults: Claude `claude-opus-5-5`, plus a
 sane default model for OpenAI and Gemini — override with `.model(...)`.
+
+### On a Claude subscription: `claude-code`
+
+`.provider("claude-code")` reviews on a Claude subscription (Pro, Max, Team or
+Enterprise) instead of API credits. Its key is the subscription's long-lived
+token from `claude setup-token`, conventionally the `CLAUDE_CODE_OAUTH_TOKEN`
+secret:
+
+```ts
+claudeToken = parameter("Claude subscription token").secret()
+  .env("CLAUDE_CODE_OAUTH_TOKEN");
+review = securityReviewer((r) =>
+  r.provider("claude-code").apiKey(this.claudeToken).effort("high")
+);
+```
+
+That token is for Claude Code itself, not for the Messages API, so this provider
+runs the Claude Code CLI (`claude --print`) rather than calling the API. The
+call is the same review the HTTP providers make: `--system-prompt` replaces
+Claude Code's own system prompt with the reviewer's, `--json-schema` enforces
+the same schema, `--tools ""` leaves the model no tools, and `--safe-mode` loads
+none of the checkout's CLAUDE.md, hooks, skills, plugins or MCP servers, so a
+pull request cannot reach the reviewer through the repository it changes. The
+diff goes on the CLI's stdin and the token in its environment, never on the
+command line. An `ANTHROPIC_API_KEY` in the job is blanked for the call, so it
+cannot turn a subscription review into an API-billed one. The job's other
+credentials are blanked too, since the CLI has no use for them: the runner's own
+tokens (`GITHUB_TOKEN`, `GH_TOKEN` and the Actions runtime and OIDC tokens), and
+the variables the fallback's key and a parameter comment token are read from.
+Name any other secret the job holds with `.withholdEnv(...)`, a parameter or a
+variable name, such as the private key a minting `commentToken` function uses.
+The reviewer installs the CLI itself, with `ClaudeTasks.install` from
+`@zuke/claude`: the native release Claude Code's own installer downloads, pinned
+to a version `@zuke/ai` was tested against and checked against the SHA-256 it
+ships for each platform before anything is installed. No package manager runs
+and no install script executes, and the workflow has no install step; under a
+blocking egress policy `aiReviewWorkflow` lets `downloads.claude.ai` through. An
+install that fails is a failed call, which the fallback answers.
+
+Reviews count against the subscription's usage limits, and a call that hits one
+fails. Give such a reviewer a fallback.
+
+### Falling back to another provider
+
+`.fallback((f) => f.provider(...).apiKey(...).model(...))` names where the
+review goes when its primary provider cannot answer: its key is missing, or a
+call fails (a usage limit, a CLI that is missing or errors, an API still failing
+after its retries). Every call of the review falls back the same way. After the
+first fallback, the rest of the review goes to the fallback directly, so a
+primary that fails slowly costs its wait once. The report names the provider
+that did the review and the reason, so a stand-in review is never mistaken for
+the primary's. When the fallback answered for a primary call that failed, the
+answer is not cached, so the next run tries the primary again. When the
+primary's key is missing, the fallback is the route for the whole review, and
+its answers are cached under its own provider and model, as any review's are.
+
+```ts
+r.provider("claude-code").apiKey(this.claudeToken)
+  .fallback((f) => f.provider("openai").apiKey(this.openaiKey))
+  .skipIfKeyMissing(); // skips only when neither key is set
+```
+
+`aiReviewWorkflow` maps the fallback's key into the job and allows its host
+under a blocking egress policy, as it does for the primary.
 
 ## Schema enforcement (why the gate is reliable)
 
@@ -66,13 +130,13 @@ structured-output mode:
 - **Claude** → `output_config.format` (JSON schema).
 - **OpenAI** → `response_format: { type: "json_schema", strict: true }`.
 - **Gemini** → `generationConfig.responseSchema`.
+- **Claude Code** → the CLI's `--json-schema`, read back from
+  `structured_output`.
 
-The assessment is
-`{ score: 0–10, severity, summary, findings: [{ title,
-severity, file?, line?, detail? }] }`.
-The strict dialect (OpenAI/Claude) makes the optional fields nullable; the
-Gemini dialect drops `additionalProperties` and uses `nullable`. Both map to the
-same parsed result.
+The assessment is `{ score: 0–10, severity, summary, findings: [{ title,
+severity, file?, line?, detail? }] }`. The strict dialect (OpenAI/Claude) makes
+the optional fields nullable; the Gemini dialect drops `additionalProperties`
+and uses `nullable`. Both map to the same parsed result.
 
 ## Choosing the gate
 
@@ -116,7 +180,7 @@ So a slow run reads as work-in-progress rather than a hang, each review prints a
 start line echoing its settings, and a notice on every retry:
 
 ```
-[security review] reviewing "review" — openai/gpt-5.4-mini · gate score>8 · comment
+[security review] reviewing "review" — openai/gpt-6-luna · gate score>8 · comment
 [security review] attempt 1/3 failed (HTTP 503) — retrying in 1.0s
 ```
 
@@ -396,16 +460,16 @@ thread** names, never for one its text mentions.
 Resolution needs GraphQL, and a token GitHub lets run the mutation, which it
 allows to repository **write** access: an App installation token minted with
 `contents: write` may resolve, while the Actions token, and an App token holding
-`pull_requests: write` alone, are refused with
-`Resource not accessible by integration` on the same scope that lets them post
-the reply. So a build that wants its threads closed mints an App token with
-`contents: write` for **both** jobs (`secrets` on the spec, below). If
-resolution is unavailable the outcome reply still lands — the part a human reads
-— and a note records that the thread stays open, with the host's reason. Two
-caveats worth knowing: GitHub validates anchors against its own merge-base diff,
-so a line that looks anchorable locally can still be refused (that finding falls
-back to the table), and a thread is not re-anchored when a later push moves the
-code — the summary table always carries the current location.
+`pull_requests: write` alone, are refused with `Resource not accessible by
+integration` on the same scope that lets them post the reply. So a build that
+wants its threads closed mints an App token with `contents: write` for **both**
+jobs (`secrets` on the spec, below). If resolution is unavailable the outcome
+reply still lands — the part a human reads — and a note records that the thread
+stays open, with the host's reason. Two caveats worth knowing: GitHub validates
+anchors against its own merge-base diff, so a line that looks anchorable locally
+can still be refused (that finding falls back to the table), and a thread is not
+re-anchored when a later push moves the code — the summary table always carries
+the current location.
 
 ### Who counts as a maintainer, per host
 
@@ -591,6 +655,134 @@ there the feature is a no-op. `.quiet()` leaves the pull request alone, as it
 does for the comment, and `.reactions(false)` turns all of it off. Every GitHub
 reaction goes through `GhTasks` from `@zuke/gh`.
 
+### Approving the pull request
+
+`.approve()` turns the review's verdict into a review **decision** on the pull
+request, submitted with the comment token. Branch protection reads a decision; a
+comment and a reaction are only for people to read.
+
+```ts
+security = securityReviewer((r) =>
+  r.provider("claude").apiKey(this.key)
+    .comment()
+    .commentToken(this.reviewToken)
+    // Approve when the review is clean; request changes while findings are open.
+    .approve((a) => a.requestChanges())
+);
+```
+
+| The run                                                                                                                 | Decision                                                            |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| every reviewer reviewed the whole diff of the head and left nothing open                                                | **approve** the head                                                |
+| any finding is still open, gating or not                                                                                | withdraw the approval; **request changes** with `.requestChanges()` |
+| nothing open, but a finding a maintainer accepted, a member that skipped, a truncation, a file left out, a tripped gate | withdraw the approval and lift the request; say why                 |
+| the head moved on since the checkout                                                                                    | withdraw approvals of older commits; the newer run decides          |
+| the pull request was opened by the account the review posts as                                                          | submit nothing, which GitHub would refuse; say why                  |
+| no reviewer reviewed anything (no key, a refused command)                                                               | leave the pull request as it is                                     |
+
+- **The run decides, not one reviewer.** In a
+  [panel](#one-comment-for-a-runs-reviewers) (reviewers attached together to one
+  target), the panel decides for every member when any of them set `.approve()`:
+  it approves only when every member is clean, and any member's open finding
+  requests changes. Reviewers on another target are not counted, so attach every
+  reviewer you want counted to one target.
+- **"Clean" is the model's own verdict on the whole change.** A finding the
+  verifier refuted, or one muted by `.suppress(...)`, does not count. A finding
+  fixed, or dismissed because a maintainer's rebuttal convinced the reviewer, is
+  resolved. A finding a maintainer **accepted** is not open, so it requests no
+  changes, but it is a known issue kept on purpose. It blocks the approval, in
+  that run and every later one on the pull request: a person decided to keep it,
+  so a person approves. Without this, a pull request's author could accept their
+  own findings and have the bot approve the change. A changed file that
+  `.include(...)`, `.exclude(...)` or the default `**/*.lock` exclusion left out
+  was never reviewed, and neither was a file whose name git quotes (non-ASCII,
+  or holding a quote, tab or backslash), so a pull request that touches one is
+  not approved either.
+- **The decision is pinned to the reviewed commit.** A pull request's checkout
+  is GitHub's merge commit, whose second parent is the head that was reviewed.
+  The parents are read from the commit object, so a shallow (depth 1) clone
+  works. The decision is submitted only while that commit is still the head, and
+  approvals on older commits are withdrawn as each run starts. The head is read
+  again once an approval is in: a push that landed meanwhile has already had its
+  stale approvals dismissed, so the reviewer withdraws its own. A review of a
+  literal `.diff((d) => d.text(...))`, or of any checkout that is not the pull
+  request's merge commit (`GITHUB_SHA`), such as a workflow that checks out the
+  head itself, cannot be pinned and never decides.
+- **Only where stale approvals are dismissed.** A push whose run never reaches
+  the reviewer would leave an approval standing for commits no review saw. So
+  the reviewer approves only when the base branch's ruleset has **Dismiss stale
+  pull request approvals when new commits are pushed** on, and GitHub itself
+  withdraws every approval on a push. Without it, the reviewer withdraws its
+  approvals and says so. Classic branch protection is not readable with the
+  App's token, so use a ruleset.
+- **Only its own decisions.** Reviews are read as the reviewer's only when they
+  open with its marker and were submitted by the login the token authenticates
+  as, so another bot's marked review neither stands in for its decision nor
+  hides it.
+- **A decision replaces the previous one.** The host counts only the account's
+  latest decision, so a clean run's approval replaces an earlier request for
+  changes. A run with nothing open that cannot approve dismisses its own request
+  instead, so the pull request is not left showing changes requested for
+  findings that are gone, and says why it did not approve. Nothing is
+  resubmitted while the decision stands. A request for changes that a maintainer
+  dismisses stays dismissed on that commit; the next push gets a fresh one if
+  findings remain.
+- **Says why in the comment.** Whenever the decision does not go as the review
+  would have it (no approval, a withdrawn one, a request the host refused), the
+  review comment shows a **Review decision** line under the verdict with the
+  reason, as well as the job log. The decision is made before the comment is
+  posted, so the line is on the comment the run posts.
+- **Not on its own pull requests.** GitHub refuses both decisions from the pull
+  request's author, so on a pull request opened by the account the review posts
+  as (say, one the App opened for a dependency bump) the reviewer submits none.
+  The **Review decision** line says that the account opened it, so a person
+  approves.
+- **Best-effort.** A host that refuses a decision gets that line and a console
+  warning. The review never fails because of it.
+- **Needs `.comment()`**, and fails the review without it. Only GitHub supports
+  it for now; on other hosts it warns once and does nothing.
+
+On GitHub, a decision counts toward a ruleset's or branch protection's required
+approvals when the account that submits it has write access:
+
+1. Post as a **GitHub App**
+   ([Who the reviews post as](#who-the-reviews-post-as)) whose installation
+   token holds `pull-requests: write`, and install the App on the repository.
+   Its approval counts as one approving review. With `GITHUB_TOKEN` instead,
+   also turn on **Settings → Actions → General → Allow GitHub Actions to create
+   and approve pull requests**.
+2. In the ruleset (or branch protection) for the default branch, require a pull
+   request with **Required approvals** of at least 1, and turn on **Dismiss
+   stale pull request approvals when new commits are pushed**. The reviewer does
+   not approve without it.
+3. If **Require review from Code Owners** is on, the App's approval does not
+   satisfy it, because an App cannot be a code owner. Turn that rule off, or
+   narrow `CODEOWNERS` to the paths a person must approve.
+4. If **Restrict who can dismiss pull request reviews** is on, add the App to
+   the allowed list. Otherwise it cannot withdraw its own approvals.
+5. **Require approval of the most recent reviewable push** counts the App's
+   approval only when someone other than the App pushed last. A fixer that
+   pushes as the App (`aiFixer`, `agentFixer`) leaves that push for a person to
+   approve.
+
+A request for changes from an account with write access blocks the merge while
+it stands, as long as the ruleset requires a pull request at all.
+
+**Weigh this before you turn it on.** With **Required approvals** at 1, a clean
+AI review is enough to merge. Anyone who can open a pull request that the
+reviewer runs on can try to talk the model into a clean verdict from inside the
+diff. The `pull_request` review job also runs the pull request's own build file
+with the App's credentials, so an author with push access can change the
+reviewer's configuration in their branch, or use the token directly. That
+exposure exists whether or not `.approve()` is on. What `.approve()` changes is
+that the App's approval now merges. The generated workflow reviews only pull
+requests from the repository itself, not from forks, so this is everyone with
+push access. To keep a person in the loop, set **Required approvals** to 2: the
+App's approval then counts as one of them. Or keep 1, so the App's approval
+alone makes a pull request mergeable, and restrict who merges: tick **Restrict
+updates** in the ruleset and make the maintainers its only bypass actors, for
+pull requests only. A person then still signs off every merge.
+
 ## Token usage
 
 If the provider's response reports token counts, the review prints them as a
@@ -644,9 +836,9 @@ commenting above. Output shape per host:
 | `host`        | Default path                              | What's generated                                                                                                                                                                                                                                                                                   |
 | ------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"github"`    | `.github/workflows/ai-review.yml`         | Full workflow — fork-gated, harden-runner + pinned checkout (egress audited, or blocked to `allowedEndpoints` plus each reviewer's provider host with `egress: "block"`), base-branch fetch, `pull-requests: write` if any reviewer comments, and any `secrets` the spec names on the review step. |
-| `"gitlab"`    | `.gitlab/ai-review.gitlab-ci.yml`         | Merge-request-only job snippet on `denoland/deno:latest`. **Include from your `.gitlab-ci.yml`** (`include: { local: '.gitlab/ai-review.gitlab-ci.yml' }`). GitLab project-level CI variables flow into the job automatically — no `variables:` block emitted.                                     |
+| `"gitlab"`    | `.gitlab/ai-review.gitlab-ci.yml`         | Merge-request-only job snippet on `node:26`. **Include from your `.gitlab-ci.yml`** (`include: { local: '.gitlab/ai-review.gitlab-ci.yml' }`). GitLab project-level CI variables flow into the job automatically — no `variables:` block emitted.                                                  |
 | `"azure"`     | `pipelines/ai-review.azure-pipelines.yml` | PR-only job snippet. Each reviewer's secret is wired into the script step's `env:` block as `$(NAME)` (Azure doesn't expose pipeline secrets as env vars by default); `SYSTEM_ACCESSTOKEN` is added when any reviewer uses `.comment()`. **Use as a template** from your main pipeline.            |
-| `"bitbucket"` | `bitbucket-pipelines.yml`                 | Pull-request-only step on `denoland/deno:latest`, written to the repo-root pipelines file Bitbucket expects (it has no `include` mechanism). Repository variables flow into the step automatically — no env block emitted; map your secrets as **secured** repository variables.                   |
+| `"bitbucket"` | `bitbucket-pipelines.yml`                 | Pull-request-only step on `node:26`, written to the repo-root pipelines file Bitbucket expects (it has no `include` mechanism). Repository variables flow into the step automatically — no env block emitted; map your secrets as **secured** repository variables.                                |
 
 ```ts
 // Declare one per host you care about — they share the same reviewers.
@@ -659,17 +851,18 @@ bbReview = aiReviewWorkflow({ host: "bitbucket", reviewers: [this.security] });
 ### On demand: a comment command
 
 The `pull_request` job skips a fork's pull request, and must: `./zuke review`
-runs the branch's own `zuke.ts`, launcher and imports, and a same-repository
+runs the branch's own `build.ts`, launcher and imports, and a same-repository
 branch runs with the reviewers' keys and a `pull-requests: write` token in the
 environment. Running that on a fork's code would hand the secrets to whoever
 opened the pull request. Mirroring the fork's branch into the repository does
 not change that — it is still the fork's code that runs.
 
 A reviewer that takes commands adds the flow that does cover forks. Name the
-mention maintainers address it by, and the generator adds a second job that runs
-the review **from the default branch's checkout, with the pull request fetched
-as data** whenever a maintainer comments `<mention> review` or
-`<mention> accept …` on any pull request:
+mention maintainers address it by, and the generator adds the jobs that run the
+review whenever a maintainer comments `<mention> review` or `<mention> accept …`
+on any pull request. On a fork's pull request it reviews **from the default
+branch's checkout, with the pull request fetched as data**; on a same-repository
+pull request it re-runs the pull request's own `AI review` run:
 
 ```ts
 security = securityReviewer((r) =>
@@ -708,8 +901,13 @@ The generated job listens on `issue_comment` (GitHub delivers a pull request's
 conversation comments as issue comments) and runs only when every clause of its
 `if:` holds, all of them metadata GitHub asserts rather than anything in the
 comment's text: the comment is on a pull request; its author is not a bot
-account; and the body starts with one of the commands. The job holds no script
-and no `gh` of its own — two steps, both the build:
+account; and the body starts with one of the commands. It runs two steps, each a
+one-line `./zuke` call; every decision is the build's, in code, and none is in
+the workflow file. When the command can re-run the pull request's own review
+(below), the two steps are two jobs instead, because GitHub grants permissions
+per job, not per step: `commandPreflight` runs step 1 and is the only job
+granted `actions: write`, and `commandReview` runs step 2 after it, holding the
+reviewers' secrets and no `actions` scope.
 
 1. **Check the commenter may start a review** runs `./zuke review --preflight`
    with the job's `GITHUB_TOKEN` and nothing else: no provider key, no App key.
@@ -725,9 +923,46 @@ and no `gh` of its own — two steps, both the build:
    does not turn the run red: with no pre-filter anyone who can comment can type
    the command, and a red run for each would be noise and a lever anyone could
    pull.
-2. **AI review with Zuke** runs only when that step passed, with the keys. Its
-   reviewers check the commenter again — the same answer, looked up once per run
-   — so the gate also holds on a core with no preflight phase.
+
+   For an admitted commenter, the same preflight then **re-runs the pull
+   request's own review** (`hosts/github_rerun.ts` in `@zuke/ai`). It still
+   holds the job's `GITHUB_TOKEN` alone, with `actions: write`, which only the
+   preflight job is granted. That scope can also cancel and dispatch workflows,
+   so no job holding a reviewer's key gets it: the review, with its keys, its
+   dependencies and the Claude Code CLI, runs in `commandReview`, whose workflow
+   token has no `actions` scope. A secret that is itself a credential, such as a
+   GitHub App's private key, still carries whatever the App's installations
+   grant; give the review an App without Actions rights to close that too. The
+   preflight reads the pull request's head repository from GitHub's own record
+   of the pull request, never from the comment. For a same-repository pull
+   request it looks up this workflow's `pull_request` run for the pull request's
+   current head commit, completed and with this repository as its own head
+   repository, so a fork's run that shares the commit is never picked, and asks
+   GitHub to re-run it; the run must also list this pull request, so another
+   pull request's run from the same branch is never picked. That re-run is the
+   review: it reads the threads, adjudicates rebuttals, applies `accept`
+   commands, posts one assessment, and sets the `AI review` check the pull
+   request shows, so a passing verdict turns a red check green with no push and
+   no manual re-run. A re-run executes nothing a push by the branch's author had
+   not already executed with the same secrets. Only once GitHub accepted it does
+   the preflight set the step's `rerun=true` output and react 👍 on the command
+   comment; any failure leaves the output unset. The preflight job hands
+   `commandReview` two outputs, `allowed` (step 1 passed) and `rerun`. The
+   generator turns the re-run on (`ZUKE_REVIEW_RERUN`), and generates the
+   preflight job with `actions: write`, only when every secret the command adds
+   with `.secrets(...)` is also on the `pull_request` job, because the re-run
+   runs that job: a secret given to the command alone, such as App credentials
+   that let it resolve threads, would be missing from the re-run. Such a command
+   keeps both steps in one job, with no `actions: write`, and reviews there, as
+   step 2 describes, on every pull request.
+2. **AI review with Zuke** runs only when step 1 passed and re-ran nothing
+   (`allowed == 'true'` and `rerun != 'true'` from the preflight job): a fork's
+   pull request (whose push job never ran and must not), a pull request with no
+   completed run for its head commit, a run still in progress or too old for
+   GitHub to re-run, or an API error. It runs with the keys, exactly as before,
+   and its result stays in this run. Its reviewers check the commenter again —
+   the same answer, looked up once per run — so the gate also holds on a core
+   with no preflight phase.
 
 The job passes the commenter's login, the least role and the admitted logins as
 `ZUKE_REVIEW_ACTOR`, `ZUKE_REVIEW_ROLE` and `ZUKE_REVIEW_USERS`. A workflow
@@ -737,8 +972,8 @@ deliberately not in the gate: GitHub reports an organisation member whose
 membership is private as `CONTRIBUTOR` (it turned this repository's own
 maintainers away), and `MEMBER` and `COLLABORATOR` both include read-only
 accounts, so the field can neither admit nor refuse anyone correctly.
-`startsWith` is case-insensitive, and a reply that quotes the command
-(`> @acme-bot review`) does not start a run. The comment body is matched in the
+`startsWith` is case-insensitive, and a reply that quotes the command (`>
+@acme-bot review`) does not start a run. The comment body is matched in the
 expression and never interpolated into a `run:` line; the login reaches the
 build as env and is checked against the characters a login can contain before it
 is put in a URL.
@@ -758,14 +993,102 @@ anything. A literal `.diff((d) => d.text(...))` still wins, so tests are
 unaffected.
 
 That is the trust boundary the flow keeps: trusted code, untrusted input. The
-pull request's `zuke.ts`, suppressions and criteria never load, so it cannot
+pull request's `build.ts`, suppressions and criteria never load, so it cannot
 change the rules it is judged by from this flow; the maintainer's comment is the
 human gate, as it is for Dependabot's `@dependabot` commands; and the diff and
 the thread are the same untrusted text the reviewers already read. The job also
-passes `ZUKE_REVIEW_COMMENT`, the command comment's id, and each reviewer reacts
-👍 on that comment before it starts, so the maintainer sees the command was
-picked up without opening the Actions tab — then the
-[progress reactions](#progress-reactions) on the description take over.
+passes `ZUKE_REVIEW_COMMENT`, the command comment's id. When the job reviews
+itself, each reviewer reacts 👍 on that comment before it starts, so the
+maintainer sees the command was picked up without opening the Actions tab — then
+the [progress reactions](#progress-reactions) on the description take over. When
+it re-runs the pull request's own review instead, the re-run step reacts 👍 once
+GitHub accepted the re-run, and the re-run's reviewers then post the progress
+reactions as they do for a push.
+
+### Approving on push: a trusted push review
+
+By default only a command's review can approve: the `pull_request` job runs the
+pull request's own build, so it must never hold a key that can approve, and the
+App key `.approve(...)` posts with goes on the command alone. Each fix round
+then costs two model runs, the push review and the command review that approves.
+`push: "trusted"` makes the push review the one that approves:
+
+```ts
+reviewWorkflow = aiReviewWorkflow({
+  reviewers: [this.security],
+  push: "trusted",
+  command: (c) => c.secrets(this.appId, this.appKey),
+});
+```
+
+The `review` job then listens on `pull_request_target` (`opened`, `synchronize`,
+`reopened`, `ready_for_review`) instead of `pull_request`, keeps its id and
+name, and runs the way the command's review runs:
+
+- **Base-branch code only.** The prelude checks out what the event names, which
+  for `pull_request_target` is the pull request's base branch, never its head;
+  the generated workflow sets no `ref`, and the `zuke-build/zuke` action refuses
+  one on this event. `./zuke review` runs that build, its launcher and its
+  dependencies. The pull request's `build.ts`, suppressions and criteria never
+  load.
+- **The pull request is data.** The job sets `ZUKE_REVIEW_PR` to the event's
+  pull request number, and the reviewers fetch `refs/pull/<n>/merge` and diff
+  it, as [the command flow](#on-demand-a-comment-command) does. Nothing from the
+  pull request is executed; its diff and threads are untrusted text the
+  reviewers read and fence. `fetchBase` and `baseBranch` do not apply.
+- **Never on a fork.** The job's gate requires the head to be a branch of this
+  repository (`github.event.pull_request.head.repo.full_name ==
+  github.repository`), so a fork's pull request, which `pull_request_target`
+  would otherwise hand the secrets, gets no push review; a maintainer's command
+  still reviews it as data. Anyone who can push a branch here could already run
+  code with the repository's secrets from a workflow on that branch, so the job
+  adds no reader of a repository secret.
+- **The command's secrets.** The job receives everything the command's review
+  does, `.secrets(...)` on the command included, so `.approve(...)` approves on
+  push.
+- **The command's role check, on the approval.** Before it approves, the run
+  applies the command's `.role(...)` (`"write"` by default) and `.users(...)` to
+  the pull request's author and to everyone who pushed to its branch, read from
+  the repository's activity log. Reopening a pull request or marking it ready
+  therefore never clears someone else's push. If anyone is refused, the review
+  still runs and reports, but it holds the approval and says why; a command from
+  someone the check admits can then approve. A lookup that fails, or a log that
+  does not show the head's push, holds it too.
+
+It also changes how a command shares the pull request with a review in flight:
+one review of a pull request runs at a time, and the newest wins. A push cancels
+a running or queued review, as before. An admitted command now cancels one too,
+instead of queueing a second model run behind it: the run that finishes is the
+one that read the latest threads and `accept` commands. The commenter is checked
+first in `commandPreflight`, which holds only `GITHUB_TOKEN`, re-runs nothing
+and enters no concurrency group, so a stranger's refused command cannot cancel a
+review; `commandReview` runs only when it admitted the commenter. A cancelled
+run stops where it is, as a superseded push review always has, so a review
+cancelled while posting may leave part of its output behind for the run that
+replaced it to read.
+
+Three things behave differently from the `pull_request` job:
+
+- **The check is not the gate.** A command's review cancels a running push
+  review, and its own run is an `issue_comment` run that GitHub does not show as
+  a check on the pull request's head, so the `AI review` check can end
+  cancelled. With a trusted push review, make the App's approval the required
+  gate, not the `AI review` check.
+- **The merge ref may lag a push.** GitHub computes `refs/pull/<n>/merge`
+  asynchronously, and `pull_request_target` does not wait for it as
+  `pull_request` does. A run that fetches the previous head's merge reviews that
+  head; its approval fails closed (the head moved, so nothing is approved), and
+  `<mention> review` or the next push reviews the new head. A pull request with
+  merge conflicts has no merge ref and fails the review, as on the command.
+- **Bot pull requests are reviewed, never approved, on push.** A bot account
+  does not pass the role check, as author or as pusher, so a maintainer's
+  command approves such a pull request. Check what secrets GitHub gives a
+  `pull_request_target` run for your Dependabot or other bot pull requests; a
+  run without the keys reviews nothing.
+
+Without `push`, or with `push: "untrusted"`, the generated workflow is the same
+as before, byte for byte. `push: "trusted"` is GitHub only; another host refuses
+it.
 
 ### Who the reviews post as
 
@@ -826,11 +1149,11 @@ that resolves its threads needs, because most threads are answered on push runs;
 repository whose pull-request job you would hand them to: it executes the pull
 request's own build, so everyone who can push a branch can read what it holds,
 while a fork's run receives no secrets from GitHub at all and the job's gate
-skips it besides. A job holding such a key should also block egress:
-`egress: "block"` with `allowedEndpoints` naming what the launcher and module
-resolution reach, and the generator adds each reviewer's provider host itself.
-Comments an App posts do trigger `issue_comment` workflows (unlike
-`GITHUB_TOKEN`'s), which is what the bot check in the gate is for.
+skips it besides. A job holding such a key should also block egress: `egress:
+"block"` with `allowedEndpoints` naming what the launcher and module resolution
+reach, and the generator adds each reviewer's provider host itself. Comments an
+App posts do trigger `issue_comment` workflows (unlike `GITHUB_TOKEN`'s), which
+is what the bot check in the gate is for.
 
 **On GitLab, Azure DevOps and Bitbucket.** There is no App to mint from and no
 comment-started job to generate; a bot identity there is a token variable — a
@@ -846,13 +1169,18 @@ private key, which only its owner holds, so it cannot be shared without a hosted
 service standing between the key and every installation. Name your own, or none.
 
 The command is GitHub-only; the other hosts render no comment job. Every job of
-the workflow shares one concurrency group keyed on the pull request number,
-since `github.ref` is the default branch for every comment-started run. Sharing
-it is what keeps the state block whole: each run reads the reviewer's state and
-writes it back, so two runs in flight at once would each post the state they
-started from, and the later post would drop what the earlier run recorded. A
-push cancels the run in flight, whose head it superseded; a comment-started run
-queues behind it and starts from the state it posted.
+the workflow that reviews shares one concurrency group keyed on the pull request
+number, since `github.ref` is the default branch for every comment-started run.
+Sharing it is what keeps the state block whole: each run reads the reviewer's
+state and writes it back, so two runs in flight at once would each post the
+state they started from, and the later post would drop what the earlier run
+recorded. A push cancels the run in flight, whose head it superseded; a
+comment-started run queues behind it and starts from the state it posted.
+`commandPreflight` is in the group too, so a command waits for a review in
+flight, then re-runs it once completed; were it outside, it could re-run a run
+that had just finished while the command's own review was posting, and the
+re-run's job would cancel that review mid-post. The re-run's job may cancel the
+preflight instead, which skips `commandReview`: the re-run reviews.
 
 ### Answering a rebuttal without a push
 
@@ -862,10 +1190,11 @@ starts reads every thread and every quoting comment on the pull request,
 adjudicates each rebuttal, and replies where it was made: an accepted rebuttal
 closes the thread as dismissed, and one that does not hold gets an "upheld"
 reply naming the gap, so the maintainer can reply again and comment the command
-again to continue the discussion. The command runs from the default branch with
-the pull request fetched as data, so it works for a same-repository pull request
-exactly as for a fork's, and it reads the same state block and threads the
-push-started run writes, whichever bot account each posts as.
+again to continue the discussion. On a fork's pull request the command reviews
+from the default branch with the pull request fetched as data; on a
+same-repository pull request it re-runs the pull request's own review. Either
+way it reads the same state block and threads the push-started run writes,
+whichever bot account each posts as.
 
 The workflow deliberately does **not** run on every reply in a thread. A busy
 review has many replies, and a run for each would snowball into reviews of the
@@ -916,7 +1245,8 @@ the next run, whichever starts it, and the panel leaves the `review` row out.
 
 Zuke's own build gates the `review` target with **two reviewers** on every
 internal PR — an OpenAI security scan and an OpenAI code-quality review sharing
-one key. In [`zuke.ts`](../zuke.ts):
+one key. An abridged excerpt of [`build.ts`](../build.ts), which imports
+`EnvTasks` from `@zuke/core`:
 
 ```ts
 openaiKey = parameter("OpenAI API key for the AI security review")
@@ -927,12 +1257,12 @@ openaiKey = parameter("OpenAI API key for the AI security review")
 aiBudget = budget((b) => b.maxTokens(500_000));
 
 securityReview = securityReviewer((r) =>
-  r.provider("openai") // default model: gpt-5.4-mini
+  r.provider("openai") // default model: gpt-6-luna
     .apiKey(this.openaiKey)
     .budget(this.aiBudget) // shared with the other reviewer and the lint fixer
     .skipIfKeyMissing() // skip + announce when the key is absent (local runs)
     .comment() // upsert the assessment onto the PR (uses GITHUB_TOKEN)
-    .diff((d) => d.base(Deno.env.get("ZUKE_REVIEW_BASE") ?? "origin/master"))
+    .diff((d) => d.base(EnvTasks.get("ZUKE_REVIEW_BASE") ?? "origin/master"))
     .maxDiffTokens(20000)
     .failWhen((g) => g.scoreAbove(5))
     .onError("warn")
@@ -947,7 +1277,7 @@ generalReview = genericReviewer((r) =>
     // The built-in rubric covers code quality/maintainability already;
     // `.criteria(...)` is optional fine-tuning with project-specific notes.
     .criteria("Strict TypeScript on Deno: no `any`, no `as`; task-shaped API.")
-    .diff((d) => d.base(Deno.env.get("ZUKE_REVIEW_BASE") ?? "origin/master"))
+    .diff((d) => d.base(EnvTasks.get("ZUKE_REVIEW_BASE") ?? "origin/master"))
     .maxDiffTokens(20000)
     .failWhen((g) => g.scoreAbove(5))
     .onError("warn")
@@ -969,23 +1299,27 @@ self-heals lint failures, so every pass drawing on that key — review, verify,
 adjudication, and the fixer — draws down the same 500k-token cap. That number is
 a runaway guard rather than a throttle: a normal run costs a small fraction of
 it (the diff alone is capped at 20k tokens), so it only bites if something
-loops. Exhausting it **skips**, never fails — the reviewer prints
-`AI budget exhausted — <spend> of 500,000 tokens` on the console and in the
-summary, and the lint failure the fixer would have healed simply stands.
+loops. Exhausting it **skips**, never fails — the reviewer prints `AI budget
+exhausted — <spend> of 500,000 tokens` on the console and in the summary, and
+the lint failure the fixer would have healed simply stands.
 
 `.skipIfKeyMissing()` replaces an `.onlyWhen(() => this.openaiKey.isSet_())`
 gate on the target: rather than the target vanishing silently when a key is
 absent, the reviewer runs, sees no key, and prints a "skipped — no API key" line
 (and a matching job-summary note). The
-[`ai-review.yml`](../.github/workflows/ai-review.yml) workflow runs
-`./zuke review` in two ways. On every same-repository pull request it runs as
-the `pull_request` job — non-fork only, so the secrets are never exposed to code
-the repository does not control — passing `OPENAI_API_KEY` and the
-`GITHUB_TOKEN` for the comments. And on any pull request, a fork's included, a
-maintainer starts it by commenting `@zuke-build review`: the
+[`ai-review.yml`](../.github/workflows/ai-review.yml) workflow runs `./zuke
+review` in two ways. On every same-repository pull request it runs as the
+`pull_request` job — non-fork only, so the secrets are never exposed to code the
+repository does not control — passing `OPENAI_API_KEY` and the `GITHUB_TOKEN`
+for the comments. And on any pull request, a fork's included, a maintainer
+starts it by commenting `@zuke-build review`: the
 [comment command](#on-demand-a-comment-command) job, derived from the reviewers'
 `commands("@zuke-build")`, runs the same target from master's checkout with that
 pull request fetched as data, posts as `zuke-build[bot]` (both reviewers share
 one `GhTasks.appTokenSource` pinned to this repository and narrowed to comments,
 reactions and thread resolution), and each reviewer reacts 👍 on the comment
-first. Each assessment lands in that run's job summary and as a PR comment.
+first. On a same-repository pull request the command job re-runs the pull
+request's own `AI review` run instead of reviewing itself (this repository gives
+the App secrets to both jobs, so it does), so the check follows the latest
+verdict and the re-run step reacts 👍 in the reviewers' place. Each assessment
+lands in the reviewing run's job summary and as a PR comment.

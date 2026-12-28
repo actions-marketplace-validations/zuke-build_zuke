@@ -20,16 +20,14 @@
  * their shared prerequisite a single time.
  */
 
+import { runtimeFacts } from "./runtime.ts";
+import process from "node:process";
 import type { Build, BuildResult } from "./build.ts";
 import { defaultReadEnv, messageOf } from "./internal.ts";
 import { resolveOutputMode } from "./output_mode.ts";
 import { escapingReporter, type Reporter } from "./reporter.ts";
 export type { Reporter } from "./reporter.ts";
-import {
-  composeOutput,
-  emitActionsMasks,
-  writeJobSummary,
-} from "./execute_output.ts";
+import { composeOutput, writeJobSummary } from "./execute_output.ts";
 import { buildRunPlan } from "./run_plan.ts";
 import {
   applyAffectedSkips,
@@ -41,6 +39,11 @@ import {
 import { openRunState } from "./execute_state.ts";
 import { paramOverrideEvent, recordedParams } from "./state/record.ts";
 import type { HeldLease } from "./state/run_lease.ts";
+import {
+  checkStatusPollMs,
+  RUN_STATUS_POLL_MS,
+  watchRunStatus,
+} from "./state/status_watch.ts";
 import { settleCancelledRun } from "./execute_cancel.ts";
 import { resolveFailureDispositions } from "./on_failure.ts";
 import { cancelledElsewhere } from "./cancel.ts";
@@ -71,13 +74,16 @@ import { absolutePath } from "./path.ts";
 import type { TargetBuilder } from "./target.ts";
 import type { ActorKind, RunRecord } from "./state/types.ts";
 import { withAmbientSignal } from "./ambient_signal.ts";
-import { withAmbientRedactor } from "./ambient_redactor.ts";
+import {
+  announceRunRedactor,
+  withAmbientRedactor,
+} from "./ambient_redactor.ts";
 import { runPreflights } from "./preflight.ts";
 import type { StateStore } from "./state/store.ts";
 import type { Plugin, RunInfo } from "./plugin.ts";
 import type { Renderer } from "./renderer.ts";
 import { type BannerFacts, bannerLines } from "./banner.ts";
-import { detectCiHost, isCI } from "./host.ts";
+import { detectCiHost, isCI, platformLabel } from "./host.ts";
 import { VERSION } from "./version.ts";
 
 /** Options for {@link execute}. */
@@ -135,7 +141,7 @@ export interface ExecuteOptions {
   params?: Record<string, string>;
   /**
    * Reads an environment variable as a parameter fallback. Defaults to
-   * `Deno.env.get` (returning `undefined` when env access is unavailable);
+   * the process environment (returning `undefined` when env access is unavailable);
    * overridable so parameter resolution can be tested hermetically.
    */
   readEnv?: (name: string) => string | undefined;
@@ -233,6 +239,14 @@ export interface ExecuteOptions {
    * `resumeRun`.
    */
   resume?: ResumeState;
+  /**
+   * How often a run with durable state re-reads its own record, in
+   * milliseconds, to notice that another process cancelled or settled it.
+   * Defaults to five seconds. A body that writes nothing for minutes still
+   * stops within this interval of a `zuke cancel` elsewhere: the run's signal
+   * aborts, which ends its `$` commands. Must be a positive whole number.
+   */
+  statusPollMs?: number;
 }
 
 /** The continuation state {@link resumeRun} hands to {@link execute} on a resume. */
@@ -268,13 +282,15 @@ export async function execute(
   options: ExecuteOptions = {},
 ): Promise<BuildResult> {
   const {
-    baseReporter,
     reporter,
     redactor,
     writesToConsole,
     style,
     renderer,
   } = composeOutput(options);
+  // A caller capturing this run's raw output (the MCP server's run tools) masks
+  // it with the same redactor afterwards.
+  announceRunRedactor(redactor);
   // The sink for lines this module and its helpers compose themselves: a run id
   // or status another process wrote into the shared state store, a failing
   // service's stderr, a warning a remote cache server returned, a plugin's
@@ -286,6 +302,8 @@ export async function execute(
   // the grouping it closes.
   const messages = style.github ? escapingReporter(reporter) : reporter;
   const skip = new Set(options.skip ?? []);
+  const statusPollMs = options.statusPollMs ?? RUN_STATUS_POLL_MS;
+  checkStatusPollMs(statusPollMs);
 
   const readEnv = options.readEnv ?? defaultReadEnv;
   const { params, errors: paramErrors } = await resolveRunParameters(
@@ -295,16 +313,8 @@ export async function execute(
     options.prompt ?? defaultPrompt,
     redactor,
   );
-  // Gated on `writesToConsole` so an embedded `execute()` is never handed a raw
-  // secret — see emitActionsMasks for why the directive bypasses the redactor.
-  if (style.github && writesToConsole) {
-    const secrets: string[] = [];
-    for (const p of params.values()) {
-      const value = p.secret_ ? p.stringValue_() : undefined;
-      if (value !== undefined && value !== "") secrets.push(value);
-    }
-    emitActionsMasks(secrets, baseReporter);
-  }
+  // Under GitHub Actions the redactor itself emits `::add-mask::` for each
+  // secret as it is registered — see ActionsMaskingRedactor in execute_output.
   // A preflight-only run is how a workflow asks "may this run?" in a step that
   // deliberately holds no secrets, so the parameters those secrets fill are
   // missing by design there. Nothing runs that would read them; a preflight
@@ -393,7 +403,7 @@ export async function execute(
   // store. A directory named `::error::…` would otherwise reach a runner's log
   // as a live command.
   if (writesToConsole && showBanner(options.banner, readEnv)) {
-    const facts = runtimeFacts(runId, readEnv, style.width);
+    const facts = gatherBannerFacts(runId, readEnv, style.width);
     for (const line of bannerLines(facts, style.color)) messages.info(line);
   }
 
@@ -609,6 +619,13 @@ export async function execute(
     );
   };
 
+  // Watch the record while targets run, so a cancel from another process
+  // reaches a body that writes nothing. Stopped once they have all stopped:
+  // past that point the settlement below is this process's own write.
+  const statusWatch = writer === undefined ? undefined : watchRunStatus(
+    (stopped) => writer.checkSettledElsewhere(stopped),
+    statusPollMs,
+  );
   let run: RunOutcome;
   try {
     // Run the plan inside the ambient-signal scope so a plain `$` in a target
@@ -624,6 +641,7 @@ export async function execute(
       () => withAmbientRedactor(redactor, runPlan),
     );
   } finally {
+    statusWatch?.stop();
     if (options.signal !== undefined) {
       options.signal.removeEventListener("abort", onCancel);
     }
@@ -833,12 +851,14 @@ async function resolveCache(
   if (option === false) return undefined;
   if (typeof option === "object") return option;
   if (!order.some(isCacheable)) return undefined;
-  const root = findConfigDir(Deno.cwd(), pathExists) ?? Deno.cwd();
+  const root = findConfigDir(process.cwd(), pathExists) ?? process.cwd();
   const storePath = absolutePath(root)(ARTIFACT_DIR, CACHE_FILE).path;
   const remote = resolveRemoteStore(remoteOption, build.remoteCache(), readEnv);
+  const signingKey = readEnv("ZUKE_REMOTE_CACHE_SIGNING_KEY");
   return await openCache(storePath, defaultCacheHost, {
     remote,
     warn: (message) => reporter.info(message),
+    signingKey: signingKey === "" ? undefined : signingKey,
   });
 }
 
@@ -865,22 +885,25 @@ function showBanner(
  * The facts the banner reports, read from the runtime here so
  * {@link bannerLines} stays pure and unit-testable without an environment.
  */
-function runtimeFacts(
+function gatherBannerFacts(
   runId: string,
   readEnv: (name: string) => string | undefined,
   width: number,
 ): BannerFacts {
+  const runtime = runtimeFacts();
   return {
     version: VERSION,
-    deno: Deno.version.deno,
-    platform: `${Deno.build.os}-${Deno.build.arch}`,
+    runtime: runtime.standalone
+      ? undefined
+      : `${runtime.name} ${runtime.version}`,
+    platform: platformLabel(),
     // Both, because they answer different questions: `isCI` knows the systems
     // with no `CiHost` name (Jenkins, CircleBuild, a bare `CI=true`) and
     // decides the art; `detectCiHost` names the four Zuke supports.
     ci: isCI(readEnv),
     host: detectCiHost(readEnv),
     runId,
-    cwd: Deno.cwd(),
+    cwd: process.cwd(),
     width,
   };
 }

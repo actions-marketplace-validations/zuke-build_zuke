@@ -1,8 +1,15 @@
 # Using Zuke in a Node/npm project
 
-Zuke can drive a Node project's build without touching its dependencies — build
-logic in a `build/` folder that lives next to the code. Deno is the only
-prerequisite (it runs the build; your app keeps its Node toolchain):
+The simplest way is a build that runs on Node: `zuke setup` in the project root
+writes `build.ts`, adds `@zuke/core` to `package.json` and scaffolds launchers
+that bootstrap Node (see [Getting started](./getting-started.md)). Your app and
+its build then share one toolchain and one lockfile.
+
+To keep the app's `package.json` free of Zuke instead, the build can live in a
+`build/` folder of its own and run on Deno, while the app keeps its Node
+toolchain. Builds on Deno are supported until **October 2027** (see
+[Moving to Node](./moving-to-node.md)); the rest of this page is that layout,
+for which Deno is the only prerequisite:
 
 ```
 my-app/
@@ -78,13 +85,13 @@ Now `npm run build` runs the default pipeline, `npm run build -- test` runs one
 target, and `npm run build -- --list` / `-- graph` show what the build can do —
 no one has to learn Deno commands.
 
-> **`zuke` command note.** The [`zuke` command](./install.md) runs the `zuke.ts`
-> beside the project's `zuke.json` marker at the repo root, as does the
-> bootstrap launcher (`./zuke` / `zuke.ps1`) it stands in for — neither knows
-> about a `build/` subdirectory. With this layout, invoke the build directly
-> with `deno run -A build/zuke.ts` (or the `npm run build` script above), not
-> `zuke`. If you'd rather use `zuke`, put `zuke.ts` at the repo root instead of
-> under `build/` — the layout `zuke setup` scaffolds.
+> **`zuke` command note.** The [`zuke` command](./install.md) runs the build
+> file that the project's `zuke.json` names (`build.ts` by default) at the repo
+> root, as does the bootstrap launcher (`./zuke` / `zuke.ps1`) it stands in for
+> — neither knows about a `build/` subdirectory. With this layout, invoke the
+> build directly with `deno run -A build/zuke.ts` (or the `npm run build` script
+> above), not `zuke`. If you'd rather use `zuke`, put the build file at the repo
+> root instead of under `build/` — the layout `zuke setup` scaffolds.
 
 ## Other package managers
 
@@ -92,8 +99,8 @@ The same pattern applies to the other JS package managers, each with its own
 wrapper: [`@zuke/bun`](../packages/bun) (`BunTasks` — also `bun test`),
 [`@zuke/pnpm`](../packages/pnpm) (`PnpmTasks`, with `--filter` for workspaces),
 and [`@zuke/yarn`](../packages/yarn) (`YarnTasks`, Classic and Berry). For
-example, `await PnpmTasks.install((s) => s.frozenLockfile())` or
-`await BunTasks.run((s) => s.script("build"))`.
+example, `await PnpmTasks.install((s) => s.frozenLockfile())` or `await
+BunTasks.run((s) => s.script("build"))`.
 
 To download and run a package binary in one step, [`@zuke/npx`](../packages/npx)
 (`NpxTasks`) wraps `npx` — npm's sibling of `bun x` and `pnpm dlx`. For example,

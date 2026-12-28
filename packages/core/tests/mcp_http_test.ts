@@ -1,8 +1,16 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertStringIncludes } from "./_assert.ts";
-import { Build, type McpRequestContext, target } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertStringIncludes } from "../../../tests/_assert.ts";
+import { within } from "../../../tests/_until.ts";
+import {
+  Build,
+  FileTasks,
+  type McpRequestContext,
+  NetTasks,
+  target,
+} from "../mod.ts";
 import type { JsonRpcResponse } from "../src/mcp/jsonrpc.ts";
 import { McpServer } from "../src/mcp/server.ts";
 import { originAllowed, serveHttp } from "../src/mcp/http.ts";
@@ -33,7 +41,11 @@ async function startHttp(
     ctx: McpRequestContext,
     identity?: ResolvedIdentity,
   ) => Promise<JsonRpcResponse | null>,
-  opts: { token?: string; authenticator?: McpAuthenticator } = {},
+  opts: {
+    token?: string;
+    authenticator?: McpAuthenticator;
+    unqueued?: (message: unknown) => boolean;
+  } = {},
 ): Promise<{ port: number; stop: () => Promise<void> }> {
   const ac = new AbortController();
   let setPort = (_: number) => {};
@@ -43,6 +55,7 @@ async function startHttp(
     port: 0,
     token: opts.token,
     authenticator: opts.authenticator,
+    unqueued: opts.unqueued,
     signal: ac.signal,
     onListen: (a) => setPort(a.port),
   });
@@ -56,7 +69,7 @@ async function startHttp(
   };
 }
 
-Deno.test("http transport answers a POST JSON-RPC request", async () => {
+test("http transport answers a POST JSON-RPC request", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -74,7 +87,67 @@ Deno.test("http transport answers a POST JSON-RPC request", async () => {
   }
 });
 
-Deno.test("http transport rejects a non-POST with 405", async () => {
+test("http transport answers an unqueued message beside its queue", async () => {
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  const order: string[] = [];
+  const s = await startHttp(async (m) => {
+    const method = typeof m === "object" && m !== null && "method" in m
+      ? String(m.method)
+      : "";
+    // The slow call waits for a later one, which a queue would never reach.
+    if (method === "slow") await held;
+    if (method === "fast") release();
+    order.push(method);
+    return { jsonrpc: "2.0", id: 1, result: {} };
+  }, { unqueued: (m) => JSON.stringify(m).includes('"slow"') });
+  try {
+    const post = (method: string) =>
+      fetch(`http://127.0.0.1:${s.port}/`, {
+        method: "POST",
+        body: rpc(method, 1),
+      }).then((res) => res.json());
+    const slow = post("slow");
+    await within(
+      5_000,
+      "the queued call, behind the unqueued one",
+      post("fast"),
+    );
+    await slow;
+    assertEquals(order, ["fast", "slow"]);
+  } finally {
+    release();
+    await s.stop();
+  }
+});
+
+test("http transport hands a call a signal that aborts when the server shuts down", async () => {
+  let inFlight = () => {};
+  const started = new Promise<void>((done) => (inFlight = done));
+  let gone = () => {};
+  const sawAbort = new Promise<void>((done) => (gone = done));
+  const s = await startHttp(async (_m, ctx) => {
+    inFlight();
+    // A long call that ends only when its caller is gone, as wait_run does.
+    await new Promise((done) => {
+      ctx.signal?.addEventListener("abort", done, { once: true });
+    });
+    gone();
+    return { jsonrpc: "2.0", id: 1, result: {} };
+  }, { unqueued: () => true });
+  // The response may never arrive: the shutdown can drop the connection.
+  const call = fetch(`http://127.0.0.1:${s.port}/`, {
+    method: "POST",
+    body: rpc("long", 1),
+  }).then((res) => res.body?.cancel(), () => {});
+  await within(5_000, "the long call to start", started);
+  const stopping = s.stop();
+  await within(5_000, "the call to see the shutdown", sawAbort);
+  await within(5_000, "the server to stop", stopping);
+  await call;
+});
+
+test("http transport rejects a non-POST with 405", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -86,7 +159,7 @@ Deno.test("http transport rejects a non-POST with 405", async () => {
   }
 });
 
-Deno.test("originAllowed enforces the loopback / allow-list rules", () => {
+test("originAllowed enforces the loopback / allow-list rules", () => {
   // No Origin (a CLI/MCP client) is always allowed.
   assertEquals(originAllowed(null, undefined, "127.0.0.1"), true);
   // On a loopback bind, only loopback origins pass.
@@ -126,7 +199,7 @@ Deno.test("originAllowed enforces the loopback / allow-list rules", () => {
   );
 });
 
-Deno.test("http transport rejects a cross-origin browser request (drive-by guard)", async () => {
+test("http transport rejects a cross-origin browser request (drive-by guard)", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -151,7 +224,7 @@ Deno.test("http transport rejects a cross-origin browser request (drive-by guard
   }
 });
 
-Deno.test("http transport answers unparseable JSON with a 400 parse error", async () => {
+test("http transport answers unparseable JSON with a 400 parse error", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -167,7 +240,7 @@ Deno.test("http transport answers unparseable JSON with a 400 parse error", asyn
   }
 });
 
-Deno.test("http transport refuses an oversized body with 413", async () => {
+test("http transport refuses an oversized body with 413", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -197,7 +270,7 @@ Deno.test("http transport refuses an oversized body with 413", async () => {
   }
 });
 
-Deno.test("http transport answers a notification with 202 and no body", async () => {
+test("http transport answers a notification with 202 and no body", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m));
   try {
@@ -212,7 +285,7 @@ Deno.test("http transport answers a notification with 202 and no body", async ()
   }
 });
 
-Deno.test("http transport enforces a configured bearer token", async () => {
+test("http transport enforces a configured bearer token", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m), {
     token: "swordfish",
@@ -266,7 +339,7 @@ Deno.test("http transport enforces a configured bearer token", async () => {
   }
 });
 
-Deno.test("serveMcp serves over HTTP on loopback", async () => {
+test("serveMcp serves over HTTP on loopback", async () => {
   const ac = new AbortController();
   let setPort = (_: number) => {};
   const portReady = new Promise<number>((r) => (setPort = r));
@@ -291,7 +364,7 @@ Deno.test("serveMcp serves over HTTP on loopback", async () => {
   }
 });
 
-Deno.test("serveMcp refuses a non-loopback HTTP bind without a token", async () => {
+test("serveMcp refuses a non-loopback HTTP bind without a token", async () => {
   const origErr = console.error;
   const errs: string[] = [];
   console.error = (...a: unknown[]) => void errs.push(a.join(" "));
@@ -308,7 +381,7 @@ Deno.test("serveMcp refuses a non-loopback HTTP bind without a token", async () 
   }
 });
 
-Deno.test("serveMcp applies the build's identity hook to HTTP requests", async () => {
+test("serveMcp applies the build's identity hook to HTTP requests", async () => {
   // A build declaring a per-call identity hook via the override seam.
   class Guarded extends Build {
     deploy = target().description("Deploy").executes(() => {});
@@ -320,7 +393,7 @@ Deno.test("serveMcp applies the build's identity hook to HTTP requests", async (
       };
     }
   }
-  const dir = await Deno.makeTempDir();
+  const dir = await FileTasks.makeTempDirectory();
   const store = new FileSystemStateStore(`${dir}/runs`, defaultStateHost);
   const ac = new AbortController();
   let setPort = (_: number) => {};
@@ -367,11 +440,11 @@ Deno.test("serveMcp applies the build's identity hook to HTTP requests", async (
   } finally {
     ac.abort();
     await finished;
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("serveMcp prints an HTTP banner naming the mode and (lack of) auth", async () => {
+test("serveMcp prints an HTTP banner naming the mode and (lack of) auth", async () => {
   const origErr = console.error;
   const banner: string[] = [];
   console.error = (...a: unknown[]) => void banner.push(a.join(" "));
@@ -401,7 +474,7 @@ Deno.test("serveMcp prints an HTTP banner naming the mode and (lack of) auth", a
   assertEquals(text.includes("registry"), false);
 });
 
-Deno.test("http transport answers a refusal with the authenticator's own status", async () => {
+test("http transport answers a refusal with the authenticator's own status", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m), {
     authenticator: {
@@ -476,7 +549,7 @@ Deno.test("http transport answers a refusal with the authenticator's own status"
   }
 });
 
-Deno.test("http transport hands the resolved identity to the handler", async () => {
+test("http transport hands the resolved identity to the handler", async () => {
   const server = new McpServer(new Demo());
   const seen: (ResolvedIdentity | undefined)[] = [];
   const views: { method: string; hasBody: boolean }[] = [];
@@ -537,7 +610,7 @@ Deno.test("http transport hands the resolved identity to the handler", async () 
   ]);
 });
 
-Deno.test("http transport authenticates after the method, Origin and token checks", async () => {
+test("http transport authenticates after the method, Origin and token checks", async () => {
   const server = new McpServer(new Demo());
   let calls = 0;
   const s = await startHttp((m) => server.handleMessage(m), {
@@ -593,7 +666,7 @@ Deno.test("http transport authenticates after the method, Origin and token check
   }
 });
 
-Deno.test("http transport refuses an unauthenticated caller before reading its body", async () => {
+test("http transport refuses an unauthenticated caller before reading its body", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m), {
     authenticator: {
@@ -623,7 +696,7 @@ Deno.test("http transport refuses an unauthenticated caller before reading its b
   }
 });
 
-Deno.test("http transport answers a throwing authenticator with the bare 401", async () => {
+test("http transport answers a throwing authenticator with the bare 401", async () => {
   const server = new McpServer(new Demo());
   const s = await startHttp((m) => server.handleMessage(m), {
     authenticator: {
@@ -647,7 +720,7 @@ Deno.test("http transport answers a throwing authenticator with the bare 401", a
   }
 });
 
-Deno.test("serveMcp refuses a build declaring both mcpAuth() and mcpIdentity()", async () => {
+test("serveMcp refuses a build declaring both mcpAuth() and mcpIdentity()", async () => {
   // Two gates on one build: one would silently win, so the server refuses to
   // start instead of leaving the other one only *looking* enforced.
   class Ambiguous extends Build {
@@ -673,7 +746,7 @@ Deno.test("serveMcp refuses a build declaring both mcpAuth() and mcpIdentity()",
   }
 });
 
-Deno.test("serveMcp accepts a non-loopback bind authenticated by mcpAuth()", async () => {
+test("serveMcp accepts a non-loopback bind authenticated by mcpAuth()", async () => {
   class Guarded extends Build {
     lint = target().description("Lint").executes(() => {});
     override mcpAuth(): McpAuthenticator {
@@ -697,7 +770,7 @@ Deno.test("serveMcp accepts a non-loopback bind authenticated by mcpAuth()", asy
   assertEquals(await finished, 0);
 });
 
-Deno.test("serveMcp's HTTP banner names the authenticator", async () => {
+test("serveMcp's HTTP banner names the authenticator", async () => {
   class Guarded extends Build {
     lint = target().description("Lint").executes(() => {});
     override mcpAuth(): McpAuthenticator {
@@ -739,7 +812,7 @@ Deno.test("serveMcp's HTTP banner names the authenticator", async () => {
   assertStringIncludes(both, "authenticator + bearer token");
 });
 
-Deno.test("serveMcp applies the build's mcpAuth() to HTTP requests", async () => {
+test("serveMcp applies the build's mcpAuth() to HTTP requests", async () => {
   // The general seam, refusing by *returning* a rejection rather than throwing.
   class Guarded extends Build {
     deploy = target().description("Deploy").executes(() => {});
@@ -758,7 +831,7 @@ Deno.test("serveMcp applies the build's mcpAuth() to HTTP requests", async () =>
       };
     }
   }
-  const dir = await Deno.makeTempDir();
+  const dir = await FileTasks.makeTempDirectory();
   const store = new FileSystemStateStore(`${dir}/runs`, defaultStateHost);
   const ac = new AbortController();
   let setPort = (_: number) => {};
@@ -805,17 +878,17 @@ Deno.test("serveMcp applies the build's mcpAuth() to HTTP requests", async () =>
   } finally {
     ac.abort();
     await finished;
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
 // ---- Regressions: a malformed Host, and what unlocks a non-loopback bind ----
 
-Deno.test("a Host the URL parser rejects still serves, with no request view", async () => {
+test("a Host the URL parser rejects still serves, with a request view on the bound address", async () => {
   // Deno builds `request.url` from the raw Host header and accepts hosts the
-  // WHATWG parser rejects (`Host: bad host`). Building the authenticator's view
-  // of such a request throws, so the view is simply absent — the headers, where
-  // a credential lives, are intact, and the exchange completes rather than
+  // WHATWG parser rejects (`Host: bad host`). Core's server puts such a request
+  // on its own bound address, on either runtime, so the authenticator gets its
+  // view as for any other request, and the exchange completes rather than
   // failing on a header the server itself accepted.
   const seen: Array<{ hasRequest: boolean; token: string | null }> = [];
   const authenticator: McpAuthenticator = {
@@ -838,7 +911,7 @@ Deno.test("a Host the URL parser rejects still serves, with no request view", as
   );
   try {
     // A raw socket, because `fetch` will not send a Host this malformed.
-    const conn = await Deno.connect({ hostname: "127.0.0.1", port: s.port });
+    const conn = await NetTasks.connect(s.port);
     const body = '{"jsonrpc":"2.0","id":1,"method":"tools/call"}';
     await conn.write(
       new TextEncoder().encode(
@@ -846,21 +919,22 @@ Deno.test("a Host the URL parser rejects still serves, with no request view", as
           `Content-Length: ${body.length}\r\n\r\n${body}`,
       ),
     );
-    const buf = new Uint8Array(1024);
-    const n = await conn.read(buf);
-    const response = new TextDecoder().decode(buf.subarray(0, n ?? 0));
+    const reader = conn.readable.getReader();
+    const { value } = await reader.read();
+    const response = new TextDecoder().decode(value);
+    reader.releaseLock();
     conn.close();
 
     assertStringIncludes(response, "200 OK");
     assertStringIncludes(response, '"actor":"ada"');
-    // The authenticator ran, saw no request view, and still read its header.
-    assertEquals(seen, [{ hasRequest: false, token: "t" }]);
+    // The authenticator ran, with the request view and its header.
+    assertEquals(seen, [{ hasRequest: true, token: "t" }]);
   } finally {
     await s.stop();
   }
 });
 
-Deno.test("mcpIdentity() alone does not unlock a non-loopback bind", async () => {
+test("mcpIdentity() alone does not unlock a non-loopback bind", async () => {
   // The hook trusts a header, which is an identity only when something in front
   // strips the client's copy. On a directly reachable endpoint any caller sets
   // it, so the hook authenticates nobody and the bind guard must still demand a
@@ -896,7 +970,7 @@ Deno.test("mcpIdentity() alone does not unlock a non-loopback bind", async () =>
   }
 });
 
-Deno.test("mcpAuth() unlocks a non-loopback bind, and still runs the hook path", async () => {
+test("mcpAuth() unlocks a non-loopback bind, and still runs the hook path", async () => {
   // The general seam is a deliberate declaration of authentication, so it does
   // satisfy the guard where the proxy hook does not.
   class Guarded extends Build {

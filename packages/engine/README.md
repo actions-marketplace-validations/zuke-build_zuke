@@ -17,16 +17,41 @@ in `zuke.json`:
 }
 ```
 
-The `./zuke` launcher and the global `zuke` command then run
-`deno run -A jsr:@zuke/engine@1.0.0 <args>` from the project root, so the whole
-CLI — targets, `--list --json`, `graph`, `generate-ci`, `mcp`, `resume` — is the
-engine's, with the worker serving the bodies.
+The `./zuke` launcher then runs the standalone `zuke` release it pins
+(downloaded once, SHA-256-verified, and kept in `~/.zuke`), which carries this
+engine, from the project root, so the whole CLI — targets, `--list --json`,
+`graph`, `generate-ci`, `mcp`, `resume` — is the engine's, with the worker
+serving the bodies.
+
+The global `zuke` binary needs no Deno for this: it is compiled with this engine
+and every wrapper release inside it, and runs a hosted build on them. A `deno
+compile` binary cannot import a module it was not compiled with, so its
+`tool.call`s are served by `embeddedTools` from the releases it carries: one
+serves a call that asks for the same major version, at that version or newer,
+and anything else is refused with `-32602`, naming the release it holds and the
+way past it: a newer `zuke`, which for a project's launchers is `zuke upgrade
+--engine`. The binary runs the pinned engine on its own when that release serves
+the pin by the same rule; otherwise it hands the command to the project's
+launchers, which download the `zuke` release they pin. A hosted build never
+needs Deno. `hostedBuild` is what both programs start from: the worker
+`zuke.json` names, started, described and materialised as a `Build`.
 
 The protocol is newline-delimited JSON-RPC 2.0 over loopback TCP; the engine
 hands the worker its address and a per-run token in `ZUKE_ENGINE_ADDR`,
-`ZUKE_ENGINE_TOKEN` and `ZUKE_PROTOCOL`. The cases under
+`ZUKE_ENGINE_TOKEN` and `ZUKE_PROTOCOL`. A body runs commands through the
+engine's `exec`, and reaches every typed wrapper through `tool.call`: it names a
+wrapper release, its task object and task, and the arguments as JSON, with a
+settings lambda sent as the list of setter calls it would make, and the engine
+imports the release and runs the task with the worker's environment and
+directory under its settings. A call of the wrong shape, or a release, export,
+task or setter the engine cannot find, is refused with `-32602` naming it; a
+task that throws fails the call with `-32000` and its message, and one the run's
+cancel cuts short answers `-32001`. The cases under
 [`conformance/`](./conformance/README.md) are the contract an SDK's worker must
 satisfy, replayed here against a scripted worker.
+[`spec/tools.json`](./spec/README.md) describes every wrapper's tasks and
+settings, so an SDK generates its typed facades over `tool.call` rather than
+writing them by hand.
 
 <!-- ZUKE:API:START -->
 
@@ -49,16 +74,37 @@ runs it in `zuke.json`:
 { "name": "App", "sdk": { "command": ["uv", "run", "build.py"] }, "engine": "1.0.0" }
 ```
 
-The `./zuke` launcher and the global `zuke` command then run
-`deno run -A jsr:@zuke/engine@1.0.0 <args>` from the project root, so the
-whole CLI — targets, `--list --json`, `graph`, `generate-ci`, `mcp`,
-`resume` — is the engine's, with the worker serving the bodies.
+The `./zuke` launcher runs `deno run -A jsr:@zuke/engine@1.0.0 <args>`
+from the project root, and the global `zuke` binary runs the engine
+compiled into it, so the whole CLI — targets, `--list --json`, `graph`,
+`generate-ci`, `mcp`, `resume` — is the engine's, with the worker serving
+the bodies.
 
 Imported as a library, the module exports the host-mode pieces a
 TypeScript program can drive itself: {@link WorkerHost} starts a worker
 and speaks the protocol, {@link materialize} turns its manifest into a
-`Build` subclass `run` accepts.
+`Build` subclass `run` accepts, and {@link hostedBuild} does both for the
+project's `zuke.json`. The global `zuke` binary is such a program: it is
+compiled with this engine and every wrapper release, which
+{@link embeddedTools} serves `tool.call`s from, so a Python build runs
+with no Deno installed.
 @module
+
+function embeddedTools(releases: Readonly<Record<string, EmbeddedRelease>>): ToolResolver
+  The {@link ToolResolver} of a binary holding `releases`, by package name
+  after `@zuke/`. A package it does not hold, or a release that does not
+  serve the version asked for, is refused with a message naming both and the
+  two ways past it.
+
+async function hostedBuild(tools?: ToolResolver, resolveProgram?: WorkerOptions["resolveProgram"]): Promise<new () => Build>
+  Start the worker the `zuke.json` above the working directory names, and
+  materialise the build it describes. `tools` resolves a `tool.call`'s
+  wrapper release, a `jsr:` import when omitted; `resolveProgram` finds the
+  worker's program (see {@link WorkerOptions.resolveProgram}).
+
+async function importTool(pkg: string, version: string): Promise<Record<string, unknown>>
+  The default {@link ToolResolver}: a dynamic import of the release from JSR,
+  or from the workspace when it holds that version of the package.
 
 function materialize(manifest: Manifest, runner: TargetRunner): new () => Build
   Build the class. Dependencies must be declared before the targets that use
@@ -69,8 +115,18 @@ function materialize(manifest: Manifest, runner: TargetRunner): new () => Build
 function parseManifest(value: unknown): Manifest
   Validate a `build.describe` result.
 
+function parseToolCall(value: unknown): ToolCall
+  Validate a `tool.call` request's params.
+
 function sdkCommand(configText: string, where: string): string[]
   Read `sdk.command` from the `zuke.json` text, naming what is wrong if not.
+
+function servesRelease(carried: string, wanted: string): boolean
+  Whether the release `carried` serves what was asked for as `wanted`: the
+  same major version, and no older than `wanted`, which semantic versioning
+  says is compatible. A prerelease is older than its release, so it serves
+  only an older release or itself. A version that is not an exact release
+  serves nothing and is served by nothing.
 
 const PROTOCOL_VERSION: 1
   The protocol version this engine speaks.
@@ -78,7 +134,7 @@ const PROTOCOL_VERSION: 1
 class WorkerHost
   The worker host. Start one with {@link WorkerHost.start}.
 
-  private constructor(options: WorkerOptions, worker: Worker)
+  private constructor(options: WorkerOptions, output: WorkerOutput, worker: Worker)
   get sdk(): string
     The SDK the worker announced itself as.
   static async start(options: WorkerOptions): Promise<WorkerHost>
@@ -128,6 +184,14 @@ interface ConfigureParams
 
   readonly parameters: Readonly<Record<string, string | null>>
     Each parameter's resolved value in its CLI form, or null when unset.
+
+interface EmbeddedRelease
+  One wrapper release compiled into the binary.
+
+  readonly version: string
+    The release's version, such as `1.4.0`.
+  readonly load: () => Promise<Record<string, unknown>>
+    Load the release's module: a literal `import(...)` the compile embeds.
 
 interface LateSettings
   What `target.settings` answers for one target: the sections it declared.
@@ -308,6 +372,14 @@ interface ManifestTarget
   readonly validateDuring: boolean
     Whether `target.settings` answers a `validateDuring` section for this target.
 
+interface SpawnBase
+  The worker's environment and working directory: the base of every spawn.
+
+  readonly env: Readonly<Record<string, string>>
+    The environment the wrapper's command inherits, under the caller's overrides.
+  readonly cwd: string
+    The working directory the command runs in, unless a setter moves it.
+
 interface TargetRunner
   What a materialised build needs from its host.
 
@@ -335,6 +407,27 @@ interface TargetRunner
     Run the named target's body; reject when it fails.
   finish: WorkerHost["finish"]
     Tell the worker the run is over.
+
+interface ToolCall
+  A `tool.call` request: a wrapper's task the engine runs on the worker's
+  behalf, with the worker's environment and directory under its settings.
+
+  readonly target: string
+    The target whose body or phase is asking, for attribution and cancellation.
+  readonly package: string
+    The wrapper's name after `@zuke/`, e.g. `docker`.
+  readonly version: string
+    The wrapper's exact release, e.g. `1.4.0`.
+  readonly tasks: string
+    The task object the wrapper exports, e.g. `DockerTasks`.
+  readonly task: string
+    The task on it, e.g. `build`.
+  readonly args: readonly JsonValue[]
+    The task's arguments as JSON. An argument that is an object with a single
+    `configure` key is a settings lambda as data: an ordered list of
+    `[setter, [arguments]]` pairs the engine applies to the task's settings.
+    A setter's argument of the same form is a nested lambda, applied to the
+    settings that setter hands it.
 
 interface ValidateDuringSpec
   Checks run on an interval while the body runs, as `ValidateDuringSettings` configures them.
@@ -371,6 +464,14 @@ interface WorkerOptions
     process) finds one up instead of paying the spawn inside its request. Off
     by default: a one-shot run has no next run. A pre-warm that fails is
     dropped, and the next run spawns its own worker and meets the error.
+  readonly tools?: ToolResolver
+    How a `tool.call` finds the wrapper release it names: a dynamic import of
+    `jsr:@zuke/<package>@<version>` by default, which the workspace resolves
+    locally for a member's own version. A test hands in a module of its own.
+  readonly resolveProgram?: (program: string) => Promise<string>
+    The executable to start for the first word of {@link command}, asked
+    before each spawn: the `zuke` binary finds (or installs) the `uv` a Python
+    build runs this way. The word itself is started when omitted.
 
 type Duration = string | number
   A duration as the wrappers take it: `"5m"` or milliseconds.
@@ -380,6 +481,9 @@ type HookName = keyof ManifestHooks
 
 type ManifestParameter = ManifestParameterBase & ({ readonly kind: "string"; readonly default?: string; readonly options: readonly string[]; } | { readonly kind: "number"; readonly default?: number; } | { readonly kind: "boolean"; readonly default?: boolean; })
   One build parameter as the worker describes it, by kind.
+
+type ToolResolver = (pkg: string, version: string) => Promise<Record<string, unknown>>
+  Resolves a wrapper release to its module: what `tool.call` imports.
 
 type WaitTriggerSpec = { readonly kind: "externalSignal"; readonly name: string; } | { readonly kind: "resumeWhen"; readonly interval?: Duration; }
   What a wait gate waits on.

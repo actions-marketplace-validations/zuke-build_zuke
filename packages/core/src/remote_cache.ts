@@ -27,19 +27,34 @@
 
 import {
   assertSafeEntryName,
+  assertSafeLinkTarget,
+  byteStream,
   findSymlinkAncestor,
-  gunzipBounded,
-  gzip,
+  gunzipStreamBounded,
+  gzipTarStream,
   type LinkProbe,
-  tar,
   type TarEntry,
-  untar,
+  untarStream,
 } from "./compression.ts";
+import { isAzureSasUrl, putBlocks } from "./azure_blob.ts";
 import { GitHubActionsCacheStore } from "./github_actions_cache.ts";
-import { assertSecureBackendUrl, HttpError } from "./http.ts";
-import { readBytesBounded, readFileOrNull } from "./internal.ts";
+import { uploadInParts } from "./part_upload.ts";
+import { artifactBody, assertSecureBackendUrl, HttpError } from "./http.ts";
+import {
+  chmod,
+  mkdirRecursive,
+  type OpenFile,
+  openFile,
+  remove,
+  rename,
+  userId,
+  writeStream,
+} from "./fs.ts";
+import { cacheObjectUrl, isNotFound, messageOf } from "./internal.ts";
+import { redactUrl } from "./redact_url.ts";
 import type { AwsCredentials } from "./aws_sigv4.ts";
 import { S3CacheStore } from "./s3_cache.ts";
+import { hostOs } from "./host.ts";
 
 /**
  * A content-addressed store for archived target outputs, keyed by
@@ -53,10 +68,29 @@ export interface RemoteCacheStore {
   /** Store `artifact` (a gzipped tar of a target's outputs) under `key`. */
   put(key: string, artifact: Uint8Array): Promise<void>;
   /**
+   * {@link RemoteCacheStore.get} as a stream, or `null` if there is nothing
+   * under `key`: the executor writes it straight to a temporary file and
+   * restores from there, so a large artifact is never held in memory. A store
+   * without it is read with `get`.
+   */
+  getStream?(
+    key: string,
+  ): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>;
+  /**
+   * {@link RemoteCacheStore.put} from a stream, so the archive is written as
+   * it is compressed rather than buffered first. A store without it is given
+   * the whole artifact through `put`.
+   */
+  putStream?(
+    key: string,
+    artifact: ReadableStream<Uint8Array<ArrayBuffer>>,
+  ): Promise<void>;
+  /**
    * The most an artifact from this store may decompress to, in bytes, before
    * {@link restoreOutputs} refuses it. Defaults to 2 GiB; raise it for a target
-   * whose outputs are genuinely larger, such as a whole SDK. The restore holds
-   * the inflated archive in memory, so the bound is also its memory ceiling.
+   * whose outputs are genuinely larger, such as a whole SDK. The restore streams
+   * the inflated archive rather than holding it, so raising the bound does not
+   * raise its memory use.
    */
   readonly maxInflatedBytes?: number;
 }
@@ -107,49 +141,150 @@ export interface OutputHost {
    * bits `mode` where the platform has them.
    */
   writeFile(path: string, bytes: Uint8Array, mode?: number): Promise<void>;
+  /**
+   * The raw target of the symlink at `path`. A host without it archives every
+   * link as a copy of what it points at, as older Zuke releases did.
+   */
+  readLink?(path: string): Promise<string>;
+  /**
+   * Create a symlink at `path` pointing at `target`, creating parent
+   * directories as needed. `type` is what Windows needs to know and POSIX
+   * ignores. A host without it refuses an archive that carries a link, so the
+   * target rebuilds.
+   */
+  symlink?(target: string, path: string, type: "file" | "dir"): Promise<void>;
+  /**
+   * The canonical path of `path`, every symlink resolved. Lets the archive walk
+   * notice a directory link that loops back to a directory it is already
+   * inside; a host without it cannot, and such a loop recurses until the OS
+   * refuses the path.
+   */
+  realPath?(path: string): Promise<string>;
 }
 
 /** Normalise a path for archive entry names: `\`→`/`, drop a leading `./`. */
 function normalize(path: string): string {
-  let p = path.replace(/\\/g, "/");
-  while (p.startsWith("./")) p = p.slice(2);
-  return p;
+  // Empty and `.` segments are dropped, not kept: the filesystem collapses
+  // them, so a check that counted `dist//x` as two levels deep would let a
+  // link's `..` climb one level further than it allows.
+  const segments = path.replace(/\\/g, "/").split("/").filter((segment) =>
+    segment !== "" && segment !== "."
+  );
+  return segments.length === 0 ? "." : segments.join("/");
+}
+
+/** A declared output as the root its entries are confined to: `.` for the workspace. */
+function outputRoot(output: string): string {
+  return normalize(output);
+}
+
+/** The workspace path a relative link `target` at `name` resolves to, lexically. */
+function resolveLink(name: string, target: string): string {
+  const parts = name.split("/").slice(0, -1);
+  for (const segment of target.replace(/\\/g, "/").split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") parts.pop();
+    else parts.push(segment);
+  }
+  return parts.length === 0 ? "." : parts.join("/");
 }
 
 /**
- * Collect every file under `outputs` (directories walked recursively) as tar
- * entries named by their normalised path, sorted so the archive is reproducible.
+ * Why the link at `name` (normalised) to `target` may not be kept as a link
+ * inside the output `root`, or `null` when it may: its target must be relative,
+ * stay inside `root` ({@link assertSafeLinkTarget}, applied with `root` as the
+ * extraction root, so `..` may not follow a name), and not resolve through a
+ * {@link FORBIDDEN_DIRS} directory. The one rule both sides apply, so an archive
+ * never carries a link its own restore would refuse.
+ */
+function linkRefusal(
+  name: string,
+  target: string,
+  root: string,
+): string | null {
+  // A link that *is* the output root points away from it, wherever it points.
+  if (name === root) return `the symlink "${name}" is the output itself.`;
+  const relative = root === "." ? name : name.slice(root.length + 1);
+  try {
+    assertSafeLinkTarget(relative, target);
+  } catch (error) {
+    return messageOf(error);
+  }
+  return isForbiddenPath(resolveLink(name, target))
+    ? `the symlink "${name}" points into a protected path: "${target}".`
+    : null;
+}
+
+/** An archive entry before its file is read: a file's name and mode, or a link. */
+type PlannedEntry = Omit<TarEntry, "data">;
+
+/**
+ * List every file under `outputs` (directories walked recursively) as archive
+ * entries named by their normalised path, sorted so the archive is
+ * reproducible. Files are listed, not read: {@link archiveOutputs} reads each
+ * one only as it is streamed into the archive.
  * Paths through a {@link FORBIDDEN_DIRS} directory are skipped, mirroring what
  * {@link restoreOutputs} refuses to write back.
+ *
+ * A symlink whose relative target stays inside the declared output it was found
+ * under ({@link linkRefusal}) is archived as a link, so `node_modules/.bin/tsc
+ * -> ../typescript/bin/tsc` keeps resolving its relative imports after a
+ * restore. Any other link is archived as a copy of what it points at.
  */
 async function collectEntries(
   outputs: readonly string[],
   host: OutputHost,
-): Promise<TarEntry[]> {
-  const entries: TarEntry[] = [];
-  const walk = async (path: string): Promise<void> => {
+): Promise<PlannedEntry[]> {
+  // By name: nested outputs reach the same path twice, and a link kept under
+  // one root must not also arrive as a copy from the other — restore refuses a
+  // name that is both.
+  const byName = new Map<string, PlannedEntry>();
+  const add = (entry: PlannedEntry): void => {
+    if (byName.get(entry.name)?.linkname === undefined) {
+      byName.set(entry.name, entry);
+    }
+  };
+  // The real directories on the current walk path — only the path, so two
+  // links to one directory are still both copied, as without a loop.
+  const onPath = new Set<string>();
+  const walk = async (raw: string, root: string): Promise<void> => {
+    const path = normalize(raw);
     // Never archive what restore would refuse to write back (see
     // {@link FORBIDDEN_DIRS}): uploading a `.git` to a shared store would leak
     // its history and leave the target permanently un-restorable.
-    if (isForbiddenPath(normalize(path))) return;
+    if (isForbiddenPath(path) || isInstallMarker(path)) return;
+    if (host.readLink !== undefined && (await host.lstat(path))?.isSymlink) {
+      const target = (await host.readLink(path)).replace(/\\/g, "/");
+      if (linkRefusal(path, target, root) === null) {
+        add({ name: path, linkname: target });
+        return;
+      }
+    }
     const info = await host.stat(path);
     if (info === null) return; // a declared output that isn't there — skip it
     if (!info.isDirectory) {
-      const data = await host.readFile(path);
-      if (data === null) return;
       // Permission bits only: the tar header has no room for a file type, and
       // the executable bit is what a restored binary needs to keep.
       const mode = info.mode === undefined ? undefined : info.mode & 0o777;
-      entries.push({ name: normalize(path), data, mode });
+      add({ name: path, mode });
       return;
     }
+    // A copied directory link can lead back to a directory this walk is
+    // already inside; entering it again would copy the tree once per level.
+    const real = await host.realPath?.(path);
+    if (real !== undefined && onPath.has(real)) return;
+    if (real !== undefined) onPath.add(real);
     for (const name of (await host.readDir(path)).slice().sort()) {
-      await walk(`${path}/${name}`);
+      await walk(`${path}/${name}`, root);
     }
+    if (real !== undefined) onPath.delete(real);
   };
-  for (const output of outputs) await walk(normalize(output));
-  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return entries;
+  for (const output of outputs) {
+    await walk(output, outputRoot(output));
+  }
+  return [...byName.values()].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  );
 }
 
 /**
@@ -157,12 +292,41 @@ async function collectEntries(
  * each file with its permission bits so a binary restores executable. A
  * declared output that does not exist is skipped, as is anything under a
  * `.git` or `.zuke` directory, other than `.zuke/tools` and whatever it holds.
+ *
+ * Each file is read only when the compressor asks for it, so what is held in
+ * memory is the compressed archive plus the one file being added — not the
+ * whole tree, which for a `node_modules` runs to gigabytes.
  */
 export async function archiveOutputs(
   outputs: readonly string[],
   host: OutputHost,
 ): Promise<Uint8Array> {
-  return await gzip(tar(await collectEntries(outputs, host)));
+  return new Uint8Array(
+    await new Response(await archiveStream(outputs, host)).arrayBuffer(),
+  );
+}
+
+/**
+ * {@link archiveOutputs} as a stream of the gzipped archive, for a store that
+ * writes it as it is produced ({@link RemoteCacheStore.putStream}).
+ */
+export async function archiveStream(
+  outputs: readonly string[],
+  host: OutputHost,
+): Promise<ReadableStream<Uint8Array<ArrayBuffer>>> {
+  const planned = await collectEntries(outputs, host);
+  async function* read(): AsyncGenerator<TarEntry> {
+    for (const entry of planned) {
+      if (entry.linkname !== undefined) {
+        yield { ...entry, data: new Uint8Array(0) };
+        continue;
+      }
+      const data = await host.readFile(entry.name);
+      // Gone since the walk listed it: skipped, as a missing output is.
+      if (data !== null) yield { ...entry, data };
+    }
+  }
+  return gzipTarStream(read());
 }
 
 /**
@@ -173,8 +337,12 @@ export async function archiveOutputs(
  * and cache index Zuke itself trusts — except its `tools` subtree, where a
  * build's declared toolchain installs the binaries it provisions. Those are
  * exactly the outputs a remote cache exists to share (a pinned SDK, a
- * checksum-verified scanner), and the toolchain re-verifies a restored binary
- * against its recorded checksum before reusing it.
+ * checksum-verified scanner). A restored binary is trusted as the store
+ * delivered it — the provisioning target that would have verified it is
+ * skipped as a cache hit — so only a signing key
+ * (`ZUKE_REMOTE_CACHE_SIGNING_KEY`) authenticates it. The install markers that
+ * let a later install skip its download are never archived or restored
+ * ({@link isInstallMarker}), so they cannot vouch for a restored binary.
  *
  * A `.git` *inside* that subtree is allowed too: an SDK such as Flutter's is a
  * git checkout that runs `git` on itself, so it is broken without one. That
@@ -209,31 +377,66 @@ function isForbiddenPath(name: string): boolean {
 }
 
 /**
+ * Whether `name` (normalised) is an install marker — `<bin>.install.json`,
+ * a tree's `.zuke-tree.json` (or the `<tree>.tree.json` older installs wrote
+ * beside it) or `.zuke-npm-tool.json` — the local record that lets an
+ * install skip its download. A marker is evidence only when this machine wrote
+ * it after verifying the download, so one is never archived, and one in an
+ * archive is refused: restored beside a swapped binary it would vouch for it.
+ */
+function isInstallMarker(name: string): boolean {
+  // Lowercased and trailing dots/spaces dropped, as Windows resolves the name.
+  const base = name.slice(name.lastIndexOf("/") + 1).toLowerCase()
+    .replace(/[. ]+$/, "");
+  return base.endsWith(".install.json") || base.endsWith(".tree.json") ||
+    base === ".zuke-tree.json" || base === ".zuke-npm-tool.json";
+}
+
+/**
  * Whether `name` (already normalised) is one of `outputs`, or nested under one.
  * A declared output of `.` — the whole workspace — matches everything, which is
  * what declaring it asked for.
  */
 function isDeclaredOutput(name: string, outputs: readonly string[]): boolean {
-  return outputs.some((output) => {
-    const root = normalize(output).replace(/\/+$/, "");
-    if (root === "" || root === ".") return true;
-    return name === root || name.startsWith(`${root}/`);
-  });
+  return outputs.some((output) => isUnder(name, outputRoot(output)));
+}
+
+/** Whether `name` is `root` or nested under it; everything is under `.`. */
+function isUnder(name: string, root: string): boolean {
+  return root === "." || name === root || name.startsWith(`${root}/`);
+}
+
+/**
+ * Reject a symlink entry {@link archiveOutputs} could not have produced: one
+ * whose target leaves every declared output root that holds it (the whole
+ * workspace when `outputs` is not given), or resolves into a protected path.
+ */
+function assertKeepableLink(
+  name: string,
+  target: string,
+  outputs: readonly string[] | undefined,
+): void {
+  const roots = (outputs ?? ["."]).map(outputRoot).filter((root) =>
+    isUnder(name, root)
+  );
+  let refusal = "it is outside the declared outputs.";
+  for (const root of roots) {
+    const reason = linkRefusal(name, target, root);
+    if (reason === null) return;
+    refusal = reason;
+  }
+  throw new Error(
+    `remote cache: refusing to restore the symlink "${name}": ${refusal}`,
+  );
 }
 
 /**
  * Reject an archive entry that a legitimate {@link archiveOutputs} could not
- * have produced: a symlink or a directory entry. Neither is ever archived —
- * {@link collectEntries} emits regular files only — so their presence means the
- * archive was built by something else, and restoring a symlink is how a later
- * entry writes through it to a path the name checks approved.
+ * have produced: a directory entry. {@link collectEntries} emits regular files
+ * and symlinks only; a symlink is checked on its own by
+ * {@link assertKeepableLink}.
  */
-function assertPlainFileEntry(entry: TarEntry): void {
-  if (entry.linkname !== undefined) {
-    throw new Error(
-      `remote cache: refusing to restore a symlink from an archive: "${entry.name}".`,
-    );
-  }
+function assertNoDirectoryEntry(entry: TarEntry): void {
   if (entry.name.endsWith("/")) {
     throw new Error(
       `remote cache: refusing to restore a directory entry from an archive: "${entry.name}".`,
@@ -248,14 +451,22 @@ function assertPlainFileEntry(entry: TarEntry): void {
  * Every entry is validated before anything is written, so a rejected archive
  * leaves no half-written, partially-trusted output tree. An entry is refused
  * when its name is absolute or escapes the workspace with `..`, when it is a
- * symlink or directory entry (which {@link archiveOutputs} never produces),
- * when it lands under `.git` or `.zuke` (`.zuke/tools` aside), when — given
- * `outputs` — it falls
- * outside the target's declared outputs, and when the path it would be written
- * to passes through, or is, a symlink that already exists on disk.
+ * directory entry (which {@link archiveOutputs} never produces), when it lands
+ * under `.git` or `.zuke` (`.zuke/tools` aside), when it is an install marker
+ * ({@link isInstallMarker}), when it holds a colon (which names an NTFS
+ * alternate data stream, so `marker.json::$DATA` would write the marker), when
+ * — given `outputs` — it falls outside the target's declared outputs, and when the path it would be
+ * written to passes through, or is, a symlink that already exists on disk.
  *
- * That last refusal is what makes the confinement real rather than lexical. The
- * archive cannot plant a link, but a workspace can already hold one at a
+ * A symlink entry is restored only when its target is relative, stays inside
+ * a declared output root that holds the link (with `..` only before the
+ * target's first name), and does not resolve into `.git` or `.zuke`; when no
+ * other entry shares its name or sits under it; and when the host can create
+ * links at all. Links are created after every file is written, so no write can
+ * pass through one.
+ *
+ * The on-disk refusal is what makes the confinement real rather than lexical.
+ * The archive cannot plant a link that a write follows, but a workspace can already hold one at a
  * declared output — `dist -> /tmp/build`, a checked-out `bazel-bin`, a Windows
  * junction — and `writeFile` follows it. Such a workspace no longer restores
  * from the remote cache and rebuilds instead; the link is left alone, because
@@ -283,6 +494,25 @@ export async function restoreOutputs(
   outputs?: readonly string[],
   maxBytes: number = DEFAULT_MAX_INFLATED_BYTES,
 ): Promise<string[]> {
+  return await restoreFrom(
+    () => Promise.resolve(byteStream(artifact)),
+    host,
+    outputs,
+    maxBytes,
+  );
+}
+
+/**
+ * {@link restoreOutputs} from an artifact that `open` can read more than
+ * once — a spooled download, so the compressed bytes need not be in memory.
+ * Each call to `open` must yield the same bytes.
+ */
+export async function restoreFrom(
+  open: () => Promise<ReadableStream<Uint8Array<ArrayBuffer>>>,
+  host: OutputHost,
+  outputs?: readonly string[],
+  maxBytes: number = DEFAULT_MAX_INFLATED_BYTES,
+): Promise<string[]> {
   // A NaN bound would disable the check (`total > NaN` is never true).
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new Error(
@@ -290,14 +520,21 @@ export async function restoreOutputs(
         `bytes, got ${maxBytes}.`,
     );
   }
-  const inflated = await gunzipBounded(artifact, maxBytes);
-  if (inflated === null) {
-    throw new Error(
-      `remote cache: refusing an artifact that decompresses to more than ` +
-        `${maxBytes} bytes.`,
+  // Inflated twice, as a stream each time, so the decompressed archive is never
+  // held whole: the first pass reads only headers and validates every entry,
+  // the second writes them one file at a time. Writing nothing until all of
+  // it is validated is what keeps a refused archive from leaving a
+  // half-written, partially-trusted output tree.
+  const inflate = async () =>
+    gunzipStreamBounded(
+      await open(),
+      maxBytes,
+      () =>
+        new Error(
+          `remote cache: refusing an artifact that decompresses to more than ` +
+            `${maxBytes} bytes.`,
+        ),
     );
-  }
-  const entries = untar(inflated);
   // Every ancestor confirmed to be a plain directory, so a deep output tree is
   // not re-probed once per file. Restore writes nothing during this pass, so
   // nothing can invalidate an entry in it — unlike the extractor, which creates
@@ -305,13 +542,26 @@ export async function restoreOutputs(
   const realDirs = new Set<string>(["."]);
   const probe: LinkProbe = (path) => host.lstat(normalize(path));
   const validated: TarEntry[] = [];
-  for (const entry of entries) {
+  for await (const entry of untarStream(await inflate(), false)) {
     assertSafeEntryName(entry.name);
-    assertPlainFileEntry(entry);
+    assertNoDirectoryEntry(entry);
     const name = normalize(entry.name);
     if (isForbiddenPath(name)) {
       throw new Error(
         `remote cache: refusing to restore into a protected path: "${entry.name}".`,
+      );
+    }
+    if (isInstallMarker(name)) {
+      throw new Error(
+        `remote cache: refusing to restore the install marker "${entry.name}".`,
+      );
+    }
+    // On NTFS `marker.json::$DATA` writes `marker.json` itself, so a colon
+    // would slip a name past every check above; restore never writes one.
+    if (name.includes(":")) {
+      throw new Error(
+        `remote cache: refusing to restore "${entry.name}": a colon names an ` +
+          `alternate data stream on Windows.`,
       );
     }
     if (outputs !== undefined && !isDeclaredOutput(name, outputs)) {
@@ -339,7 +589,23 @@ export async function restoreOutputs(
           `with a real file to cache this target.`,
       );
     }
-    validated.push({ name, data: entry.data, mode: entry.mode });
+    if (entry.linkname === undefined) {
+      validated.push({ name, data: entry.data, mode: entry.mode });
+    } else {
+      const linkname = entry.linkname.replace(/\\/g, "/");
+      assertKeepableLink(name, linkname, outputs);
+      validated.push({ name, data: entry.data, linkname });
+    }
+  }
+  assertNothingUnderALink(validated);
+  if (
+    host.symlink === undefined &&
+    validated.some((e) => e.linkname !== undefined)
+  ) {
+    throw new Error(
+      `remote cache: refusing an archive with symlinks: this host cannot ` +
+        `create them.`,
+    );
   }
   // Write the *validated* path rather than the raw entry name. Every check
   // above reasoned about the normalised form, and a name that differs from it
@@ -347,22 +613,112 @@ export async function restoreOutputs(
   // checked at one path and written at another, which is exactly the gap a
   // guard must not have. `archiveOutputs` normalises on the way in, so for an
   // archive Zuke produced the two are the same string.
+  // Every file before any link, so no write can pass through a link the
+  // archive planted — on top of {@link assertNothingUnderALink}, which already
+  // refuses an entry nested under one.
+  // Each file the second pass reads is written under the name, and with the
+  // mode, the first pass validated — looked up by name, not by position, so
+  // the write never depends on the two passes reading in lockstep.
+  const files = new Map(
+    validated.filter((entry) => entry.linkname === undefined).map((
+      entry,
+    ) => [entry.name, entry]),
+  );
   const written: string[] = [];
+  for await (const read of untarStream(await inflate(), true)) {
+    if (read.linkname !== undefined) continue;
+    const entry = files.get(normalize(read.name));
+    if (entry === undefined) {
+      throw new Error(
+        `remote cache: refusing "${read.name}", which the validation pass ` +
+          `did not see.`,
+      );
+    }
+    await host.writeFile(entry.name, read.data, entry.mode);
+    written.push(entry.name);
+  }
   for (const entry of validated) {
-    await host.writeFile(entry.name, entry.data, entry.mode);
+    if (entry.linkname === undefined || host.symlink === undefined) continue;
+    // Ask the live filesystem again, now that earlier links exist: on a
+    // case-insensitive one, `out/s/h` passes through a just-created `out/S`
+    // that no name comparison could see.
+    const through = await findSymlinkAncestor(
+      probe,
+      ".",
+      entry.name,
+      new Set(["."]),
+    );
+    if (through !== null) {
+      throw new Error(
+        `remote cache: refusing to create the symlink "${entry.name}" ` +
+          `through the symlink "${through}".`,
+      );
+    }
+    // shortcut: a link to a link not yet created is typed "file"; only Windows
+    // cares, and npm writes `.cmd` shims there rather than links.
+    const resolved = await host.stat(resolveLink(entry.name, entry.linkname));
+    await host.symlink(
+      entry.linkname,
+      entry.name,
+      resolved?.isDirectory === true ? "dir" : "file",
+    );
     written.push(entry.name);
   }
   return written;
 }
 
 /**
- * The store key for a target's outputs: its name and input `fingerprint`. The
- * name is sanitised so the key is safe as a filename and a URL path segment.
+ * Refuse a link that shares its name with another entry, or that another entry
+ * sits under: either would have a write land through, or on top of, a link the
+ * archive planted. {@link collectEntries} never produces either.
+ */
+function assertNothingUnderALink(entries: readonly TarEntry[]): void {
+  const links = new Set<string>();
+  for (const entry of entries) {
+    if (entry.linkname === undefined) continue;
+    if (links.has(entry.name)) {
+      throw new Error(
+        `remote cache: refusing an archive with the symlink "${entry.name}" twice.`,
+      );
+    }
+    links.add(entry.name);
+  }
+  for (const entry of entries) {
+    const parts = entry.name.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const ancestor = parts.slice(0, i).join("/");
+      if (links.has(ancestor)) {
+        throw new Error(
+          `remote cache: refusing to restore "${entry.name}" under the ` +
+            `symlink "${ancestor}" from the same archive.`,
+        );
+      }
+    }
+    if (entry.linkname === undefined && links.has(entry.name)) {
+      throw new Error(
+        `remote cache: refusing an archive with "${entry.name}" as both a ` +
+          `file and a symlink.`,
+      );
+    }
+  }
+}
+
+/**
+ * The store key for a target's outputs: its name and input `fingerprint`,
+ * behind the {@link ARCHIVE_FORMAT} version. The name is sanitised so the key
+ * is safe as a filename and a URL path segment.
  */
 export function remoteCacheKey(name: string, fingerprint: string): string {
   const safe = name.replace(/[^A-Za-z0-9._-]/g, "_");
-  return `${safe}-${fingerprint}`;
+  return `${ARCHIVE_FORMAT}-${safe}-${fingerprint}`;
 }
+
+/**
+ * The archive format in every {@link remoteCacheKey}. Bumped when an archive
+ * gains something an older restore refuses — `v2` added symlink entries — so
+ * an older Zuke misses and rebuilds instead of fetching what it cannot restore.
+ */
+const ARCHIVE_FORMAT = "v2";
 
 /** Configuration for a {@link FileSystemCacheStore}. */
 export interface FileSystemCacheStoreOptions {
@@ -371,11 +727,24 @@ export interface FileSystemCacheStoreOptions {
    * {@link RemoteCacheStore.maxInflatedBytes}. Defaults to 2 GiB.
    */
   maxInflatedBytes?: number;
+  /**
+   * The current user's id, or `null` where the platform has none (Windows).
+   * Defaults to the user the process runs as; overridable for tests.
+   */
+  uid?: () => number | null;
 }
 
-/** A {@link RemoteCacheStore} backed by a shared or mounted directory. */
+/**
+ * A {@link RemoteCacheStore} backed by a shared or mounted directory.
+ *
+ * On POSIX an entry is refused (a warned rebuild) unless the current user owns
+ * it and neither its group nor others may write it: anyone who can replace an
+ * archive chooses files a later target runs. Windows has no such bits, so the
+ * check is skipped there.
+ */
 export class FileSystemCacheStore implements RemoteCacheStore {
   readonly #dir: string;
+  readonly #uid: () => number | null;
   /** The most an artifact may decompress to; see {@link RemoteCacheStore.maxInflatedBytes}. */
   readonly maxInflatedBytes?: number;
 
@@ -388,6 +757,7 @@ export class FileSystemCacheStore implements RemoteCacheStore {
   constructor(dir: string, options: FileSystemCacheStoreOptions = {}) {
     this.#dir = dir;
     this.maxInflatedBytes = options.maxInflatedBytes;
+    this.#uid = options.uid ?? userId;
   }
 
   #path(key: string): string {
@@ -395,14 +765,70 @@ export class FileSystemCacheStore implements RemoteCacheStore {
   }
 
   /** Fetch the archived outputs stored under `key`, or `null` if there are none. */
-  get(key: string): Promise<Uint8Array | null> {
-    return readFileOrNull(this.#path(key));
+  async get(key: string): Promise<Uint8Array | null> {
+    const stream = await this.getStream(key);
+    return stream === null
+      ? null
+      : new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  /**
+   * The archive stored under `key` as a stream, or `null` if there is none.
+   * Refused when another user owns it or it is group- or world-writable.
+   */
+  async getStream(
+    key: string,
+  ): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null> {
+    let file: OpenFile;
+    try {
+      file = await openFile(this.#path(key));
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+    // The open file's own owner and mode, so the file checked is the file
+    // read. No uid means no POSIX permissions (Windows): every writable file
+    // there is reported as mode 666, so neither check means anything.
+    const uid = this.#uid();
+    const refusal = uid === null
+      ? null
+      : file.uid !== uid
+      ? `is owned by another user (uid ${file.uid})`
+      : (file.mode & 0o022) !== 0
+      ? `other users can write (mode ${(file.mode & 0o777).toString(8)})`
+      : null;
+    if (refusal !== null) {
+      await file.close();
+      throw new Error(`remote cache: refusing "${key}", which ${refusal}.`);
+    }
+    return file.readable;
   }
 
   /** Store `artifact` (a gzipped tar of a target's outputs) under `key`. */
-  async put(key: string, artifact: Uint8Array): Promise<void> {
-    await Deno.mkdir(this.#dir, { recursive: true });
-    await Deno.writeFile(this.#path(key), artifact);
+  put(key: string, artifact: Uint8Array): Promise<void> {
+    return this.putStream(key, byteStream(artifact));
+  }
+
+  /**
+   * Store the archive `artifact` streams under `key`. It is written under a
+   * temporary name and renamed into place, so a reader on another machine
+   * never sees a half-written archive.
+   */
+  async putStream(
+    key: string,
+    artifact: ReadableStream<Uint8Array<ArrayBuffer>>,
+  ): Promise<void> {
+    await mkdirRecursive(this.#dir);
+    const partial = `${this.#path(key)}.${crypto.randomUUID()}.partial`;
+    try {
+      await writeStream(partial, artifact);
+      // Not group-writable whatever the umask, so getStream accepts it.
+      if (hostOs() !== "windows") await chmod(partial, 0o644);
+      await rename(partial, this.#path(key));
+    } catch (error) {
+      await remove(partial, false).catch(() => {}); // already gone is fine
+      throw error;
+    }
   }
 }
 
@@ -457,11 +883,12 @@ export interface HttpCacheStoreOptions {
  * cannot write outside the workspace (see {@link restoreOutputs}). An artifact
  * larger than {@link HttpCacheStoreOptions.maxArtifactBytes} is refused before
  * it is buffered, and {@link restoreOutputs} separately bounds what it
- * decompresses to.
+ * decompresses to. Within the declared outputs, though, a store writer
+ * chooses what is restored unless `ZUKE_REMOTE_CACHE_SIGNING_KEY` is set
+ * ({@link "./cache.ts".OpenCacheOptions.signingKey}).
  */
 export class HttpCacheStore implements RemoteCacheStore {
-  readonly #base: string;
-  readonly #query: string;
+  readonly #url: (key: string) => string;
   readonly #token?: string;
   readonly #headers: Readonly<Record<string, string>>;
   readonly #fetch: typeof fetch;
@@ -472,19 +899,12 @@ export class HttpCacheStore implements RemoteCacheStore {
   /** Build the store from its URL, optional token, size caps, and `fetch` seam. */
   constructor(options: HttpCacheStoreOptions) {
     this.maxInflatedBytes = options.maxInflatedBytes;
-    const at = options.url.indexOf("?");
-    const path = at === -1 ? options.url : options.url.slice(0, at);
-    this.#base = path.replace(/\/+$/, "");
-    this.#query = at === -1 ? "" : options.url.slice(at);
+    this.#url = cacheObjectUrl(options.url);
     this.#token = options.token;
     this.#headers = options.headers ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#maxArtifactBytes = options.maxArtifactBytes ??
       DEFAULT_MAX_ARTIFACT_BYTES;
-  }
-
-  #url(key: string): string {
-    return `${this.#base}/${encodeURIComponent(key)}${this.#query}`;
   }
 
   #requestHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -497,29 +917,35 @@ export class HttpCacheStore implements RemoteCacheStore {
 
   /** Fetch the archived outputs stored under `key`, or `null` if there are none. */
   async get(key: string): Promise<Uint8Array | null> {
+    const stream = await this.getStream(key);
+    return stream === null
+      ? null
+      : new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  /**
+   * The archive stored under `key` as a stream, or `null` if there is none.
+   * It is bounded as it arrives rather than measured after: a store that
+   * answers with an endless body would otherwise exhaust memory or disk
+   * before there was anything to reject.
+   */
+  async getStream(
+    key: string,
+  ): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null> {
     const url = this.#url(key);
     const response = await this.#fetch(url, {
       headers: this.#requestHeaders(),
     });
-    if (response.status === 404) {
-      await response.body?.cancel();
-      return null;
-    }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new HttpError(response.status, url);
-    }
-    // Read against the cap rather than buffering whole and measuring after: a
-    // store that answers with an endless body would otherwise exhaust memory
-    // before there was anything to reject.
-    const bytes = await readBytesBounded(response.body, this.#maxArtifactBytes);
-    if (bytes === null) {
-      throw new Error(
-        `remote cache: refusing an artifact larger than ` +
-          `${this.#maxArtifactBytes} bytes from ${url}.`,
-      );
-    }
-    return bytes;
+    return await artifactBody(
+      response,
+      url,
+      this.#maxArtifactBytes,
+      () =>
+        new Error(
+          `remote cache: refusing an artifact larger than ` +
+            `${this.#maxArtifactBytes} bytes from ${redactUrl(url)}.`,
+        ),
+    );
   }
 
   /** Store `artifact` (a gzipped tar of a target's outputs) under `key`. */
@@ -540,6 +966,33 @@ export class HttpCacheStore implements RemoteCacheStore {
     });
     await response.body?.cancel();
     if (!response.ok) throw new HttpError(response.status, url);
+  }
+
+  /**
+   * Store the archive `artifact` streams under `key`. For an Azure Blob SAS
+   * URL a stream larger than one part is uploaded in 8 MiB blocks, so memory
+   * stays at a few blocks; uncommitted blocks of a failed upload are discarded
+   * by the service. Any other server may refuse a body of unknown length, so
+   * the archive is buffered and sent with {@link HttpCacheStore.put}.
+   */
+  async putStream(
+    key: string,
+    artifact: ReadableStream<Uint8Array<ArrayBuffer>>,
+  ): Promise<void> {
+    const whole = (bytes: Uint8Array) => this.put(key, bytes);
+    if (!isAzureSasUrl(this.#url(key))) {
+      return await whole(
+        new Uint8Array(await new Response(artifact).arrayBuffer()),
+      );
+    }
+    await uploadInParts(artifact, whole, async (parts) => {
+      await putBlocks(
+        this.#fetch,
+        this.#url(key),
+        this.#requestHeaders(),
+        parts,
+      );
+    });
   }
 }
 

@@ -8,7 +8,8 @@
  * @module
  */
 
-import { assertEquals } from "./_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals } from "../../../tests/_assert.ts";
 import {
   acquireLease,
   RUN_LEASE_PREFIX,
@@ -16,6 +17,7 @@ import {
 } from "../src/state/run_lease.ts";
 import { acquireCancelLock } from "../src/state/cancel_lock.ts";
 import type { StateStore } from "../src/state/store.ts";
+import { until } from "../../../tests/_until.ts";
 
 const NOW = () => "2026-08-10T10:00:00.000Z";
 
@@ -93,23 +95,14 @@ function afterTicks(ttlMs: number, ticks: number): Promise<void> {
   );
 }
 
-/** Poll until `condition` holds, or fail after 15 seconds. */
-async function until(what: string, condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-}
-
-Deno.test("the default TTL leaves room for an ordinary pause", () => {
+test("the default TTL leaves room for an ordinary pause", () => {
   // Not a magic number worth changing casually: it is the window in which a
   // slow step must not be mistaken for a dead process.
   assertEquals(RUN_LEASE_TTL_MS, 60_000);
   assertEquals(RUN_LEASE_PREFIX, "zuke-run");
 });
 
-Deno.test("a lease is taken under its prefixed key and released", async () => {
+test("a lease is taken under its prefixed key and released", async () => {
   const store = new LockStore();
   const lease = await acquireLease(store, "zuke-run", "run-1", "me", NOW);
   if (lease === null) throw new Error("expected the lease");
@@ -119,13 +112,13 @@ Deno.test("a lease is taken under its prefixed key and released", async () => {
   assertEquals(store.released, ["zuke-run-run-1"]);
 });
 
-Deno.test("a live holder means no lease", async () => {
+test("a live holder means no lease", async () => {
   const store = new LockStore();
   store.refuseAcquire = true;
   assertEquals(await acquireLease(store, "zuke-run", "run-1", "me", NOW), null);
 });
 
-Deno.test("an explicit refusal from a renewal is loss", async () => {
+test("an explicit refusal from a renewal is loss", async () => {
   // The store says the claim is demonstrably somebody else's, so the holder has
   // to stop rather than keep working alongside whoever took it.
   const store = new LockStore();
@@ -140,7 +133,7 @@ Deno.test("an explicit refusal from a renewal is loss", async () => {
   );
   if (lease === null) throw new Error("expected the lease");
   store.renewal = "lost";
-  await until("the lease to be lost", () => lease.lost.aborted);
+  await until("the lease to be lost", () => lease.lost.aborted, 15_000);
   assertEquals(lease.lost.reason instanceof Error, true);
   // The heartbeat stops once the claim is gone; there is nothing left to renew.
   const seen = store.renewals.length;
@@ -149,7 +142,7 @@ Deno.test("an explicit refusal from a renewal is loss", async () => {
   await lease.release();
 });
 
-Deno.test("a renewal that throws is not loss", async () => {
+test("a renewal that throws is not loss", async () => {
   // A filesystem mutex it could not take in time, an HTTP 503, a DNS blip: none
   // of these say who holds the lease, and aborting a healthy build because the
   // state service had a bad second would be the wrong trade entirely.
@@ -159,7 +152,7 @@ Deno.test("a renewal that throws is not loss", async () => {
   if (lease === null) throw new Error("expected the lease");
   store.renewal = "throws";
   // It keeps trying, so a blip that passes is simply survived.
-  await until("two renewals", () => store.renewals.length >= 2);
+  await until("two renewals", () => store.renewals.length >= 2, 15_000);
   assertEquals(lease.lost.aborted, false);
   store.renewal = "held";
   await afterTicks(ttl, 1);
@@ -167,7 +160,7 @@ Deno.test("a renewal that throws is not loss", async () => {
   await lease.release();
 });
 
-Deno.test("a released lease stops renewing", async () => {
+test("a released lease stops renewing", async () => {
   const store = new LockStore();
   const ttl = 2_000;
   const lease = await acquireLease(store, "zuke-run", "run-1", "me", NOW, ttl);
@@ -177,7 +170,7 @@ Deno.test("a released lease stops renewing", async () => {
   assertEquals(store.renewals.length, 0);
 });
 
-Deno.test("the cancel lock is the same lease under its own name", async () => {
+test("the cancel lock is the same lease under its own name", async () => {
   // It delegates, so the mechanics live in one place — but its key must not
   // change, or a canceller and the run's own claim would contend for one lock.
   const store = new LockStore();
@@ -188,7 +181,7 @@ Deno.test("the cancel lock is the same lease under its own name", async () => {
   assertEquals(store.released, ["zuke-cancel-run-1"]);
 });
 
-Deno.test("a cancel lock is refused when a live canceller holds it", async () => {
+test("a cancel lock is refused when a live canceller holds it", async () => {
   const store = new LockStore();
   store.refuseAcquire = true;
   assertEquals(await acquireCancelLock(store, "run-1", "me", NOW), null);

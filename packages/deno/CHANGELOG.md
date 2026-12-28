@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.7.0](https://github.com/zuke-build/zuke/compare/deno-v1.6.0...deno-v1.7.0) (2026-11-28)
+
+
+### Features
+
+* **core:** relaunch registered Node builds with Node, and drop Deno-only wording from the CLI and review jobs ([#1242](https://github.com/zuke-build/zuke/issues/1242)) ([13a736e](https://github.com/zuke-build/zuke/commit/13a736ed276d90d768a6bb4b941734956d5d7952))
+
+## [1.6.0](https://github.com/zuke-build/zuke/compare/deno-v1.5.0...deno-v1.6.0) (2026-11-23)
+
+
+### Features
+
+* **deno:** add DenoTasks.bundle, and build the release binaries with Node ([#1132](https://github.com/zuke-build/zuke/issues/1132)) ([3dae30e](https://github.com/zuke-build/zuke/commit/3dae30e977a09c18ca8a65fbd26309cf1bb947ff))
+
 ## [1.5.0](https://github.com/zuke-build/zuke/compare/deno-v1.4.2...deno-v1.5.0) (2026-10-21)
 
 

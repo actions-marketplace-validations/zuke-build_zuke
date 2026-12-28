@@ -1,5 +1,229 @@
 # Changelog
 
+## [1.94.0](https://github.com/zuke-build/zuke/compare/core-v1.93.0...core-v1.94.0) (2026-12-17)
+
+
+### Features
+
+* **core:** read package-lock.json for outdated on Node ([#1332](https://github.com/zuke-build/zuke/issues/1332)) ([2680386](https://github.com/zuke-build/zuke/commit/26803863e9a3f0940c3d7e7e13e1acc0cdb5ca34))
+
+## [1.93.0](https://github.com/zuke-build/zuke/compare/core-v1.92.1...core-v1.93.0) (2026-12-12)
+
+
+### Features
+
+* **ai:** let a trusted push review approve, one review per PR at a time ([#1319](https://github.com/zuke-build/zuke/issues/1319)) ([7aa891b](https://github.com/zuke-build/zuke/commit/7aa891b0d42fb2c031bb1490ce554eff1dd6f063))
+
+## [1.92.1](https://github.com/zuke-build/zuke/compare/core-v1.92.0...core-v1.92.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cli:** ask setup's questions on Node, not only on Deno ([#1317](https://github.com/zuke-build/zuke/issues/1317)) ([4f11efb](https://github.com/zuke-build/zuke/commit/4f11efb3903eee4b3477f847d529e9c92d2c450a))
+
+## [1.92.0](https://github.com/zuke-build/zuke/compare/core-v1.91.1...core-v1.92.0) (2026-12-11)
+
+
+### Features
+
+* **core:** add wait_run, and stop calling a suspended MCP run succeeded ([#1314](https://github.com/zuke-build/zuke/issues/1314)) ([e526275](https://github.com/zuke-build/zuke/commit/e5262758c7721c75a76fbe019c7968f5ee7abd8d))
+
+## [1.91.1](https://github.com/zuke-build/zuke/compare/core-v1.91.0...core-v1.91.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **core:** stop a cancelled command together with what it started ([#1311](https://github.com/zuke-build/zuke/issues/1311)) ([b6bf366](https://github.com/zuke-build/zuke/commit/b6bf366a6fa8094bccf099a574ae139b533328e7))
+
+## [1.91.0](https://github.com/zuke-build/zuke/compare/core-v1.90.0...core-v1.91.0) (2026-12-10)
+
+
+### Features
+
+* **core:** mask a registry run's output like a single-build run's ([#1305](https://github.com/zuke-build/zuke/issues/1305)) ([c31012c](https://github.com/zuke-build/zuke/commit/c31012c7cb21269711b30ee876c74807b82e75ec))
+
+
+### Bug Fixes
+
+* **core:** return a run's own output from zuke mcp run tools ([#1303](https://github.com/zuke-build/zuke/issues/1303)) ([fb2e606](https://github.com/zuke-build/zuke/commit/fb2e606f8f71d44f5e8a60a9b12b181825a29975))
+* **core:** stop a run's body promptly when another process cancels it ([#1309](https://github.com/zuke-build/zuke/issues/1309)) ([5511547](https://github.com/zuke-build/zuke/commit/55115479e7985c62d24c6b742268d0490402aece))
+
+## [1.90.0](https://github.com/zuke-build/zuke/compare/core-v1.89.2...core-v1.90.0) (2026-12-04)
+
+
+### Features
+
+* **core:** write a command's stdout to a file, and import redirects with it ([#1273](https://github.com/zuke-build/zuke/issues/1273)) ([7b99159](https://github.com/zuke-build/zuke/commit/7b9915900033d27c84d961281d97f825d194bafe))
+
+## [1.89.2](https://github.com/zuke-build/zuke/compare/core-v1.89.1...core-v1.89.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **core:** make concurrent installRelease calls robust on Windows ([#1271](https://github.com/zuke-build/zuke/issues/1271)) ([15d2080](https://github.com/zuke-build/zuke/commit/15d20806a6827189832b94c941ae7c6df66e2d68))
+
+## [1.89.1](https://github.com/zuke-build/zuke/compare/core-v1.89.0...core-v1.89.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **core:** describe core as typed build automation on Node or Deno ([#1258](https://github.com/zuke-build/zuke/issues/1258)) ([513b9d7](https://github.com/zuke-build/zuke/commit/513b9d7a1f959257de8b8646d3c7adb56e3fe4d4))
+
+## [1.89.0](https://github.com/zuke-build/zuke/compare/core-v1.88.0...core-v1.89.0) (2026-11-30)
+
+
+### Features
+
+* **core:** install atomically and add RuntimeTasks.confirm; run uv's static build on musl ([#1252](https://github.com/zuke-build/zuke/issues/1252)) ([efb8cad](https://github.com/zuke-build/zuke/commit/efb8cadaae124aeff83cfd3c2025395db616917a))
+
+## [1.88.0](https://github.com/zuke-build/zuke/compare/core-v1.87.0...core-v1.88.0) (2026-11-28)
+
+
+### Features
+
+* **core:** relaunch registered Node builds with Node, and drop Deno-only wording from the CLI and review jobs ([#1242](https://github.com/zuke-build/zuke/issues/1242)) ([13a736e](https://github.com/zuke-build/zuke/commit/13a736ed276d90d768a6bb4b941734956d5d7952))
+
+## [1.87.0](https://github.com/zuke-build/zuke/compare/core-v1.86.2...core-v1.87.0) (2026-11-27)
+
+
+### Features
+
+* **core:** stream remote cache uploads to S3 and Azure in parts ([#1233](https://github.com/zuke-build/zuke/issues/1233)) ([fd63d31](https://github.com/zuke-build/zuke/commit/fd63d311a639c3c3ce0575a33209a8b783b4f7ac))
+
+
+### Bug Fixes
+
+* **core:** cancelling a Node stream never ends the process with an AbortError ([#1228](https://github.com/zuke-build/zuke/issues/1228)) ([90b5f37](https://github.com/zuke-build/zuke/commit/90b5f37531c36bcec12f669548fcc057e2bb76a1))
+
+## [1.86.2](https://github.com/zuke-build/zuke/compare/core-v1.86.1...core-v1.86.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cli:** the launchers bootstrap Deno 2.9.8, on Deno's 2.9 LTS line ([#1226](https://github.com/zuke-build/zuke/issues/1226)) ([2bde807](https://github.com/zuke-build/zuke/commit/2bde80743388aef97910b4bdec48d1c74b45aa4f))
+
+## [1.86.1](https://github.com/zuke-build/zuke/compare/core-v1.86.0...core-v1.86.1) (2026-11-26)
+
+
+### Bug Fixes
+
+* **core:** find a .cmd tool on PATH on Node on Windows ([#1203](https://github.com/zuke-build/zuke/issues/1203)) ([95b8d9a](https://github.com/zuke-build/zuke/commit/95b8d9a010f2bd5cd4f2e5b47c3dac933c395509))
+
+## [1.86.0](https://github.com/zuke-build/zuke/compare/core-v1.85.0...core-v1.86.0) (2026-11-26)
+
+
+### Features
+
+* **core:** an append setting for file and stream writes, and more tests on Node ([#1174](https://github.com/zuke-build/zuke/issues/1174)) ([fe70fc2](https://github.com/zuke-build/zuke/commit/fe70fc264339636b61197814914d7ede125667c5))
+* **core:** temp directories under a chosen parent, and links in directory listings ([#1159](https://github.com/zuke-build/zuke/issues/1159)) ([7659251](https://github.com/zuke-build/zuke/commit/7659251034bd72f5548243f4c29541ae781cb5e2))
+
+
+### Bug Fixes
+
+* **core:** give handlers a parseable URL on Deno as on Node ([#1168](https://github.com/zuke-build/zuke/issues/1168)) ([488c154](https://github.com/zuke-build/zuke/commit/488c154773e0839dc0dd8a8601a713b3bde68dcc))
+
+## [1.85.0](https://github.com/zuke-build/zuke/compare/core-v1.84.0...core-v1.85.0) (2026-11-25)
+
+
+### Features
+
+* **core:** tasks for writing the environment, changing directory, temp files, TCP connections and serving HTTP ([#1154](https://github.com/zuke-build/zuke/issues/1154)) ([7f18230](https://github.com/zuke-build/zuke/commit/7f18230df9d24107b7640ab4dece9ad3fbe605b4))
+
+## [1.84.0](https://github.com/zuke-build/zuke/compare/core-v1.83.2...core-v1.84.0) (2026-11-23)
+
+
+### Features
+
+* **core:** a node-version input on the action, and nodeVersion in the CI bootstrap ([#1115](https://github.com/zuke-build/zuke/issues/1115)) ([6d44df8](https://github.com/zuke-build/zuke/commit/6d44df88d10e9d6027aa5d34054c8aa40a001c05))
+* **core:** tell a Node single executable apart from Node on a script ([#1118](https://github.com/zuke-build/zuke/issues/1118)) ([36e82c8](https://github.com/zuke-build/zuke/commit/36e82c82865fa3f8798391f07bb88fba5e7edd6a))
+
+## [1.83.2](https://github.com/zuke-build/zuke/compare/core-v1.83.1...core-v1.83.2) (2026-11-20)
+
+
+### Bug Fixes
+
+* **core:** glob skips a directory removed while it walks ([#1099](https://github.com/zuke-build/zuke/issues/1099)) ([3f82ee6](https://github.com/zuke-build/zuke/commit/3f82ee6a967cbacc7d247535cc4756e3093a4d44))
+
+## [1.83.1](https://github.com/zuke-build/zuke/compare/core-v1.83.0...core-v1.83.1) (2026-11-20)
+
+
+### Bug Fixes
+
+* **core:** untar reads archives the way GNU tar and node-tar do, or refuses them ([#1091](https://github.com/zuke-build/zuke/issues/1091)) ([8e60377](https://github.com/zuke-build/zuke/commit/8e60377a26abde2d08ec2deb0e8807bb421cd0d3))
+
+## [1.83.0](https://github.com/zuke-build/zuke/compare/core-v1.82.0...core-v1.83.0) (2026-11-18)
+
+
+### Features
+
+* **core:** RuntimeTasks reports cwd, arch and terminals, and exits ([#1072](https://github.com/zuke-build/zuke/issues/1072)) ([e3cdba1](https://github.com/zuke-build/zuke/commit/e3cdba1973c6c430665d4782fc61f3d54a359f88))
+
+## [1.82.0](https://github.com/zuke-build/zuke/compare/core-v1.81.0...core-v1.82.0) (2026-11-18)
+
+
+### Features
+
+* **core:** a Node backend behind the process seam ([#1027](https://github.com/zuke-build/zuke/issues/1027)) ([af96d17](https://github.com/zuke-build/zuke/commit/af96d1799226b3f8edd136e7095c874cd2294468))
+* **core:** run Windows batch files safely from the Node process backend ([#1031](https://github.com/zuke-build/zuke/issues/1031)) ([c4d8f46](https://github.com/zuke-build/zuke/commit/c4d8f463c43218007010bd1cce8b5585ec8d9fe6))
+* **core:** runtime-neutral task objects for files, environment, processes, streams and sockets ([#1061](https://github.com/zuke-build/zuke/issues/1061)) ([f9ff22c](https://github.com/zuke-build/zuke/commit/f9ff22cef31cc09642967fee1bc90bd41ca31b3f))
+* **core:** serve MCP over HTTP and probe TCP readiness on Node ([#1053](https://github.com/zuke-build/zuke/issues/1053)) ([3a65abe](https://github.com/zuke-build/zuke/commit/3a65abe657b6760aa3eccb034573d0ca56934ff6))
+* **core:** start the script behind a node_modules shim directly on Node ([#1033](https://github.com/zuke-build/zuke/issues/1033)) ([4f74194](https://github.com/zuke-build/zuke/commit/4f74194236efc487cef71087a5ec1344bd26fbd4))
+
+## [1.81.0](https://github.com/zuke-build/zuke/compare/core-v1.80.1...core-v1.81.0) (2026-11-04)
+
+
+### Features
+
+* **cli:** an SDK project never needs Deno, its launchers and CI run the zuke binary ([#984](https://github.com/zuke-build/zuke/issues/984)) ([a4fd57e](https://github.com/zuke-build/zuke/commit/a4fd57ea4853294083890c0c33d5acf5939cbd52))
+
+## [1.80.1](https://github.com/zuke-build/zuke/compare/core-v1.80.0...core-v1.80.1) (2026-11-03)
+
+
+### Bug Fixes
+
+* **core:** harden secret redaction, the remote cache, registry launches and the release pipeline ([#966](https://github.com/zuke-build/zuke/issues/966)) ([cd1d3cb](https://github.com/zuke-build/zuke/commit/cd1d3cba395f1e03d9123a4ca3b7a1cd3a3b4c8c))
+
+## [1.80.0](https://github.com/zuke-build/zuke/compare/core-v1.79.0...core-v1.80.0) (2026-11-03)
+
+
+### Features
+
+* **ai:** AiTasks, the reviewers as a task a worker reaches through tool.call ([#959](https://github.com/zuke-build/zuke/issues/959)) ([f87a916](https://github.com/zuke-build/zuke/commit/f87a916d28a4102de9e72a410b732331b67c025b))
+* **core:** stream remote cache downloads through a temporary file ([#953](https://github.com/zuke-build/zuke/issues/953)) ([a936c0d](https://github.com/zuke-build/zuke/commit/a936c0df4a5f5290436b520ec99eb58b58701b66))
+
+
+### Bug Fixes
+
+* **core:** keep a concurrent target's console and service output inside its block ([#958](https://github.com/zuke-build/zuke/issues/958)) ([6e9e5db](https://github.com/zuke-build/zuke/commit/6e9e5dba9ea9bb977d6f2768fc862783ec9d85a8))
+
+## [1.79.0](https://github.com/zuke-build/zuke/compare/core-v1.78.1...core-v1.79.0) (2026-11-03)
+
+
+### Features
+
+* **core:** stream remote cache archives so memory stays near the compressed size ([#949](https://github.com/zuke-build/zuke/issues/949)) ([1091043](https://github.com/zuke-build/zuke/commit/1091043dfd27996da60ce0cd39212cf88dc7a334))
+
+## [1.78.1](https://github.com/zuke-build/zuke/compare/core-v1.78.0...core-v1.78.1) (2026-11-03)
+
+
+### Bug Fixes
+
+* **core:** stop the remote cache walk re-entering a looping directory link ([#940](https://github.com/zuke-build/zuke/issues/940)) ([117bf48](https://github.com/zuke-build/zuke/commit/117bf48a089b6794535f176fe6d615b540ca60a2))
+
+## [1.78.0](https://github.com/zuke-build/zuke/compare/core-v1.77.1...core-v1.78.0) (2026-11-02)
+
+
+### Features
+
+* **core:** keep relative symlinks inside declared outputs in the remote cache ([#935](https://github.com/zuke-build/zuke/issues/935)) ([ed3022d](https://github.com/zuke-build/zuke/commit/ed3022dd300fd2a873b4d052484634751d50b779))
+
+## [1.77.1](https://github.com/zuke-build/zuke/compare/core-v1.77.0...core-v1.77.1) (2026-11-02)
+
+
+### Bug Fixes
+
+* **core:** keep a concurrent target's command output inside its own block ([#929](https://github.com/zuke-build/zuke/issues/929)) ([e751a8c](https://github.com/zuke-build/zuke/commit/e751a8c4e8ba0f501d08db5a8fb5ea1e93e900fc))
+
 ## [1.77.0](https://github.com/zuke-build/zuke/compare/core-v1.76.0...core-v1.77.0) (2026-10-21)
 
 

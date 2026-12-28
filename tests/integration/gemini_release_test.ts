@@ -5,21 +5,19 @@
  * Integration: the release target's Gemini-asset wiring — build the extension
  * archive, then attach it to the latest release under each platform-prefixed
  * name — driven through the real CLI against a fake GitHub, mirroring how
- * `zuke.ts`'s `release` target is wired (see `build/gemini_archive.ts`).
+ * `build.ts`'s `release` target is wired (see `build/gemini_archive.ts`).
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
-import { Build, target } from "../../packages/core/mod.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
+import { Build, FileTasks, target } from "../../packages/core/mod.ts";
 import { GhTasks } from "../../packages/gh/mod.ts";
 import {
   buildGeminiArchive,
   GEMINI_ASSET_NAMES,
 } from "../../build/gemini_archive.ts";
 import { runCli } from "./_harness.ts";
-import { withTemp } from "../../packages/core/tests/_temp.ts";
+import { withTemp } from "../_temp.ts";
 
 /** A fake GitHub: one release, remembering the asset names it accepts. */
 function fakeGithub(uploaded: string[]): typeof fetch {
@@ -72,15 +70,15 @@ function releaseBuild(root: string, uploaded: string[]) {
   return Release;
 }
 
-Deno.test("the release wiring attaches missing assets and keeps existing ones", async () => {
+test("the release wiring attaches missing assets and keeps existing ones", async () => {
   await withTemp(async (root) => {
-    await Deno.writeTextFile(
+    await FileTasks.writeText(
       `${root}/gemini-extension.json`,
       '{"name":"zuke","version":"0.0.1"}',
     );
-    await Deno.writeTextFile(`${root}/LICENSE`, "MIT");
-    await Deno.mkdir(`${root}/skills/s`, { recursive: true });
-    await Deno.writeTextFile(`${root}/skills/s/SKILL.md`, "s");
+    await FileTasks.writeText(`${root}/LICENSE`, "MIT");
+    await FileTasks.createDirectory(`${root}/skills/s`);
+    await FileTasks.writeText(`${root}/skills/s/SKILL.md`, "s");
 
     const uploaded: string[] = [];
     const { code, out } = await runCli(releaseBuild(root, uploaded), [

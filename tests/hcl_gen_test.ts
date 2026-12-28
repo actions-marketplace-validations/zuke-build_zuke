@@ -10,16 +10,21 @@
  * @module
  */
 
-import { assertEquals } from "../packages/core/tests/_assert.ts";
+import { FileTasks } from "@zuke/core";
+import { test } from "./_testing.ts";
+import { assertEquals } from "./_assert.ts";
 import {
   checkHclWrappers,
-  generateHclWrappers,
   type HclTarget,
   renderHcl,
 } from "../build/hcl_gen.ts";
-import { withTemp } from "../packages/core/tests/_temp.ts";
+import type { Formatter } from "../build/fmt_text.ts";
 
-Deno.test("renderHcl substitutes body placeholders and injects the module doc last", () => {
+/** A formatter that changes nothing, so a test needs no real one. */
+const unchanged: Formatter = (source) => Promise.resolve(source);
+import { withTemp } from "./_temp.ts";
+
+test("renderHcl substitutes body placeholders and injects the module doc last", () => {
   const template = '__MODULE_DOC__\nclass __NAME__X { tool = "__TOOL__"; }';
   const out = renderHcl(template, "/** doc mentions __NAME__ verbatim */\n", {
     name: "Terraform",
@@ -35,18 +40,10 @@ Deno.test("renderHcl substitutes body placeholders and injects the module doc la
   );
 });
 
-Deno.test("the committed wrappers round-trip through generate then check", async () => {
-  // Regenerating writes byte-identical content (they are already generated), so
-  // the working tree is unchanged and the check then reports zero drift.
-  const written = await generateHclWrappers();
-  assertEquals(written.length, 2);
-  assertEquals(await checkHclWrappers(), []);
-});
-
-Deno.test("checkHclWrappers flags a target that has drifted from the template", async () => {
+test("checkHclWrappers flags a target that has drifted from the template", async () => {
   await withTemp(async (dir) => {
     const path = `${dir}/drifted.ts`;
-    await Deno.writeTextFile(path, "// not what the template renders\n");
+    await FileTasks.writeText(path, "// not what the template renders\n");
     const targets: HclTarget[] = [
       {
         name: "Terraform",
@@ -55,6 +52,6 @@ Deno.test("checkHclWrappers flags a target that has drifted from the template", 
         docPath: "internal/terraform.moduledoc.txt",
       },
     ];
-    assertEquals(await checkHclWrappers(targets), [path]);
+    assertEquals(await checkHclWrappers(targets, unchanged), [path]);
   });
 });

@@ -1,7 +1,9 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects } from "../../core/tests/_assert.ts";
+import { FileTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
 import {
   TargetSummary,
   withAmbientSummary,
@@ -19,7 +21,7 @@ function out(code: number, stdout = "", stderr = ""): CommandOutput {
   return new CommandOutput(code, stdout, stderr);
 }
 
-Deno.test("deno lint: Checked yields Files, Found yields Problems", () => {
+test("deno lint: Checked yields Files, Found yields Problems", () => {
   assertEquals(parseDenoLintSummary(out(0, "", "Checked 312 files\n")), {
     Files: 312,
     Problems: 0,
@@ -36,7 +38,7 @@ Deno.test("deno lint: Checked yields Files, Found yields Problems", () => {
   );
 });
 
-Deno.test("deno fmt: Checked yields Files, and --check's closing line the Unformatted count", () => {
+test("deno fmt: Checked yields Files, and --check's closing line the Unformatted count", () => {
   assertEquals(parseDenoFmtSummary(out(0, "", "Checked 312 files\n")), {
     Files: 312,
     Unformatted: 0,
@@ -53,7 +55,7 @@ Deno.test("deno fmt: Checked yields Files, and --check's closing line the Unform
   );
 });
 
-Deno.test("deno check: the closing line or the diagnostics yield Errors, silence and exit 0 is zero", () => {
+test("deno check: the closing line or the diagnostics yield Errors, silence and exit 0 is zero", () => {
   assertEquals(parseDenoCheckSummary(out(0)), { Errors: 0 });
   assertEquals(
     parseDenoCheckSummary(
@@ -83,46 +85,58 @@ Deno.test("deno check: the closing line or the diagnostics yield Errors, silence
 
 // The real deno drives the wrapper end to end: it is always present under the
 // test runner, so these stay hermetic.
-Deno.test("DenoTasks.lint, fmt and check report onto the ambient summary for real", async () => {
-  const dir = await Deno.makeTempDir();
-  try {
-    await Deno.writeTextFile(`${dir}/ok.ts`, "export const n: number = 1;\n");
-    await Deno.writeTextFile(`${dir}/bad.ts`, "export const s: number = 'x'\n");
-    const lint = new TargetSummary();
-    await withAmbientSummary(
-      lint,
-      () => DenoTasks.lint((s) => s.paths(`${dir}/ok.ts`).quiet()),
-    );
-    assertEquals(lint.entries(), [{ key: "Files", value: "1" }, {
-      key: "Problems",
-      value: "0",
-    }]);
+test({
+  name:
+    "DenoTasks.lint, fmt and check report onto the ambient summary for real",
+  denoOnly: "runs deno lint, fmt and check",
+  fn: async () => {
+    const dir = await FileTasks.makeTempDirectory();
+    try {
+      await FileTasks.writeText(
+        `${dir}/ok.ts`,
+        "export const n: number = 1;\n",
+      );
+      await FileTasks.writeText(
+        `${dir}/bad.ts`,
+        "export const s: number = 'x'\n",
+      );
+      const lint = new TargetSummary();
+      await withAmbientSummary(
+        lint,
+        () => DenoTasks.lint((s) => s.paths(`${dir}/ok.ts`).quiet()),
+      );
+      assertEquals(lint.entries(), [
+        { key: "Files", value: "1" },
+        { key: "Problems", value: "0" },
+      ]);
 
-    const fmt = new TargetSummary();
-    await assertRejects(
-      () =>
-        withAmbientSummary(
-          fmt,
-          () => DenoTasks.fmt((s) => s.check().paths(`${dir}/bad.ts`).quiet()),
-        ),
-      CommandError,
-    );
-    assertEquals(fmt.entries(), [{ key: "Files", value: "1" }, {
-      key: "Unformatted",
-      value: "1",
-    }]);
+      const fmt = new TargetSummary();
+      await assertRejects(
+        () =>
+          withAmbientSummary(
+            fmt,
+            () =>
+              DenoTasks.fmt((s) => s.check().paths(`${dir}/bad.ts`).quiet()),
+          ),
+        CommandError,
+      );
+      assertEquals(fmt.entries(), [
+        { key: "Files", value: "1" },
+        { key: "Unformatted", value: "1" },
+      ]);
 
-    const check = new TargetSummary();
-    await assertRejects(
-      () =>
-        withAmbientSummary(
-          check,
-          () => DenoTasks.check((s) => s.paths(`${dir}/bad.ts`).quiet()),
-        ),
-      CommandError,
-    );
-    assertEquals(check.entries(), [{ key: "Errors", value: "1" }]);
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
+      const check = new TargetSummary();
+      await assertRejects(
+        () =>
+          withAmbientSummary(
+            check,
+            () => DenoTasks.check((s) => s.paths(`${dir}/bad.ts`).quiet()),
+          ),
+        CommandError,
+      );
+      assertEquals(check.entries(), [{ key: "Errors", value: "1" }]);
+    } finally {
+      await FileTasks.remove(dir, { recursive: true });
+    }
+  },
 });

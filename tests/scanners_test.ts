@@ -11,20 +11,26 @@
  * @module
  */
 
+import { test } from "./_testing.ts";
 import {
   type InstallPlatform,
   type Platform,
   ToolInstallSettings,
 } from "@zuke/core";
-import { assertEquals, assertThrows } from "../packages/core/tests/_assert.ts";
+import { assertEquals, assertThrows } from "./_assert.ts";
 import {
   ACTIONLINT_VERSION,
   actionlintTool,
+  buildToolchain,
+  CODECOV_CLI_VERSION,
+  codecovTool,
+  denoTool,
   GITLEAKS_VERSION,
   gitleaksTool,
   ZIZMOR_VERSION,
   zizmorTool,
 } from "../build/scanners.ts";
+import { DENO_PIN } from "../packages/cli/src/deno_pin.ts";
 
 /** Enrich `{ os, arch }` into the {@link Platform} the resolvers are called with. */
 function platformFor(data: InstallPlatform): Platform {
@@ -60,7 +66,7 @@ const LINUX = { os: "linux", arch: "x86_64" } as const;
 const MAC_ARM = { os: "macos", arch: "aarch64" } as const;
 const WINDOWS = { os: "windows", arch: "x86_64" } as const;
 
-Deno.test("zizmor resolves its cargo-dist target triple per platform", () => {
+test("zizmor resolves its cargo-dist target triple per platform", () => {
   // The Ubuntu runner the security workflow uses.
   const linux = resolve(zizmorTool, LINUX);
   assertEquals(
@@ -84,7 +90,7 @@ Deno.test("zizmor resolves its cargo-dist target triple per platform", () => {
   assertEquals(win.url.endsWith("zizmor-x86_64-pc-windows-msvc.zip"), true);
 });
 
-Deno.test("actionlint resolves its os_arch asset name per platform", () => {
+test("actionlint resolves its os_arch asset name per platform", () => {
   const linux = resolve(actionlintTool, LINUX);
   assertEquals(
     linux.url,
@@ -104,7 +110,7 @@ Deno.test("actionlint resolves its os_arch asset name per platform", () => {
   assertEquals(win.binaryPath, "actionlint.exe");
 });
 
-Deno.test("gitleaks spells x86-64 x64, unlike actionlint's amd64", () => {
+test("gitleaks spells x86-64 x64, unlike actionlint's amd64", () => {
   const linux = resolve(gitleaksTool, LINUX);
   assertEquals(
     linux.url,
@@ -117,7 +123,33 @@ Deno.test("gitleaks spells x86-64 x64, unlike actionlint's amd64", () => {
   );
 });
 
-Deno.test("every scanner pins a 64-hex SHA-256 for each supported platform", () => {
+test("codecov resolves its per-OS binary on Codecov's CDN", () => {
+  const linux = resolve(codecovTool, LINUX);
+  assertEquals(
+    linux.url,
+    `https://cli.codecov.io/${CODECOV_CLI_VERSION}/linux/codecov`,
+  );
+  assertEquals(linux.archive, "raw");
+  assertEquals(
+    resolve(codecovTool, WINDOWS).url,
+    `https://cli.codecov.io/${CODECOV_CLI_VERSION}/windows/codecov.exe`,
+  );
+  assertEquals(
+    resolve(codecovTool, MAC_ARM).url,
+    `https://cli.codecov.io/${CODECOV_CLI_VERSION}/macos/codecov`,
+  );
+});
+
+test("every tool the build provisions pins a 64-hex SHA-256 for each supported platform", () => {
+  // The toolchain build.ts installs, so a tool added there without a checksum
+  // — downloaded and run unverified, never cached — fails here.
+  const chain = buildToolchain(".tools");
+  assertEquals(chain.trees.length, 0, "check the trees' checksums here too");
+  assertEquals(chain.npmTools.length, 0, "npm tools pin no SHA-256");
+  assertEquals(
+    chain.tools.map((t) => t.options_(".tools").name),
+    ["codecov", "zizmor", "actionlint", "gitleaks"],
+  );
   const platforms: InstallPlatform[] = [
     { os: "linux", arch: "x86_64" },
     { os: "linux", arch: "aarch64" },
@@ -125,9 +157,9 @@ Deno.test("every scanner pins a 64-hex SHA-256 for each supported platform", () 
     { os: "macos", arch: "aarch64" },
     { os: "windows", arch: "x86_64" },
   ];
-  for (const declare of [zizmorTool, actionlintTool, gitleaksTool]) {
+  for (const settings of chain.tools) {
     for (const platform of platforms) {
-      const { checksum } = resolve(declare, platform);
+      const { checksum } = resolve(() => settings, platform);
       assertEquals(
         /^[0-9a-f]{64}$/.test(checksum),
         true,
@@ -137,12 +169,33 @@ Deno.test("every scanner pins a 64-hex SHA-256 for each supported platform", () 
   }
 });
 
-Deno.test("an unpublished platform is named, not left to fail as a 404", () => {
+test("an unpublished platform is named, not left to fail as a 404", () => {
   // zizmor publishes no Windows-on-ARM build. The checksum resolver is what
   // notices, so the message has to say which tool and which platform.
   assertThrows(
     () => resolve(zizmorTool, { os: "windows", arch: "aarch64" }),
     Error,
     "zizmor publishes no pinned artifact for",
+  );
+});
+
+test("deno resolves the launchers' pinned release, a zip on every platform", () => {
+  const linux = resolve(denoTool, LINUX);
+  assertEquals(
+    linux.url,
+    `https://github.com/denoland/deno/releases/download/v${DENO_PIN.version}/deno-x86_64-unknown-linux-gnu.zip`,
+  );
+  assertEquals(linux.archive, "zip");
+  assertEquals(linux.binaryPath, "deno");
+  assertEquals(
+    linux.checksum,
+    DENO_PIN.checksums["x86_64-unknown-linux-gnu"],
+  );
+  const windows = resolve(denoTool, WINDOWS);
+  assertEquals(windows.archive, "zip");
+  assertEquals(windows.binaryPath, "deno.exe");
+  assertEquals(
+    windows.checksum,
+    DENO_PIN.checksums["x86_64-pc-windows-msvc"],
   );
 });

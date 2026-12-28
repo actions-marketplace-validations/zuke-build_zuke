@@ -28,9 +28,10 @@ this PR. See AGENTS.md. -->
 
 - [ ] This PR closes a tracking issue (`Closes #<n>` above).
 - [ ] The PR title is a
-      [Conventional Commit](https://www.conventionalcommits.org/)
-      (`type(scope): summary`).
-- [ ] `deno task ci` passes locally (lint, fmt, type-check, tests, spell).
+      [Conventional Commit](https://www.conventionalcommits.org/) (`type(scope):
+      summary`).
+- [ ] `npm ci` then `node build.ts ci` passes locally (lint, fmt, type-check,
+      tests, spell).
 - [ ] Tests were added or updated; coverage stays at 95%+ (lines and branches).
 - [ ] Docs updated in the same PR (`README.md`, JSDoc, `docs/`) when behaviour
       changed.
@@ -49,8 +50,8 @@ this PR. See AGENTS.md. -->
       dependencies on the injectable seam (`StateHost`, an injected `fetch`,
       `EnvReader`) rather than `Deno.*` or a global.
 - [ ] A new package was wired into all six places (see
-      [AGENTS.md](../blob/master/AGENTS.md#good-open-source-practices-to-follow)),
-      if applicable.
+      [MAINTAINING.md](../blob/master/MAINTAINING.md#adding-a-package)), if
+      applicable.
 - [ ] The code is written using AI assisted coding.
 
 <!-- Keep illustrative code in this description, not in commit message bodies:

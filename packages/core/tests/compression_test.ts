@@ -1,33 +1,53 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects, assertThrows } from "./_assert.ts";
+import { EnvTasks, FileTasks, RuntimeTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { EVAL } from "../../../tests/_eval.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "../../../tests/_assert.ts";
 import {
   assertSafeEntryName,
   assertSafeLinkTarget,
+  byteStream,
   createTarGzip,
   decompressWith,
   extractTarGzip,
   extractTarXz,
   extractZip,
   gunzip,
-  gunzipBounded,
+  gunzipStreamBounded,
   gzip,
+  gzipTarStream,
   tar,
   type TarEntry,
   untar,
+  untarStream,
   unzip,
   zip,
 } from "../src/compression.ts";
-import { DEFLATE, makeZip, STORED } from "./_zip.ts";
-import { GNU, longLink, ustarArchive } from "./_tar.ts";
-import { withTemp } from "./_temp.ts";
-import { ESCAPING_TAR_XZ, fixture, FLUTTER_TAR_XZ } from "./_xz.ts";
+import { DEFLATE, makeZip, STORED } from "../../../tests/_zip.ts";
+import {
+  GNU,
+  longLink,
+  sealHeader,
+  ustarArchive,
+} from "../../../tests/_tar.ts";
+import { withTemp } from "../../../tests/_temp.ts";
+import {
+  ESCAPING_TAR_XZ,
+  fixture,
+  FLUTTER_TAR_XZ,
+} from "../../../tests/_xz.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 
-Deno.test("gzip/gunzip round-trips bytes", async () => {
+test("gzip/gunzip round-trips bytes", async () => {
   const original = enc("hello, world".repeat(100));
   const compressed = await gzip(original);
   // gzip has a header; the magic bytes are 0x1f 0x8b.
@@ -35,7 +55,7 @@ Deno.test("gzip/gunzip round-trips bytes", async () => {
   assertEquals(dec(await gunzip(compressed)), dec(original));
 });
 
-Deno.test("tar/untar round-trips entries in order", () => {
+test("tar/untar round-trips entries in order", () => {
   const entries: TarEntry[] = [
     { name: "a.txt", data: enc("alpha") },
     { name: "dir/b.bin", data: enc("beta-content-longer-than-a-bit") },
@@ -51,7 +71,7 @@ Deno.test("tar/untar round-trips entries in order", () => {
   assertEquals(out[2].data.length, 0);
 });
 
-Deno.test("tar writes a file's mode, defaulting to 0644", () => {
+test("tar writes a file's mode, defaulting to 0644", () => {
   // The mode field is 7 octal digits at offset 100 of each 512-byte header.
   const modeOf = (archive: Uint8Array, header: number) =>
     parseInt(dec(archive.slice(header * 512 + 100, header * 512 + 107)), 8);
@@ -72,7 +92,7 @@ Deno.test("tar writes a file's mode, defaulting to 0644", () => {
   assertEquals(modeOf(link, 0), 0o777);
 });
 
-Deno.test("tar rejects a mode that is not permission bits", () => {
+test("tar rejects a mode that is not permission bits", () => {
   for (const mode of [-1, 0o10000, 1.5, Number.NaN]) {
     assertThrows(
       () => tar([{ name: "x", data: enc("x"), mode }]),
@@ -82,12 +102,12 @@ Deno.test("tar rejects a mode that is not permission bits", () => {
   }
 });
 
-Deno.test("tar output is reproducible (fixed mtime)", () => {
+test("tar output is reproducible (fixed mtime)", () => {
   const e: TarEntry[] = [{ name: "x", data: enc("same") }];
   assertEquals(tar(e), tar(e));
 });
 
-Deno.test("tar carries a name past the ustar limit in a pax header", () => {
+test("tar carries a name past the ustar limit in a pax header", () => {
   // Multi-byte, so the record length counts bytes, not characters.
   const longName = "é/".repeat(60) + "file";
   const out = untar(tar([
@@ -99,7 +119,7 @@ Deno.test("tar carries a name past the ustar limit in a pax header", () => {
   assertEquals(out[0].mode, 0o755);
 });
 
-Deno.test("untar stops at the zero-block trailer and ignores non-files", () => {
+test("untar stops at the zero-block trailer and ignores non-files", () => {
   // A valid archive followed by trailing zero blocks decodes to just its files.
   const archive = tar([{ name: "only.txt", data: enc("data") }]);
   const out = untar(archive);
@@ -107,7 +127,7 @@ Deno.test("untar stops at the zero-block trailer and ignores non-files", () => {
   assertEquals(out[0].name, "only.txt");
 });
 
-Deno.test("untar reconstructs a long path from the ustar prefix field", () => {
+test("untar reconstructs a long path from the ustar prefix field", () => {
   // A >100-byte path POSIX tar split across prefix + name (as Node's tarball
   // does for npm's deeply-nested bundled deps).
   const prefix =
@@ -125,7 +145,7 @@ Deno.test("untar reconstructs a long path from the ustar prefix field", () => {
   assertEquals(dec(out[1].data), "no prefix");
 });
 
-Deno.test("untar ignores the prefix field for a non-ustar (GNU) header", () => {
+test("untar ignores the prefix field for a non-ustar (GNU) header", () => {
   // GNU tar writes "ustar " (trailing space) and reuses the byte-345 region for
   // other fields, so the prefix must not be treated as a path there.
   const out = untar(ustarArchive([
@@ -138,7 +158,7 @@ Deno.test("untar ignores the prefix field for a non-ustar (GNU) header", () => {
 // GNU tar (which builds Node's Linux tarballs) stores a >100-byte path as a
 // `@LongLink` pseudo-entry (typeflag 'L') whose *data* is the full name; the
 // following real header carries the name truncated to 100 bytes.
-Deno.test("untar reconstructs a GNU @LongLink long name", () => {
+test("untar reconstructs a GNU @LongLink long name", () => {
   const full =
     "node-v1/lib/node_modules/npm/node_modules/exponential-backoff/dist/delay/always/alwaysDelayStrategy.class.js";
   const out = untar(ustarArchive([
@@ -151,7 +171,7 @@ Deno.test("untar reconstructs a GNU @LongLink long name", () => {
   assertEquals(dec(out[0].data), "long");
 });
 
-Deno.test("untar reconstructs a GNU @LongLink symlink target (typeflag K)", () => {
+test("untar reconstructs a GNU @LongLink symlink target (typeflag K)", () => {
   const target = `../${"t".repeat(100)}/npm-cli.js`; // > 100 bytes
   const out = untar(ustarArchive([
     longLink(target, 0x4b), // 'K' — the next entry's link target
@@ -167,14 +187,14 @@ Deno.test("untar reconstructs a GNU @LongLink symlink target (typeflag K)", () =
   assertEquals(out[0].linkname, target);
 });
 
-Deno.test("extractTarGzip refuses a @LongLink symlink target that escapes or is absolute", async () => {
+test("extractTarGzip refuses a @LongLink symlink target that escapes or is absolute", async () => {
   // A 'K'-provided long target goes through the same assertSafeLinkTarget as a
   // short one — a poisoned GNU tarball can't use @LongLink to smuggle an
   // escaping or absolute symlink past the guard.
   await withTemp(async (dir) => {
     const escaping = `../../${"e".repeat(100)}/etc/passwd`;
     const evil = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       evil,
       await gzip(ustarArchive([
         longLink(escaping, 0x4b),
@@ -195,7 +215,7 @@ Deno.test("extractTarGzip refuses a @LongLink symlink target that escapes or is 
 
     const absolute = `/etc/${"a".repeat(100)}/passwd`;
     const abs = `${dir}/abs.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       abs,
       await gzip(ustarArchive([
         longLink(absolute, 0x4b),
@@ -216,7 +236,7 @@ Deno.test("extractTarGzip refuses a @LongLink symlink target that escapes or is 
   });
 });
 
-Deno.test("extractTarGzip handles a @LongLink name whose 100-byte truncation ends on a slash", async () => {
+test("extractTarGzip handles a @LongLink name whose 100-byte truncation ends on a slash", async () => {
   // The consumer-reported crash: the truncated name ends exactly at a "/", so
   // the un-fixed reader mkdir'd that path and then writeFile'd the directory —
   // "Is a directory (os error 21)".
@@ -228,13 +248,13 @@ Deno.test("extractTarGzip handles a @LongLink name whose 100-byte truncation end
       { name: full.slice(0, 100), prefix: "", data: enc("ok"), magic: GNU },
     ]);
     const archive = `${dir}/node.tar.gz`;
-    await Deno.writeFile(archive, await gzip(raw));
+    await FileTasks.writeBytes(archive, await gzip(raw));
     await extractTarGzip(archive, `${dir}/out`);
-    assertEquals(await Deno.readTextFile(`${dir}/out/${full}`), "ok");
+    assertEquals(await FileTasks.readText(`${dir}/out/${full}`), "ok");
   });
 });
 
-Deno.test("untar ignores an empty @LongLink and keeps the following entry's real name", () => {
+test("untar ignores an empty @LongLink and keeps the following entry's real name", () => {
   // A zero-size 'L' pseudo-entry must not blank the next name: `longName = ""`
   // would defeat the `?? entryName(...)` fallback and drop the file.
   const out = untar(ustarArchive([
@@ -251,7 +271,7 @@ Deno.test("untar ignores an empty @LongLink and keeps the following entry's real
   assertEquals(dec(out[0].data), "hello");
 });
 
-Deno.test("untar reconstructs a pax path= long name and lets pax win over a GNU name", () => {
+test("untar reconstructs a pax path= long name and lets pax win over a GNU name", () => {
   const paxPath = `deep/${"p".repeat(120)}/module.js`; // > 100 bytes
   const paxRecord = (key: string, value: string) => {
     // A pax record is "<len> key=value\n", where len counts the whole record —
@@ -292,7 +312,7 @@ Deno.test("untar reconstructs a pax path= long name and lets pax win over a GNU 
   assertEquals(outBoth.map((e) => e.name), [paxPath]);
 });
 
-Deno.test("untar keeps a GNU long name across a pax metadata header (accumulation)", () => {
+test("untar keeps a GNU long name across a pax metadata header (accumulation)", () => {
   const full = `keep/${"k".repeat(120)}/index.js`; // > 100 bytes
   // 'L' (name) then an 'x' header carrying only mtime (no path=) then the file:
   // the long name must survive the intervening metadata, not be dropped.
@@ -311,7 +331,7 @@ Deno.test("untar keeps a GNU long name across a pax metadata header (accumulatio
   assertEquals(dec(out[0].data), "kept");
 });
 
-Deno.test("untar emits a '5' directory entry (with the GNU long name consumed by it)", () => {
+test("untar emits a '5' directory entry (with the GNU long name consumed by it)", () => {
   const longDir = `d/${"l".repeat(120)}`; // > 100 bytes, a long-named directory
   const out = untar(ustarArchive([
     longLink(`${longDir}/`),
@@ -329,7 +349,7 @@ Deno.test("untar emits a '5' directory entry (with the GNU long name consumed by
   assertEquals(out[0].data.length, 0);
 });
 
-Deno.test("untar attaches a 'K' long target to a symlink and does not leak it to a regular file", () => {
+test("untar attaches a 'K' long target to a symlink and does not leak it to a regular file", () => {
   const target = `../${"t".repeat(120)}/npm-cli.js`; // > 100 bytes
   // 'K' then a regular file (not a symlink): the file has no linkname and the
   // pending target is consumed, not leaked onto a later symlink.
@@ -349,7 +369,7 @@ Deno.test("untar attaches a 'K' long target to a symlink and does not leak it to
   assertEquals(out[1].linkname, ""); // its own (empty) header target, not the 'K'
 });
 
-Deno.test("untar clamps a malformed huge @LongLink size (no out-of-bounds scan or hang)", () => {
+test("untar clamps a malformed huge @LongLink size (no out-of-bounds scan or hang)", () => {
   // A hand-built 'L' header whose size field claims far more than the archive
   // holds, with no trailing NUL: the clamp bounds the read to what's present.
   const header = new Uint8Array(512);
@@ -357,6 +377,7 @@ Deno.test("untar clamps a malformed huge @LongLink size (no out-of-bounds scan o
   header.set(enc("77777777777"), 124); // ~8.5e9 bytes claimed
   header[156] = 0x4c; // 'L'
   header.set(enc(GNU), 257);
+  sealHeader(header);
   const data = enc("abc/def"); // far short of the claimed size, no NUL padding
   const archive = new Uint8Array(512 + data.length);
   archive.set(header, 0);
@@ -379,12 +400,12 @@ async function assertSymlinkChainContained(
 ): Promise<void> {
   await withTemp(async (dir) => {
     const archive = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(archive, await gzip(tar(entries)));
+    await FileTasks.writeBytes(archive, await gzip(tar(entries)));
     // Either it throws, or it does not — but in NO case may a file land in the
     // parent of the destination.
     await extractTarGzip(archive, `${dir}/out`).catch(() => {});
     assertEquals(
-      await Deno.stat(`${dir}/${outsideName}`).then(() => true).catch(() =>
+      await FileTasks.stat(`${dir}/${outsideName}`).then(() => true).catch(() =>
         false
       ),
       false,
@@ -392,10 +413,10 @@ async function assertSymlinkChainContained(
   });
 }
 
-Deno.test("extractTarGzip refuses to extract through an archive-planted symlink chain", async () => {
+test("extractTarGzip refuses to extract through an archive-planted symlink chain", async () => {
   await withTemp(async (dir) => {
     const archive = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         { name: "w/link", data: new Uint8Array(0), linkname: ".." },
@@ -409,13 +430,15 @@ Deno.test("extractTarGzip refuses to extract through an archive-planted symlink 
       "through the symlink",
     );
     assertEquals(
-      await Deno.stat(`${dir}/pwned.txt`).then(() => true).catch(() => false),
+      await FileTasks.stat(`${dir}/pwned.txt`).then(() => true).catch(() =>
+        false
+      ),
       false,
     );
   });
 });
 
-Deno.test("extractTarGzip contains a symlink chain hidden behind '.' segments", async () => {
+test("extractTarGzip contains a symlink chain hidden behind '.' segments", async () => {
   // "." segments keep the archive string different from the resolved path, so a
   // lexical ancestor check misses them; the on-disk chain still escapes.
   await assertSymlinkChainContained([
@@ -425,7 +448,7 @@ Deno.test("extractTarGzip contains a symlink chain hidden behind '.' segments", 
   ], "pwned.txt");
 });
 
-Deno.test("extractTarGzip contains a symlink chain hidden behind case variation", async () => {
+test("extractTarGzip contains a symlink chain hidden behind case variation", async () => {
   // On a case-insensitive filesystem (macOS/Windows), "sub/A" aliases the
   // symlink planted at "sub/a"; on a case-sensitive one the chain simply stays
   // inside the destination. Either way, nothing escapes.
@@ -436,14 +459,14 @@ Deno.test("extractTarGzip contains a symlink chain hidden behind case variation"
   ], "pwned.txt");
 });
 
-Deno.test("extractTarGzip refuses a link hop that would let a same-name file escape", async () => {
-  if (Deno.build.os === "windows") return; // symlink creation is privileged there
+test("extractTarGzip refuses a link hop that would let a same-name file escape", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
   await withTemp(async (dir) => {
     // A symlink planted AT the leaf (target lexically in-bounds via one hop),
     // then a file of the same name: without unlinking the leaf first, writeFile
     // follows the symlink and lands OUTSIDE destDir.
     const archive = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         { name: "d/up", data: new Uint8Array(0), linkname: ".." },
@@ -459,39 +482,41 @@ Deno.test("extractTarGzip refuses a link hop that would let a same-name file esc
       "after a name",
     );
     assertEquals(
-      await Deno.stat(`${dir}/pwned`).then(() => true).catch(() => false),
+      await FileTasks.stat(`${dir}/pwned`).then(() => true).catch(() => false),
       false,
     );
   });
 });
 
-Deno.test("extractTarGzip does not follow a symlink left in a reused destination", async () => {
-  if (Deno.build.os === "windows") return; // symlink creation is privileged there
+test("extractTarGzip does not follow a symlink left in a reused destination", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
   await withTemp(async (dir) => {
     // A reused destDir already holding a symlink that points outside it; a plain
     // file entry of that name must overwrite the link in place, not through it.
     const out = `${dir}/out`;
-    await Deno.mkdir(out, { recursive: true });
-    await Deno.writeTextFile(`${dir}/secret.txt`, "ORIGINAL");
-    await Deno.symlink(`${dir}/secret.txt`, `${out}/ext`, { type: "file" });
+    await FileTasks.createDirectory(out);
+    await FileTasks.writeText(`${dir}/secret.txt`, "ORIGINAL");
+    await FileTasks.symlink(`${dir}/secret.txt`, `${out}/ext`, {
+      type: "file",
+    });
     const archive = `${dir}/a.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([{ name: "ext", data: enc("SAFE") }])),
     );
     await extractTarGzip(archive, out);
-    assertEquals(await Deno.readTextFile(`${dir}/secret.txt`), "ORIGINAL"); // untouched
-    assertEquals(await Deno.readTextFile(`${out}/ext`), "SAFE"); // wrote in place
+    assertEquals(await FileTasks.readText(`${dir}/secret.txt`), "ORIGINAL"); // untouched
+    assertEquals(await FileTasks.readText(`${out}/ext`), "SAFE"); // wrote in place
   });
 });
 
-Deno.test("extractTarGzip lets a directory entry replace an existing file at that path", async () => {
-  if (Deno.build.os === "windows") return; // symlink-adjacent edge; keep POSIX
+test("extractTarGzip lets a directory entry replace an existing file at that path", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink-adjacent edge; keep POSIX
   await withTemp(async (dir) => {
     const archive = `${dir}/dup.tar.gz`;
     // A malformed duplicate: a file "pkg" then a directory "pkg/". The dir must
     // win (last one wins) rather than crash with "Not a directory".
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(ustarArchive([
         { name: "pkg", prefix: "", data: enc("i am a file") },
@@ -500,12 +525,12 @@ Deno.test("extractTarGzip lets a directory entry replace an existing file at tha
       ])),
     );
     await extractTarGzip(archive, `${dir}/out`);
-    assertEquals((await Deno.stat(`${dir}/out/pkg`)).isDirectory, true);
-    assertEquals(await Deno.readTextFile(`${dir}/out/pkg/child.txt`), "child");
+    assertEquals((await FileTasks.stat(`${dir}/out/pkg`)).isDirectory, true);
+    assertEquals(await FileTasks.readText(`${dir}/out/pkg/child.txt`), "child");
   });
 });
 
-Deno.test("extractTarGzip creates a trailing-slash directory entry instead of writing a file", async () => {
+test("extractTarGzip creates a trailing-slash directory entry instead of writing a file", async () => {
   // Old (pre-ustar) tar marks a directory as a size-0 *file* entry with a
   // trailing slash; writing it as a file would crash on the just-created dir.
   await withTemp(async (dir) => {
@@ -514,14 +539,17 @@ Deno.test("extractTarGzip creates a trailing-slash directory entry instead of wr
       { name: "pkg/lib/a.js", prefix: "", data: enc("a") },
     ]);
     const archive = `${dir}/v7.tar.gz`;
-    await Deno.writeFile(archive, await gzip(raw));
+    await FileTasks.writeBytes(archive, await gzip(raw));
     await extractTarGzip(archive, `${dir}/out`);
-    assertEquals((await Deno.stat(`${dir}/out/pkg/lib`)).isDirectory, true);
-    assertEquals(await Deno.readTextFile(`${dir}/out/pkg/lib/a.js`), "a");
+    assertEquals(
+      (await FileTasks.stat(`${dir}/out/pkg/lib`)).isDirectory,
+      true,
+    );
+    assertEquals(await FileTasks.readText(`${dir}/out/pkg/lib/a.js`), "a");
   });
 });
 
-Deno.test("extractTarGzip lands a >100-byte prefixed path at its full location", async () => {
+test("extractTarGzip lands a >100-byte prefixed path at its full location", async () => {
   await withTemp(async (dir) => {
     const prefix =
       "lib/node_modules/npm/node_modules/@npmcli/config/lib/definitions";
@@ -529,22 +557,22 @@ Deno.test("extractTarGzip lands a >100-byte prefixed path at its full location",
       { name: "definitions.js", prefix, data: enc("ok") },
     ]);
     const archive = `${dir}/node.tar.gz`;
-    await Deno.writeFile(archive, await gzip(raw));
+    await FileTasks.writeBytes(archive, await gzip(raw));
     const outDir = `${dir}/out`;
     await extractTarGzip(archive, outDir);
     // The file lands at its full nested path, not truncated under the root.
     assertEquals(
-      await Deno.readTextFile(`${outDir}/${prefix}/definitions.js`),
+      await FileTasks.readText(`${outDir}/${prefix}/definitions.js`),
       "ok",
     );
   });
 });
 
-Deno.test("createTarGzip then extractTarGzip round-trips files on disk", async () => {
+test("createTarGzip then extractTarGzip round-trips files on disk", async () => {
   await withTemp(async (dir) => {
-    await Deno.mkdir(`${dir}/src`);
-    await Deno.writeTextFile(`${dir}/src/app.js`, "console.log(1)");
-    await Deno.writeTextFile(`${dir}/README.md`, "# hi");
+    await FileTasks.createDirectory(`${dir}/src`, { recursive: false });
+    await FileTasks.writeText(`${dir}/src/app.js`, "console.log(1)");
+    await FileTasks.writeText(`${dir}/README.md`, "# hi");
 
     const archive = `${dir}/out.tar.gz`;
     await createTarGzip(["src/app.js", "README.md"], archive, { cwd: dir });
@@ -552,37 +580,37 @@ Deno.test("createTarGzip then extractTarGzip round-trips files on disk", async (
     const outDir = `${dir}/unpacked`;
     await extractTarGzip(archive, outDir);
     assertEquals(
-      await Deno.readTextFile(`${outDir}/src/app.js`),
+      await FileTasks.readText(`${outDir}/src/app.js`),
       "console.log(1)",
     );
-    assertEquals(await Deno.readTextFile(`${outDir}/README.md`), "# hi");
+    assertEquals(await FileTasks.readText(`${outDir}/README.md`), "# hi");
   });
 });
 
-Deno.test("extractTarGzip writes top-level entries without a subdirectory", async () => {
+test("extractTarGzip writes top-level entries without a subdirectory", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/flat.txt`, "flat");
+    await FileTasks.writeText(`${dir}/flat.txt`, "flat");
     const archive = `${dir}/a.tar.gz`;
     await createTarGzip(["flat.txt"], archive, { cwd: dir });
     await extractTarGzip(archive, `${dir}/out`);
-    assertEquals(await Deno.readTextFile(`${dir}/out/flat.txt`), "flat");
+    assertEquals(await FileTasks.readText(`${dir}/out/flat.txt`), "flat");
   });
 });
 
-Deno.test("createTarGzip fails clearly when a file is missing", async () => {
+test("createTarGzip fails clearly when a file is missing", async () => {
   await withTemp(async (dir) => {
-    await assertRejects(
-      () => createTarGzip(["nope.txt"], `${dir}/x.tar.gz`, { cwd: dir }),
-      Deno.errors.NotFound,
+    const error = await assertRejects(() =>
+      createTarGzip(["nope.txt"], `${dir}/x.tar.gz`, { cwd: dir })
     );
+    assertEquals(FileTasks.isNotFound(error), true);
   });
 });
 
-Deno.test("extractTarGzip refuses a path that escapes the destination", async () => {
+test("extractTarGzip refuses a path that escapes the destination", async () => {
   await withTemp(async (dir) => {
     // A hand-built archive with a traversing entry — a poisoned tarball.
     const archive = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       String(archive),
       await gzip(tar([
         { name: "../escape.txt", data: enc("pwned") },
@@ -596,7 +624,7 @@ Deno.test("extractTarGzip refuses a path that escapes the destination", async ()
   });
 });
 
-Deno.test("unzip round-trips a stored and a deflate entry", async () => {
+test("unzip round-trips a stored and a deflate entry", async () => {
   const compressible = enc("deflate ".repeat(200));
   const zip = await makeZip([
     { name: "raw.txt", data: enc("stored-bytes"), method: STORED },
@@ -608,7 +636,7 @@ Deno.test("unzip round-trips a stored and a deflate entry", async () => {
   assertEquals(dec(out[1].data), dec(compressible));
 });
 
-Deno.test("unzip skips directory entries and keeps nested files", async () => {
+test("unzip skips directory entries and keeps nested files", async () => {
   const zip = await makeZip([
     { name: "bin/" }, // directory entry — no data
     { name: "bin/tool", data: enc("#!/bin/sh\n"), method: DEFLATE },
@@ -618,7 +646,7 @@ Deno.test("unzip skips directory entries and keeps nested files", async () => {
   assertEquals(dec(out[0].data), "#!/bin/sh\n");
 });
 
-Deno.test("unzip reads a Unix zip's modes and symlinks", async () => {
+test("unzip reads a Unix zip's modes and symlinks", async () => {
   const zip = await makeZip([
     { name: "bin/tool", data: enc("#!/bin/sh\n"), unixMode: 0o104755 },
     {
@@ -639,12 +667,12 @@ Deno.test("unzip reads a Unix zip's modes and symlinks", async () => {
   assertEquals(out[3].mode, undefined);
 });
 
-Deno.test({
+test({
   name: "extractZip keeps Unix modes and recreates symlinks",
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     await withTemp(async (dir) => {
-      await Deno.writeFile(
+      await FileTasks.writeBytes(
         `${dir}/sdk.zip`,
         await makeZip([
           { name: "a/Versions/A/tool", data: enc("x"), unixMode: 0o104755 },
@@ -653,19 +681,22 @@ Deno.test({
         ]),
       );
       await extractZip(`${dir}/sdk.zip`, `${dir}/out`);
-      const tool = await Deno.stat(`${dir}/out/a/Versions/A/tool`);
+      const tool = await FileTasks.stat(`${dir}/out/a/Versions/A/tool`);
       // Executable, and the bits above 0o777 dropped.
       assertEquals((tool.mode ?? 0) & 0o4100, 0o100);
       assertEquals(
-        ((await Deno.stat(`${dir}/out/a/readme`)).mode ?? 0) & 0o777,
+        ((await FileTasks.stat(`${dir}/out/a/readme`)).mode ?? 0) & 0o777,
         0o600,
       );
-      assertEquals(await Deno.readLink(`${dir}/out/a/Versions/Current`), "A");
+      assertEquals(
+        await FileTasks.readLink(`${dir}/out/a/Versions/Current`),
+        "A",
+      );
     });
   },
 });
 
-Deno.test("assertSafeLinkTarget refuses .. after a name, and empty or NUL targets", () => {
+test("assertSafeLinkTarget refuses .. after a name, and empty or NUL targets", () => {
   // Leading climbs stay allowed (Node's bin/npm -> ../lib/...).
   assertSafeLinkTarget("bin/npm", "../lib/npm-cli.js");
   for (const target of ["x/up/..", "a/../b", "", "a\0b"]) {
@@ -673,9 +704,9 @@ Deno.test("assertSafeLinkTarget refuses .. after a name, and empty or NUL target
   }
 });
 
-Deno.test("extractZip refuses a symlink chain that would climb out", async () => {
+test("extractZip refuses a symlink chain that would climb out", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       `${dir}/chain.zip`,
       await makeZip([
         { name: "x/up", data: enc(".."), unixMode: 0o120777 },
@@ -690,12 +721,12 @@ Deno.test("extractZip refuses a symlink chain that would climb out", async () =>
   });
 });
 
-Deno.test({
+test({
   name: "extraction keeps files owner-readable and never world-writable",
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     await withTemp(async (dir) => {
-      await Deno.writeFile(
+      await FileTasks.writeBytes(
         `${dir}/t.tgz`,
         await gzip(tar([
           { name: "none", data: enc("x"), mode: 0 },
@@ -704,16 +735,16 @@ Deno.test({
       );
       await extractTarGzip(`${dir}/t.tgz`, `${dir}/out`);
       const mode = async (name: string) =>
-        ((await Deno.stat(`${dir}/out/${name}`)).mode ?? 0) & 0o777;
+        ((await FileTasks.stat(`${dir}/out/${name}`)).mode ?? 0) & 0o777;
       assertEquals(await mode("none"), 0o600);
       assertEquals(await mode("open"), 0o755);
     });
   },
 });
 
-Deno.test("extractZip refuses a Unix symlink that escapes", async () => {
+test("extractZip refuses a Unix symlink that escapes", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       `${dir}/evil.zip`,
       await makeZip([
         { name: "link", data: enc("../../etc"), unixMode: 0o120777 },
@@ -727,12 +758,12 @@ Deno.test("extractZip refuses a Unix symlink that escapes", async () => {
   });
 });
 
-Deno.test({
+test({
   name: "extractTarGzip applies each file's mode",
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     await withTemp(async (dir) => {
-      await Deno.writeFile(
+      await FileTasks.writeBytes(
         `${dir}/t.tgz`,
         await gzip(tar([
           { name: "bin/run", data: enc("x"), mode: 0o755 },
@@ -741,21 +772,21 @@ Deno.test({
       );
       await extractTarGzip(`${dir}/t.tgz`, `${dir}/out`);
       assertEquals(
-        ((await Deno.stat(`${dir}/out/bin/run`)).mode ?? 0) & 0o111,
+        ((await FileTasks.stat(`${dir}/out/bin/run`)).mode ?? 0) & 0o111,
         0o111,
       );
       assertEquals(
-        ((await Deno.stat(`${dir}/out/secret`)).mode ?? 0) & 0o777,
+        ((await FileTasks.stat(`${dir}/out/secret`)).mode ?? 0) & 0o777,
         0o600,
       );
     });
   },
 });
 
-Deno.test("extractZip writes files (stored + deflate + nested) to disk", async () => {
+test("extractZip writes files (stored + deflate + nested) to disk", async () => {
   await withTemp(async (dir) => {
     const zip = `${dir}/tool.zip`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       zip,
       await makeZip([
         { name: "dprint", data: enc("BINARY"), method: STORED },
@@ -767,18 +798,18 @@ Deno.test("extractZip writes files (stored + deflate + nested) to disk", async (
       ]),
     );
     await extractZip(zip, `${dir}/out`);
-    assertEquals(await Deno.readTextFile(`${dir}/out/dprint`), "BINARY");
+    assertEquals(await FileTasks.readText(`${dir}/out/dprint`), "BINARY");
     assertEquals(
-      await Deno.readTextFile(`${dir}/out/lib/notes.txt`),
+      await FileTasks.readText(`${dir}/out/lib/notes.txt`),
       "read me".repeat(50),
     );
   });
 });
 
-Deno.test("extractZip refuses a traversing or absolute entry (zip slip)", async () => {
+test("extractZip refuses a traversing or absolute entry (zip slip)", async () => {
   await withTemp(async (dir) => {
     const evil = `${dir}/evil.zip`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       evil,
       await makeZip([{ name: "../escape", data: enc("x") }]),
     );
@@ -788,7 +819,7 @@ Deno.test("extractZip refuses a traversing or absolute entry (zip slip)", async 
       "escapes the destination",
     );
     const abs = `${dir}/abs.zip`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       abs,
       await makeZip([{ name: "/etc/x", data: enc("x") }]),
     );
@@ -800,19 +831,19 @@ Deno.test("extractZip refuses a traversing or absolute entry (zip slip)", async 
   });
 });
 
-Deno.test("unzip rejects an encrypted entry", async () => {
+test("unzip rejects an encrypted entry", async () => {
   const zip = await makeZip([
     { name: "secret", data: enc("x"), flags: 0x0001 },
   ]);
   await assertRejects(() => unzip(zip), Error, "encrypted");
 });
 
-Deno.test("unzip rejects a zip64 archive", async () => {
+test("unzip rejects a zip64 archive", async () => {
   const zip = await makeZip([{ name: "big", data: enc("x"), zip64: true }]);
   await assertRejects(() => unzip(zip), Error, "zip64");
 });
 
-Deno.test("unzip rejects an unsupported compression method", async () => {
+test("unzip rejects an unsupported compression method", async () => {
   const zip = await makeZip([{ name: "bz", data: enc("x"), method: 12 }]);
   await assertRejects(
     () => unzip(zip),
@@ -821,7 +852,7 @@ Deno.test("unzip rejects an unsupported compression method", async () => {
   );
 });
 
-Deno.test("unzip rejects bytes that are not a zip", async () => {
+test("unzip rejects bytes that are not a zip", async () => {
   await assertRejects(
     () => unzip(enc("not a zip at all, no signature here")),
     Error,
@@ -829,13 +860,13 @@ Deno.test("unzip rejects bytes that are not a zip", async () => {
   );
 });
 
-Deno.test("unzip rejects a corrupt local file header", async () => {
+test("unzip rejects a corrupt local file header", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   zip[0] = 0; // corrupt the local file-header signature
   await assertRejects(() => unzip(zip), Error, "malformed local header");
 });
 
-Deno.test("unzip rejects a zip64 end-of-central-directory", async () => {
+test("unzip rejects a zip64 end-of-central-directory", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   // Point the central-directory offset at the zip64 sentinel.
@@ -843,7 +874,7 @@ Deno.test("unzip rejects a zip64 end-of-central-directory", async () => {
   await assertRejects(() => unzip(zip), Error, "zip64");
 });
 
-Deno.test("unzip rejects a corrupt central directory", async () => {
+test("unzip rejects a corrupt central directory", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const cdOffset = view.getUint32(zip.length - 22 + 16, true);
@@ -851,7 +882,7 @@ Deno.test("unzip rejects a corrupt central directory", async () => {
   await assertRejects(() => unzip(zip), Error, "malformed central directory");
 });
 
-Deno.test("unzip reports an out-of-range central-directory offset as malformed, not a RangeError", async () => {
+test("unzip reports an out-of-range central-directory offset as malformed, not a RangeError", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   view.setUint32(zip.length - 22 + 16, zip.length + 100, true); // cdOffset past end
@@ -860,7 +891,7 @@ Deno.test("unzip reports an out-of-range central-directory offset as malformed, 
   assertEquals(err.message.includes("RangeError"), false);
 });
 
-Deno.test("unzip rejects a central-directory name that runs past the end", async () => {
+test("unzip rejects a central-directory name that runs past the end", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const cdOffset = view.getUint32(zip.length - 22 + 16, true);
@@ -868,7 +899,7 @@ Deno.test("unzip rejects a central-directory name that runs past the end", async
   await assertRejects(() => unzip(zip), Error, "name runs past end");
 });
 
-Deno.test("unzip reports an out-of-range local-header offset as malformed", async () => {
+test("unzip reports an out-of-range local-header offset as malformed", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const cdOffset = view.getUint32(zip.length - 22 + 16, true);
@@ -876,7 +907,7 @@ Deno.test("unzip reports an out-of-range local-header offset as malformed", asyn
   await assertRejects(() => unzip(zip), Error, "malformed local header");
 });
 
-Deno.test("unzip rejects an entry whose data runs past the archive", async () => {
+test("unzip rejects an entry whose data runs past the archive", async () => {
   const zip = await makeZip([{ name: "x", data: enc("data") }]);
   const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   const cdOffset = view.getUint32(zip.length - 22 + 16, true);
@@ -884,7 +915,7 @@ Deno.test("unzip rejects an entry whose data runs past the archive", async () =>
   await assertRejects(() => unzip(zip), Error, "runs past the archive");
 });
 
-Deno.test("unzip uses the local header's extra length, not the central directory's", async () => {
+test("unzip uses the local header's extra length, not the central directory's", async () => {
   // The local header carries a 5-byte extra field the central directory omits.
   // A reader that used the central-directory extra length would land 5 bytes
   // early and decode garbage; this proves it reads the local length.
@@ -899,7 +930,7 @@ Deno.test("unzip uses the local header's extra length, not the central directory
   assertEquals(dec(out[0].data), "payload");
 });
 
-Deno.test("tar/untar round-trips a symlink entry (linkname, no data)", () => {
+test("tar/untar round-trips a symlink entry (linkname, no data)", () => {
   const archive = tar([
     { name: "bin/node", data: enc("ELF-binary") },
     {
@@ -917,17 +948,17 @@ Deno.test("tar/untar round-trips a symlink entry (linkname, no data)", () => {
   assertEquals(out[1].data.length, 0); // a symlink carries no data
 });
 
-Deno.test("tar carries a long name and symlink target in one pax header", () => {
+test("tar carries a long name and symlink target in one pax header", () => {
   const name = "n/".repeat(55) + "link";
   const target = "x/".repeat(60) + "t";
   const out = untar(tar([{ name, data: new Uint8Array(0), linkname: target }]));
   assertEquals(out, [{ name, data: new Uint8Array(0), linkname: target }]);
 });
 
-Deno.test("extractTarGzip strips leading path components", async () => {
+test("extractTarGzip strips leading path components", async () => {
   await withTemp(async (dir) => {
     const archive = `${dir}/a.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         { name: "pkg-1.0/bin/tool", data: enc("BIN") },
@@ -936,21 +967,21 @@ Deno.test("extractTarGzip strips leading path components", async () => {
       ])),
     );
     await extractTarGzip(archive, `${dir}/out`, { strip: 1 });
-    assertEquals(await Deno.readTextFile(`${dir}/out/bin/tool`), "BIN");
-    assertEquals(await Deno.readTextFile(`${dir}/out/README`), "hi");
+    assertEquals(await FileTasks.readText(`${dir}/out/bin/tool`), "BIN");
+    assertEquals(await FileTasks.readText(`${dir}/out/README`), "hi");
     // The stripped-to-nothing top-level entry left no stray file.
     assertEquals(
-      await Deno.stat(`${dir}/out`).then((s) => s.isDirectory),
+      await FileTasks.stat(`${dir}/out`).then((s) => s.isDirectory),
       true,
     );
   });
 });
 
-Deno.test("extractTarGzip recreates an in-tree symlink on disk (POSIX)", async () => {
-  if (Deno.build.os === "windows") return; // symlink creation is privileged there
+test("extractTarGzip recreates an in-tree symlink on disk (POSIX)", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
   await withTemp(async (dir) => {
     const archive = `${dir}/a.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         { name: "lib/real.txt", data: enc("payload") },
@@ -958,19 +989,19 @@ Deno.test("extractTarGzip recreates an in-tree symlink on disk (POSIX)", async (
       ])),
     );
     await extractTarGzip(archive, `${dir}/out`);
-    const info = await Deno.lstat(`${dir}/out/link`);
+    const info = await FileTasks.lstat(`${dir}/out/link`);
     assertEquals(info.isSymlink, true);
-    assertEquals(await Deno.readTextFile(`${dir}/out/link`), "payload"); // resolves
+    assertEquals(await FileTasks.readText(`${dir}/out/link`), "payload"); // resolves
   });
 });
 
-Deno.test("extractTarGzip lets a later symlink overwrite an earlier entry (no AlreadyExists crash)", async () => {
-  if (Deno.build.os === "windows") return; // symlink creation is privileged there
+test("extractTarGzip lets a later symlink overwrite an earlier entry (no AlreadyExists crash)", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
   await withTemp(async (dir) => {
     const archive = `${dir}/dup.tar.gz`;
     // A duplicate name: first a file, then a symlink. A raw Deno.symlink would
     // throw AlreadyExists; extraction must instead be "last one wins".
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         { name: "real.txt", data: enc("target") },
@@ -979,16 +1010,16 @@ Deno.test("extractTarGzip lets a later symlink overwrite an earlier entry (no Al
       ])),
     );
     await extractTarGzip(archive, `${dir}/out`);
-    const info = await Deno.lstat(`${dir}/out/x`);
+    const info = await FileTasks.lstat(`${dir}/out/x`);
     assertEquals(info.isSymlink, true); // the symlink won
-    assertEquals(await Deno.readTextFile(`${dir}/out/x`), "target");
+    assertEquals(await FileTasks.readText(`${dir}/out/x`), "target");
   });
 });
 
-Deno.test("extractTarGzip refuses a symlink whose target escapes the destination", async () => {
+test("extractTarGzip refuses a symlink whose target escapes the destination", async () => {
   await withTemp(async (dir) => {
     const archive = `${dir}/evil.tar.gz`;
-    await Deno.writeFile(
+    await FileTasks.writeBytes(
       archive,
       await gzip(tar([
         {
@@ -1006,7 +1037,7 @@ Deno.test("extractTarGzip refuses a symlink whose target escapes the destination
   });
 });
 
-Deno.test("assertSafeLinkTarget accepts in-tree targets and rejects escapes", () => {
+test("assertSafeLinkTarget accepts in-tree targets and rejects escapes", () => {
   assertSafeLinkTarget("bin/npm", "../lib/npm-cli.js"); // resolves inside the tree
   assertSafeLinkTarget("bin/x", "./sibling");
   assertSafeLinkTarget("a/b/c", "../../top"); // climbs to root, not above
@@ -1027,7 +1058,7 @@ Deno.test("assertSafeLinkTarget accepts in-tree targets and rejects escapes", ()
   );
 });
 
-Deno.test("assertSafeEntryName accepts safe names and rejects escapes", () => {
+test("assertSafeEntryName accepts safe names and rejects escapes", () => {
   assertSafeEntryName("bin/tool"); // no throw
   assertSafeEntryName("a/b/c.txt");
   assertThrows(() => assertSafeEntryName("/abs"), Error, "absolute path");
@@ -1044,30 +1075,63 @@ Deno.test("assertSafeEntryName accepts safe names and rejects escapes", () => {
   );
 });
 
-Deno.test("gunzipBounded returns the bytes when they fit under the limit", async () => {
+/** Read a {@link gunzipStreamBounded} stream to its end, or its error. */
+async function inflateBounded(
+  data: Uint8Array,
+  limit: number,
+): Promise<Uint8Array | Error> {
+  try {
+    return new Uint8Array(
+      await new Response(
+        gunzipStreamBounded(
+          byteStream(data),
+          limit,
+          () => new Error("too large"),
+        ),
+      ).arrayBuffer(),
+    );
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
+
+test("gunzipStreamBounded yields the bytes when they fit under the limit", async () => {
   const data = new TextEncoder().encode("hello");
-  assertEquals(await gunzipBounded(await gzip(data), 1024), data);
+  assertEquals(await inflateBounded(await gzip(data), 1024), data);
 });
 
-Deno.test("gunzipBounded refuses a stream that expands past the limit", async () => {
+test("gunzipStreamBounded fails a stream that expands past the limit", async () => {
   // A zip bomb in miniature: highly compressible input whose *decompressed*
   // size is what has to be caught. The compressed artifact is tiny, so any cap
   // applied to the archive rather than to the inflating stream would pass it.
   const bomb = await gzip(new Uint8Array(1024 * 1024)); // 1 MiB of zeroes
   assertEquals(bomb.byteLength < 8192, true); // compresses to almost nothing
-  assertEquals(await gunzipBounded(bomb, 64 * 1024), null);
+  const result = await inflateBounded(bomb, 64 * 1024);
+  assertEquals(result instanceof Error ? result.message : "", "too large");
 });
 
-Deno.test("gunzipBounded counts decompressed bytes, not compressed ones", async () => {
+test("gunzipStreamBounded counts decompressed bytes, not compressed ones", async () => {
   // The same bytes pass under a limit above their inflated size and fail under
   // one below it, which is what makes the bound meaningful.
   const payload = new Uint8Array(4096);
   const archive = await gzip(payload);
-  assertEquals((await gunzipBounded(archive, 4096))?.byteLength, 4096);
-  assertEquals(await gunzipBounded(archive, 4095), null);
+  const fits = await inflateBounded(archive, 4096);
+  assertEquals(fits instanceof Error ? -1 : fits.byteLength, 4096);
+  assertEquals(await inflateBounded(archive, 4095) instanceof Error, true);
 });
 
-Deno.test("zip writes entries unzip reads back, in order", async () => {
+test("byteStream feeds an artifact larger than one slice", async () => {
+  // Past the 64 KiB feed slice, so the artifact arrives in several pieces.
+  const payload = crypto.getRandomValues(new Uint8Array(60_000));
+  const big = new Uint8Array(200_000);
+  big.set(payload, 0);
+  big.set(payload, 100_000);
+  const compressed = await gzip(big);
+  assertEquals(compressed.byteLength > 64 * 1024, true);
+  assertEquals(await inflateBounded(compressed, big.length), big);
+});
+
+test("zip writes entries unzip reads back, in order", async () => {
   const entries = [
     { name: "zuke.exe", data: enc("MZ".repeat(5000)) },
     { name: "docs/naïve.txt", data: enc("hello") },
@@ -1083,7 +1147,7 @@ Deno.test("zip writes entries unzip reads back, in order", async () => {
   );
 });
 
-Deno.test("zip is deterministic and records each entry's CRC-32", async () => {
+test("zip is deterministic and records each entry's CRC-32", async () => {
   const entries = [{ name: "check", data: enc("123456789") }];
   const archive = await zip(entries);
   assertEquals(archive, await zip(entries));
@@ -1094,7 +1158,7 @@ Deno.test("zip is deterministic and records each entry's CRC-32", async () => {
   assertEquals([view.getUint16(10, true), view.getUint16(12, true)], [0, 0x21]);
 });
 
-Deno.test("zip refuses a symlink entry", async () => {
+test("zip refuses a symlink entry", async () => {
   await assertRejects(
     () => zip([{ name: "link", data: new Uint8Array(0), linkname: "target" }]),
     Error,
@@ -1102,64 +1166,315 @@ Deno.test("zip refuses a symlink entry", async () => {
   );
 });
 
-Deno.test("extractTarXz unpacks an xz tarball with strip and keeps its symlink", async () => {
+test("extractTarXz unpacks an xz tarball with strip and keeps its symlink", async () => {
   await withTemp(async (dir) => {
     const archive = `${dir}/flutter.tar.xz`;
-    await Deno.writeFile(archive, fixture(FLUTTER_TAR_XZ));
+    await FileTasks.writeBytes(archive, fixture(FLUTTER_TAR_XZ));
     await extractTarXz(archive, `${dir}/out`, { strip: 1 });
-    assertEquals(await Deno.readTextFile(`${dir}/out/version`), "3.47.7\n");
+    assertEquals(await FileTasks.readText(`${dir}/out/version`), "3.47.7\n");
     assertEquals(
-      await Deno.readTextFile(`${dir}/out/bin/cache/dart-sdk/bin/dart`),
+      await FileTasks.readText(`${dir}/out/bin/cache/dart-sdk/bin/dart`),
       "#!/bin/sh\necho dart\n",
     );
-    if (Deno.build.os !== "windows") {
-      const link = await Deno.lstat(`${dir}/out/bin/dart`);
+    if (RuntimeTasks.os() !== "windows") {
+      const link = await FileTasks.lstat(`${dir}/out/bin/dart`);
       assertEquals(link.isSymlink, true);
       assertEquals(
-        await Deno.readTextFile(`${dir}/out/bin/dart`),
+        await FileTasks.readText(`${dir}/out/bin/dart`),
         "#!/bin/sh\necho dart\n",
       );
     }
   });
 });
 
-Deno.test("extractTarXz refuses a path that escapes the destination", async () => {
+test("extractTarXz refuses a path that escapes the destination", async () => {
   await withTemp(async (dir) => {
     const archive = `${dir}/evil.tar.xz`;
-    await Deno.writeFile(archive, fixture(ESCAPING_TAR_XZ));
+    await FileTasks.writeBytes(archive, fixture(ESCAPING_TAR_XZ));
     await assertRejects(
       () => extractTarXz(archive, `${dir}/out`),
       Error,
       "escapes the destination",
     );
     // Refused up front: not even the harmless sibling entry was written.
-    assertEquals(await Deno.stat(`${dir}/out/pkg/ok`).catch(() => null), null);
+    assertEquals(
+      await FileTasks.stat(`${dir}/out/pkg/ok`).catch(() => null),
+      null,
+    );
   });
 });
 
-Deno.test("extractTarXz falls back to the built-in decoder with no system xz", async () => {
-  const path = Deno.env.get("PATH");
-  Deno.env.set("PATH", "");
+test("extractTarXz falls back to the built-in decoder with no system xz", async () => {
+  const path = EnvTasks.get("PATH");
+  EnvTasks.set("PATH", "");
   try {
     await withTemp(async (dir) => {
       const archive = `${dir}/flutter.tar.xz`;
-      await Deno.writeFile(archive, fixture(FLUTTER_TAR_XZ));
+      await FileTasks.writeBytes(archive, fixture(FLUTTER_TAR_XZ));
       await extractTarXz(archive, `${dir}/out`, { strip: 1 });
-      assertEquals(await Deno.readTextFile(`${dir}/out/version`), "3.47.7\n");
+      assertEquals(await FileTasks.readText(`${dir}/out/version`), "3.47.7\n");
     });
   } finally {
-    if (path === undefined) Deno.env.delete("PATH");
-    else Deno.env.set("PATH", path);
+    if (path === undefined) EnvTasks.delete("PATH");
+    else EnvTasks.set("PATH", path);
   }
 });
 
-Deno.test("decompressWith returns stdout, or null on a failed or missing command", async () => {
-  const deno = Deno.execPath();
-  const out = await decompressWith(deno, [
-    "eval",
-    "await Deno.stdout.write(new Uint8Array([1, 2, 3]))",
+test("decompressWith returns stdout, or null on a failed or missing command", async () => {
+  const runtime = RuntimeTasks.execPath();
+  const out = await decompressWith(runtime, [
+    EVAL,
+    "process.stdout.write(new Uint8Array([1, 2, 3]))",
   ]);
   assertEquals(out === null ? null : [...out], [1, 2, 3]);
-  assertEquals(await decompressWith(deno, ["eval", "Deno.exit(3)"]), null);
+  assertEquals(await decompressWith(runtime, [EVAL, "process.exit(3)"]), null);
   assertEquals(await decompressWith("zuke-no-such-xz", ["-dc"]), null);
+});
+
+/** Entries that exercise every member shape `tar` writes. */
+function varietyEntries(): TarEntry[] {
+  return [
+    { name: "a.txt", data: enc("alpha") },
+    { name: "empty", data: new Uint8Array(0) },
+    { name: "exactly-one-block", data: new Uint8Array(512).fill(7) },
+    { name: "bin/tool", data: enc("#!/bin/sh\n"), mode: 0o755 },
+    { name: `${"deep/".repeat(30)}file.js`, data: enc("long name") },
+    {
+      name: "link",
+      data: new Uint8Array(0),
+      linkname: `../${"t".repeat(120)}`,
+    },
+    // Past one 64 KiB chunk, in a pattern that does not compress away.
+    {
+      name: "big",
+      data: Uint8Array.from({ length: 70_000 }, (_, i) => (i * 31) % 251),
+    },
+  ];
+}
+
+/** Stream `bytes` in fixed-size chunks. */
+function chunked(bytes: Uint8Array, size: number): ReadableStream<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < bytes.length; i += size) {
+    chunks.push(bytes.slice(i, i + size));
+  }
+  return streamOf(chunks);
+}
+
+/** A stream of `chunks`, in order, then its end. */
+function streamOf(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
+/** Collect an async iterable. */
+async function collect<T>(items: AsyncIterable<T>): Promise<T[]> {
+  const out: T[] = [];
+  for await (const item of items) out.push(item);
+  return out;
+}
+
+/** Read a byte stream to its end. */
+async function drain(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+test("gzipTarStream produces exactly gzip(tar(...)) once inflated", async () => {
+  const entries = varietyEntries();
+  async function* source(): AsyncGenerator<TarEntry> {
+    yield* entries;
+  }
+  assertEquals(
+    await gunzip(await drain(gzipTarStream(source()))),
+    tar(entries),
+  );
+});
+
+test("gzipTarStream pulls each entry only when it is needed", async () => {
+  // A source that records how far it has been read: the whole archive is not
+  // materialised first, so the reads interleave with compression.
+  const pulled: string[] = [];
+  async function* source(): AsyncGenerator<TarEntry> {
+    for (const name of ["one", "two"]) {
+      pulled.push(name);
+      yield { name, data: enc(name) };
+    }
+  }
+  const archive = await drain(gzipTarStream(source()));
+  assertEquals(pulled, ["one", "two"]);
+  assertEquals(untar(await gunzip(archive)).map((e) => e.name), ["one", "two"]);
+});
+
+test("untarStream reads the same entries as untar, whatever the chunk size", async () => {
+  const gnu = ustarArchive([
+    longLink(`${"g".repeat(120)}/name.js`),
+    { name: "g".repeat(100), prefix: "", data: enc("gnu"), magic: GNU },
+    longLink(`../${"k".repeat(110)}`, 0x4b),
+    {
+      name: "bin/npm",
+      prefix: "",
+      data: new Uint8Array(0),
+      magic: GNU,
+      typeflag: 0x32,
+    },
+    { name: "x.js", prefix: "pre/fix", data: enc("split") },
+  ]);
+  for (const archive of [tar(varietyEntries()), gnu]) {
+    const whole = untar(archive);
+    for (const size of [1, 7, 511, 512, 513, 4096, archive.length]) {
+      assertEquals(
+        await collect(untarStream(chunked(archive, size), true)),
+        whole,
+      );
+    }
+  }
+});
+
+test("untarStream without data keeps names, links and modes but no file bytes", async () => {
+  const entries = await collect(
+    untarStream(chunked(tar(varietyEntries()), 100), false),
+  );
+  const whole = untar(tar(varietyEntries()));
+  assertEquals(
+    entries.map((e) => [e.name, e.linkname, e.mode, e.data.length]),
+    whole.map((e) => [e.name, e.linkname, e.mode, 0]),
+  );
+});
+
+test("untarStream reads a truncated archive as untar does", async () => {
+  const archive = tar([
+    { name: "whole", data: enc("complete") },
+    { name: "cut", data: new Uint8Array(2000).fill(1) },
+  ]);
+  for (const cut of [700, 1100, 1536 + 1000]) {
+    const truncated = archive.slice(0, cut);
+    assertEquals(
+      await collect(untarStream(chunked(truncated, 300), true)),
+      untar(truncated),
+    );
+  }
+});
+
+/** A one-file archive whose header size field reads `field` (12 bytes). */
+function withSizeField(field: string): Uint8Array {
+  const archive = tar([{ name: "a.js", data: enc("0123456789") }]);
+  archive.set(enc(field.padEnd(12, "\0")), 124);
+  sealHeader(archive.subarray(0, 512));
+  return archive;
+}
+
+test("untar refuses a negative or non-numeric size instead of looping", async () => {
+  // " -1750" is octal -1000: the reader used to step back onto the same
+  // header and append entries until memory ran out.
+  for (const field of [" -1750", "zz"]) {
+    const archive = withSizeField(field);
+    assertThrows(() => untar(archive), Error, "size field");
+    const err = await assertRejects(() =>
+      collect(untarStream(chunked(archive, 7), true))
+    );
+    assertStringIncludes(err.message, "size field");
+  }
+});
+
+test("untarStream ignores empty chunks between and inside members", async () => {
+  const archive = tar(varietyEntries());
+  const chunks: Uint8Array[] = [new Uint8Array(0)];
+  for (let i = 0; i < archive.length; i += 300) {
+    chunks.push(archive.slice(i, i + 300), new Uint8Array(0));
+  }
+  assertEquals(
+    await collect(untarStream(streamOf(chunks), true)),
+    untar(archive),
+  );
+});
+
+// #1083: untar must read an archive the way GNU tar and node-tar do, or refuse
+// it, so a caller never inspects files a real extractor would not produce.
+
+/** `tar(entries)` with its two-block trailer cut to one. */
+function oneZeroBlock(entries: TarEntry[]): Uint8Array {
+  const archive = tar(entries);
+  return archive.subarray(0, archive.length - 512);
+}
+
+test("untar refuses members after a lone zero block, and accepts a one-block trailer", async () => {
+  const clean = oneZeroBlock([{
+    name: "package/package.json",
+    data: enc("{}"),
+  }]);
+  const evil = tar([{ name: "package/package.json", data: enc("evil") }]);
+  // A clean member, one zero block, then a second member: GNU tar stops at the
+  // zero block, node-tar reads the second, so the two disagree.
+  const smuggled = new Uint8Array(clean.length + evil.length);
+  smuggled.set(clean, 0);
+  smuggled.set(evil, clean.length);
+  assertThrows(() => untar(smuggled), Error, "lone zero block");
+  const err = await assertRejects(() =>
+    collect(untarStream(chunked(smuggled, 100), true))
+  );
+  assertStringIncludes(err.message, "lone zero block");
+  // One zero block and then the end of the input is a short trailer.
+  assertEquals(untar(clean).map((e) => dec(e.data)), ["{}"]);
+  assertEquals(
+    (await collect(untarStream(chunked(clean, 100), true))).length,
+    1,
+  );
+});
+
+test("untar refuses a member whose header checksum is wrong", async () => {
+  const archive = tar([{ name: "a.js", data: enc("x") }]);
+  archive[0] = enc("b")[0]; // the name changes, the stored checksum does not
+  assertThrows(() => untar(archive), Error, "checksum");
+  const err = await assertRejects(() =>
+    collect(untarStream(chunked(archive, 7), true))
+  );
+  assertStringIncludes(err.message, "checksum");
+  // The signed sum some old writers stored is accepted, as GNU tar does.
+  const high = ustarArchive([{ name: "é.txt", prefix: "", data: enc("y") }]);
+  const header = high.subarray(0, 512);
+  header.fill(0x20, 148, 156);
+  const signed = header.reduce((t, b) => t + (b > 127 ? b - 256 : b), 0);
+  header.set(enc(`${signed.toString(8).padStart(6, "0")}\0 `), 148);
+  assertEquals(untar(high).map((e) => e.name), ["é.txt"]);
+});
+
+test("untar refuses a global pax header that sets path or linkpath", async () => {
+  const record = (key: string, value: string) => {
+    const body = ` ${key}=${value}\n`;
+    let len = body.length + 1;
+    while (`${len}${body}`.length !== len) len++;
+    return `${len}${body}`;
+  };
+  const withGlobal = (records: string) =>
+    ustarArchive([
+      {
+        name: "pax_global_header",
+        prefix: "",
+        data: enc(records),
+        typeflag: 0x67, // 'g'
+      },
+      { name: "package/index.js", prefix: "", data: enc("ok") },
+      { name: "link", prefix: "", data: new Uint8Array(0), typeflag: 0x32 },
+    ]);
+  // node-tar would apply this linkpath to the link; GNU tar also the path.
+  for (
+    const records of [
+      record("path", "package/evil.js"),
+      record("linkpath", "/etc"),
+    ]
+  ) {
+    const archive = withGlobal(records);
+    assertThrows(() => untar(archive), Error, "global pax header");
+    const err = await assertRejects(() =>
+      collect(untarStream(chunked(archive, 100), true))
+    );
+    assertStringIncludes(err.message, "global pax header");
+  }
+  // git archive's global header carries only a comment, and still reads.
+  const out = untar(withGlobal(record("comment", "abc123")));
+  assertEquals(out.map((e) => e.name), ["package/index.js", "link"]);
 });

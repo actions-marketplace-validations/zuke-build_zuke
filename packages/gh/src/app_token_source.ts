@@ -20,7 +20,7 @@
  * @module
  */
 
-import type { AnyParameter } from "@zuke/core";
+import { type AnyParameter, EnvTasks } from "@zuke/core";
 import type { Configure } from "@zuke/core/tooling";
 import {
   type GhAppTokenResult,
@@ -31,15 +31,6 @@ import {
 
 /** Read an environment variable, tolerating an absent `--allow-env`. */
 export type GhEnvReader = (name: string) => string | undefined;
-
-/** The default env reader: `Deno.env.get`, `undefined` when denied. */
-function readEnv(name: string): string | undefined {
-  try {
-    return Deno.env.get(name);
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * A token provider: resolves to the App's installation token, or to the
@@ -81,7 +72,7 @@ export class GhAppTokenSourceSettings {
   /** The token yielded without an App. Set by {@link fallback}. */
   fallback_?: GhCredential;
   /** The env reader for the defaults. Set by {@link env}. */
-  env_: GhEnvReader = readEnv;
+  env_: GhEnvReader = EnvTasks.get;
   /** The `fetch` implementation the mint uses. Set by {@link fetch}. */
   fetch_?: typeof fetch;
   /** REST base URL for the mint. Set by {@link baseUrl}. */

@@ -18,8 +18,20 @@
 
 import type { TargetBuilder } from "./target.ts";
 import {
+  makeTempDir,
+  mkdirRecursive,
+  openFile,
+  readDir,
+  readLink,
+  realPath,
+  remove,
+  symlink,
+  writeStream,
+} from "./fs.ts";
+import {
   lstatOrNull,
   messageOf,
+  parentOf,
   readFileOrNull,
   readTextOrNull,
   sha256Hex,
@@ -27,12 +39,21 @@ import {
   writeFileEnsuringDir,
   writeTextEnsuringDir,
 } from "./internal.ts";
+import { byteStream } from "./compression.ts";
+import {
+  signedKey,
+  signingStream,
+  verifySigned,
+  withoutTrailer,
+} from "./cache_signing.ts";
+import { redactUrls } from "./redact_url.ts";
 import {
   archiveOutputs,
+  archiveStream,
   type OutputHost,
   remoteCacheKey,
   type RemoteCacheStore,
-  restoreOutputs,
+  restoreFrom,
 } from "./remote_cache.ts";
 
 /** The cache store file name within the `.zuke/` artifact directory. */
@@ -48,21 +69,35 @@ export interface CacheHost extends OutputHost {
   readStore(path: string): Promise<string | null>;
   /** Write the cache store text, creating parent directories. */
   writeStore(path: string, content: string): Promise<void>;
+  /**
+   * Park a downloaded artifact somewhere it can be read back more than once —
+   * a temporary file — so the restore never holds it in memory. A host
+   * without it reads the artifact into memory through the store's `get`.
+   */
+  spool?(artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<
+    SpooledArtifact
+  >;
 }
 
-/** The real, `Deno`-backed {@link CacheHost}. */
+/** An artifact {@link CacheHost.spool} has parked, read back once per restore pass. */
+export interface SpooledArtifact {
+  /** A fresh stream of the artifact's bytes, from the start. */
+  open(): Promise<ReadableStream<Uint8Array<ArrayBuffer>>>;
+  /** Delete it. Never throws: a temporary file left behind must not fail a build. */
+  remove(): Promise<void>;
+}
+
+/** The real {@link CacheHost}, over the file system. */
 export const defaultCacheHost: CacheHost = {
   readFile: readFileOrNull,
   async stat(
     path: string,
   ): Promise<{ isDirectory: boolean; mode?: number } | null> {
     // Narrowed to the fields {@link OutputHost} promises, so a test double
-    // never has to fabricate a whole `Deno.FileInfo`. `mode` is null on
-    // Windows, where there are no permission bits to carry.
+    // never has to fabricate a whole file info.
     const info = await statOrNull(path);
-    if (info === null) return null;
-    return info.mode === null
-      ? { isDirectory: info.isDirectory }
+    return info === null
+      ? null
       : { isDirectory: info.isDirectory, mode: info.mode };
   },
   async lstat(
@@ -76,11 +111,45 @@ export const defaultCacheHost: CacheHost = {
       : { isSymlink: info.isSymlink, isDirectory: info.isDirectory };
   },
   async readDir(path: string): Promise<string[]> {
-    const names: string[] = [];
-    for await (const entry of Deno.readDir(path)) names.push(entry.name);
-    return names;
+    return (await readDir(path)).map((entry) => entry.name);
   },
   writeFile: writeFileEnsuringDir,
+  async spool(
+    artifact: ReadableStream<Uint8Array<ArrayBuffer>>,
+  ): Promise<SpooledArtifact> {
+    let dir: string;
+    try {
+      dir = await makeTempDir();
+    } catch (error) {
+      // Nothing will read the download now: release its connection.
+      await artifact.cancel().catch(() => {});
+      throw error;
+    }
+    const path = `${dir}/artifact`;
+    // Best-effort: it is in the system temp directory either way.
+    const discard = () => remove(dir, true).catch(() => {});
+    try {
+      await writeStream(path, artifact);
+    } catch (error) {
+      await discard();
+      throw error;
+    }
+    return {
+      open: async () => (await openFile(path)).readable,
+      remove: discard,
+    };
+  },
+  readLink,
+  realPath,
+  async symlink(
+    target: string,
+    path: string,
+    type: "file" | "dir",
+  ): Promise<void> {
+    const parent = parentOf(path);
+    if (parent !== null) await mkdirRecursive(parent);
+    await symlink(target, path, type);
+  },
   readStore: readTextOrNull,
   writeStore: writeTextEnsuringDir,
 };
@@ -169,6 +238,21 @@ export interface OpenCacheOptions {
   remote?: RemoteCacheStore;
   /** Report a non-fatal remote-cache error (a get/put failure never fails the build). */
   warn?: (message: string) => void;
+  /**
+   * A secret that authenticates the remote store's artifacts — the executor
+   * passes `ZUKE_REMOTE_CACHE_SIGNING_KEY`. With it, each upload is stored
+   * with an HMAC-SHA256 trailer under a key of its own (`<key>.signed`), and
+   * an artifact whose MAC is missing or wrong is refused and rebuilt, so
+   * writing to the store no longer chooses what a restore writes. Without it,
+   * anything under the plain key is restored, and signed artifacts are never
+   * read.
+   */
+  signingKey?: string;
+}
+
+/** A store error message with any credential in a URL it quotes masked. */
+function storeMessage(error: unknown): string {
+  return redactUrls(messageOf(error));
 }
 
 /** Filesystem-backed {@link BuildCache}, optionally backed by a remote store. */
@@ -180,6 +264,7 @@ class FsCache implements BuildCache {
   readonly #restored = new Set<TargetBuilder>();
   readonly #remote?: RemoteCacheStore;
   readonly #warn?: (message: string) => void;
+  readonly #signingKey?: string;
   #dirty = false;
 
   constructor(
@@ -193,6 +278,7 @@ class FsCache implements BuildCache {
     this.#store = store;
     this.#remote = options.remote;
     this.#warn = options.warn;
+    this.#signingKey = options.signingKey;
   }
 
   /** Whether every declared output of `target` still exists on disk. */
@@ -215,13 +301,13 @@ class FsCache implements BuildCache {
     // A local miss on a target that produces outputs: try to restore them from
     // the remote store. A store error is non-fatal — fall through to a rebuild.
     if (this.#remote !== undefined && target.outputs_.length > 0) {
-      const key = remoteCacheKey(name, fp);
-      let artifact: Uint8Array | null = null;
+      const key = this.#storeKey(name, fp);
+      let artifact: SpooledArtifact | null = null;
       try {
-        artifact = await this.#remote.get(key);
+        artifact = await this.#fetch(this.#remote, key);
       } catch (error) {
         this.#warn?.(
-          `remote cache lookup for "${name}" failed: ${messageOf(error)}`,
+          `remote cache lookup for "${name}" failed: ${storeMessage(error)}`,
         );
         return false;
       }
@@ -233,8 +319,20 @@ class FsCache implements BuildCache {
         // Throwing instead would let anyone who can write the store halt every
         // build that reads it, and the store is documented as best-effort.
         try {
-          await restoreOutputs(
-            artifact,
+          const secret = this.#signingKey;
+          let open = artifact.open;
+          if (secret !== undefined) {
+            if (!await verifySigned(secret, key, await open())) {
+              throw new Error(
+                `remote cache: the artifact's signature is missing or does ` +
+                  `not match the signing key.`,
+              );
+            }
+            const signed = open;
+            open = async () => withoutTrailer(await signed());
+          }
+          await restoreFrom(
+            open,
             this.#host,
             target.outputs_,
             this.#remote.maxInflatedBytes,
@@ -242,10 +340,12 @@ class FsCache implements BuildCache {
         } catch (error) {
           this.#warn?.(
             `remote cache restore for "${name}" was refused, rebuilding: ${
-              messageOf(error)
+              storeMessage(error)
             }`,
           );
           return false;
+        } finally {
+          await artifact.remove();
         }
         this.#store[name] = fp;
         this.#dirty = true;
@@ -254,6 +354,37 @@ class FsCache implements BuildCache {
       }
     }
     return false;
+  }
+
+  /**
+   * The store key for `name` at `fp`: a signed artifact is kept apart from an
+   * unsigned one, so neither can occupy the other's slot in a store that keeps
+   * its first write.
+   */
+  #storeKey(name: string, fp: string): string {
+    const key = remoteCacheKey(name, fp);
+    return this.#signingKey === undefined ? key : signedKey(key);
+  }
+
+  /**
+   * The artifact under `key`, or `null` on a miss: streamed to the host's
+   * spool when both sides can, so it is never held in memory, and otherwise
+   * read whole through `get`.
+   */
+  async #fetch(
+    remote: RemoteCacheStore,
+    key: string,
+  ): Promise<SpooledArtifact | null> {
+    const host = this.#host;
+    if (remote.getStream !== undefined && host.spool !== undefined) {
+      const stream = await remote.getStream(key);
+      return stream === null ? null : await host.spool(stream);
+    }
+    const bytes = await remote.get(key);
+    return bytes === null ? null : {
+      open: () => Promise.resolve(byteStream(bytes)),
+      remove: () => Promise.resolve(),
+    };
   }
 
   async record(target: TargetBuilder): Promise<void> {
@@ -272,11 +403,32 @@ class FsCache implements BuildCache {
       !this.#restored.has(target)
     ) {
       try {
-        const artifact = await archiveOutputs(target.outputs_, this.#host);
-        await this.#remote.put(remoteCacheKey(name, fp), artifact);
+        const key = this.#storeKey(name, fp);
+        const secret = this.#signingKey;
+        // The MAC rides as a trailer in the same put, so the stored archive and
+        // its MAC cannot come from two different uploads.
+        if (this.#remote.putStream !== undefined) {
+          const stream = await archiveStream(target.outputs_, this.#host);
+          await this.#remote.putStream(
+            key,
+            secret === undefined
+              ? stream
+              : stream.pipeThrough(signingStream(secret, key)),
+          );
+        } else {
+          const artifact = await archiveOutputs(target.outputs_, this.#host);
+          await this.#remote.put(
+            key,
+            secret === undefined ? artifact : new Uint8Array(
+              await new Response(
+                byteStream(artifact).pipeThrough(signingStream(secret, key)),
+              ).arrayBuffer(),
+            ),
+          );
+        }
       } catch (error) {
         this.#warn?.(
-          `remote cache upload for "${name}" failed: ${messageOf(error)}`,
+          `remote cache upload for "${name}" failed: ${storeMessage(error)}`,
         );
       }
     }

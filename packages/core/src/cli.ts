@@ -6,13 +6,21 @@
  * {@link run} entry point that drives a build from `zuke.ts`.
  */
 
+import { runProcess } from "./process.ts";
+import { killTrees } from "./process_tree.ts";
+import process from "node:process";
+import { makeTempDir, remove, writeFile } from "./fs.ts";
 import { type Build, discoverGroups, discoverTargets } from "./build.ts";
 import { cliReporter, printJson } from "./reporter.ts";
+import { flushInFlightOutput } from "./scheduler.ts";
+import { MaskedOutput } from "./masked_output.ts";
+import { flushOutput } from "./stdio.ts";
 import { discoverCiFiles, syncCiFiles } from "./ci.ts";
 import { isEntryModule } from "./entry.ts";
 import { messageOf } from "./internal.ts";
 import { forceTarget } from "./force.ts";
-import { denoExecutable, isCI } from "./host.ts";
+import { denoExecutable, hostOs, isCI } from "./host.ts";
+import type { Signal } from "./signal.ts";
 import { GraphError, validateGraph } from "./graph.ts";
 import { InsecureBackendUrlError } from "./http.ts";
 import { execute, type Reporter } from "./executor.ts";
@@ -22,7 +30,14 @@ import {
   graphCommand,
   type GraphHost,
 } from "./graph_view.ts";
-import { findOutdated, formatOutdated } from "./outdated.ts";
+import {
+  findOutdated,
+  formatOutdated,
+  jsrSource,
+  npmSource,
+  type OutdatedEcosystem,
+  runtimeEcosystem,
+} from "./outdated.ts";
 import {
   type AnyParameter,
   discoverParameters,
@@ -54,6 +69,7 @@ import {
   FORCE_COMMAND,
   GENERATE_CI_COMMAND,
   GRAPH_COMMAND,
+  MASK_OUTPUT_FLAG,
   MCP_COMMAND,
   OUTDATED_COMMAND,
   REGISTER_COMMAND,
@@ -165,6 +181,11 @@ export interface ParsedArgs {
    * leaves the decision to `ZUKE_PLAIN` and the terminal.
    */
   plain?: boolean;
+  /**
+   * Mask the run's secrets in what its target bodies print (`--mask-output`),
+   * not only in Zuke's own lines.
+   */
+  maskOutput?: boolean;
   /** Disable only the remote cache store (`--no-remote-cache`); undefined leaves it on. */
   remoteCache?: boolean;
   /** Restrict the run to targets affected since a git base (`--affected[=<base>]`). */
@@ -237,7 +258,7 @@ export interface ParsedArgs {
   doc: boolean;
   /** The spec to document (the positional after `doc`): a `jsr:`/`npm:` URL or a path. */
   docSpec?: string;
-  /** The `outdated` command was requested (report JSR packages behind their latest). */
+  /** The `outdated` command was requested (report packages behind their latest). */
   outdated: boolean;
   /** Exit non-zero when `outdated` found something (`--exit-code`). */
   exitCode: boolean;
@@ -491,6 +512,8 @@ export function parseArgs(
       parsed.banner = false;
     } else if (arg === "--plain") {
       parsed.plain = true;
+    } else if (arg === MASK_OUTPUT_FLAG) {
+      parsed.maskOutput = true;
     } else if (arg === "--no-remote-cache") {
       parsed.remoteCache = false;
     } else if (arg === "--affected") {
@@ -948,6 +971,18 @@ export async function syncCiConfig(
   return 0;
 }
 
+/**
+ * The `outdated` command's seams: {@link UpdateOptions}, plus which lock and
+ * registry to read, which the runtime decides when it is not given.
+ */
+export interface OutdatedCommandOptions extends UpdateOptions {
+  /**
+   * `jsr` reads `deno.lock` and asks JSR; `npm` reads `package-lock.json` and
+   * asks the npm registry. Defaults to the runtime the build runs on.
+   */
+  ecosystem?: OutdatedEcosystem;
+}
+
 /** Optional inputs for {@link main} beyond the build class and argv. */
 export interface MainOptions {
   /** Host used to render and open the HTML graph (injected in tests). */
@@ -959,7 +994,7 @@ export interface MainOptions {
    * the re-resolution seam `--update` drives (injected in tests, which have
    * neither a lock, a network, nor a `deno` to spawn).
    */
-  outdatedOptions?: UpdateOptions;
+  outdatedOptions?: OutdatedCommandOptions;
   /** Lifecycle observers to run alongside the build's own hooks. */
   plugins?: Plugin[];
   /** Overrides for `completions install` (home/config dir), injected in tests. */
@@ -1276,20 +1311,26 @@ export type DocRunner = (spec: string) => Promise<number>;
  * That isolation is the whole point — run from a Node repo, `deno doc` otherwise
  * resolves the repo's `node_modules/@types/*` and buries the API under dozens of
  * "Failed resolving types" warnings; an empty cwd has nothing to resolve.
+ *
+ * The temp dir's ancestors (`/tmp`) are shared, and any local user can plant
+ * a `deno.json` there whose import map Deno would honour. `deno doc` has no
+ * `--no-config`, so the dir gets its own memberless workspace-root config,
+ * which stops Deno's walk up (a plain `{}` would join an ancestor workspace).
+ * `@zuke/cli`'s `runDenoIsolated` writes the same file.
  */
 const defaultDocRunner: DocRunner = async (spec) => {
-  const cwd = await Deno.makeTempDir({ prefix: "zuke-doc-" });
+  const cwd = await makeTempDir();
   try {
-    const command = new Deno.Command(denoExecutable(), {
+    await writeFile(`${cwd}/deno.json`, '{ "workspace": [] }\n');
+    const { code } = await runProcess(denoExecutable(), {
       args: ["doc", spec],
       cwd,
       stdout: "inherit",
       stderr: "inherit",
     });
-    const { code } = await command.output();
     return code;
   } finally {
-    await Deno.remove(cwd, { recursive: true });
+    await remove(cwd, true);
   }
 };
 
@@ -1318,7 +1359,7 @@ async function runDoc(
   // A path is relative to the caller's cwd, but the runner documents from an
   // isolated empty directory — resolve it while that directory is still ours.
   try {
-    return await runner(resolveDocSpec(spec, Deno.cwd()));
+    return await runner(resolveDocSpec(spec, process.cwd()));
   } catch (error) {
     cliReporter.error(messageOf(error));
     return 1;
@@ -1338,8 +1379,16 @@ async function runDoc(
  */
 async function runOutdated(
   parsed: ParsedArgs,
-  options: UpdateOptions = {},
+  options: OutdatedCommandOptions = {},
 ): Promise<number> {
+  // The one place the lock and registry are chosen: everything below reads
+  // the source it is handed.
+  const npm = (options.ecosystem ?? runtimeEcosystem()) === "npm";
+  const refusal = npm ? npmRefusal(parsed) : undefined;
+  if (refusal !== undefined) {
+    cliReporter.error(refusal);
+    return 1;
+  }
   try {
     if (parsed.update) return await runOutdatedUpdate(parsed, options);
     if (parsed.updateOnly.length > 0) {
@@ -1356,7 +1405,9 @@ async function runOutdated(
       cliReporter.error("outdated: --entrypoint only applies with --update.");
       return 1;
     }
-    const report = await findOutdated(withMinDepAge(parsed, options));
+    const report = await findOutdated(
+      npm ? npmSource(options) : jsrSource(withMinDepAge(parsed, options)),
+    );
     cliReporter.info(formatOutdated(report));
     // A package that could not be checked counts as a failure under
     // --exit-code: a gate asking "are we current?" has not been told yes, and
@@ -1368,6 +1419,24 @@ async function runOutdated(
     cliReporter.error(messageOf(error));
     return 1;
   }
+}
+
+/**
+ * Why `outdated` cannot do what `parsed` asks on npm, or `undefined` when it
+ * can. Both flags are Deno's: `--update` edits `deno.lock` entries, which npm
+ * has no counterpart of, and `--min-dep-age` is Deno's release-age guard.
+ */
+function npmRefusal(parsed: ParsedArgs): string | undefined {
+  if (parsed.update) {
+    return "outdated: --update does not apply to package-lock.json. Run " +
+      "`zuke relock`, which re-resolves it to the newest versions " +
+      "package.json allows.";
+  }
+  if (parsed.minDepAge !== undefined) {
+    return "outdated: --min-dep-age applies to JSR packages only; a Node " +
+      "project's report compares against the npm registry's latest tag.";
+  }
+  return undefined;
 }
 
 /** `options` with `--min-dep-age` applied, when it was given. */
@@ -1693,26 +1762,42 @@ async function runCommand(
     ? installCancelSignals(controller)
     : undefined;
   try {
-    const result = await execute(build, root, {
-      skip: parsed.skip,
-      params: parsed.values,
-      parallel: parsed.parallel,
-      cache: parsed.cache,
-      banner: parsed.banner,
-      ...plainOverrides(parsed),
-      remoteCache: parsed.remoteCache === false ? false : undefined,
-      affected: parsed.affected ? { base: parsed.affectedBase } : undefined,
-      dryRun: parsed.dryRun,
-      preflightOnly: parsed.preflight,
-      state: parsed.state,
-      actor: parsed.actor,
-      actorKind,
-      plugins: options.plugins,
-      renderer: options.renderer,
-      ...(options.reporter === undefined ? {} : { reporter: options.reporter }),
-      signal: cleanupSignals ? controller.signal : options.signal,
-    });
-    return result.ok ? 0 : 1;
+    const runBuild = () =>
+      execute(build, root, {
+        skip: parsed.skip,
+        params: parsed.values,
+        parallel: parsed.parallel,
+        cache: parsed.cache,
+        banner: parsed.banner,
+        ...plainOverrides(parsed),
+        remoteCache: parsed.remoteCache === false ? false : undefined,
+        affected: parsed.affected ? { base: parsed.affectedBase } : undefined,
+        dryRun: parsed.dryRun,
+        preflightOnly: parsed.preflight,
+        state: parsed.state,
+        actor: parsed.actor,
+        actorKind,
+        plugins: options.plugins,
+        renderer: options.renderer,
+        ...(options.reporter === undefined
+          ? {}
+          : { reporter: options.reporter }),
+        signal: cleanupSignals ? controller.signal : options.signal,
+      });
+    // The reporter already masks Zuke's own lines; `--mask-output` masks the
+    // bodies' output too, for a caller that hands it on — `zuke mcp
+    // --registry`, which holds none of this build's secrets.
+    if (!parsed.maskOutput) return (await runBuild()).ok ? 0 : 1;
+    const masked = new MaskedOutput();
+    try {
+      return (await masked.run(runBuild)).ok ? 0 : 1;
+    } catch (error) {
+      // What escapes the run, such as a throwing `onFinish`, would reach the
+      // runtime's uncaught-error printer, which masks nothing. It goes where
+      // the run's own lines went: the caller's reporter, if it gave one.
+      (options.reporter ?? cliReporter).error(masked.redact(messageOf(error)));
+      return 1;
+    }
   } finally {
     cleanupSignals?.();
   }
@@ -1727,36 +1812,28 @@ async function runCommand(
 function installCancelSignals(controller: AbortController): () => void {
   let cancelling = false;
   const onSignal = () => {
-    if (cancelling) Deno.exit(130);
+    if (cancelling) {
+      flushInFlightOutput();
+      // The commands still running lead groups of their own, which the
+      // terminal's signal does not reach: kill them rather than orphan them.
+      killTrees();
+      process.exit(130);
+    }
     cancelling = true;
     controller.abort();
   };
-  const wanted: Deno.Signal[] = Deno.build.os === "windows"
+  const wanted: Signal[] = hostOs() === "windows"
     ? ["SIGINT"]
     : ["SIGINT", "SIGTERM"];
-  const installed: Deno.Signal[] = [];
-  for (const sig of wanted) {
-    try {
-      Deno.addSignalListener(sig, onSignal);
-      installed.push(sig);
-    } catch {
-      // A platform that doesn't support this signal — skip it.
-    }
-  }
+  for (const sig of wanted) process.on(sig, onSignal);
   return () => {
-    for (const sig of installed) {
-      try {
-        Deno.removeSignalListener(sig, onSignal);
-      } catch {
-        // Best-effort teardown.
-      }
-    }
+    for (const sig of wanted) process.off(sig, onSignal);
   };
 }
 
 /** Options for {@link run}. */
 export interface RunOptions {
-  /** Command-line arguments. Defaults to `Deno.args`. */
+  /** Command-line arguments. Defaults to the arguments the process was started with. */
   args?: string[];
   /** Lifecycle observers to run alongside the build's own hooks. */
   plugins?: Plugin[];
@@ -1791,10 +1868,11 @@ export async function run(
   if (!isEntryModule(new Error().stack ?? "", import.meta.url)) return;
   // `watchSignals` lets `main` wire Ctrl-C/SIGTERM to graceful cancellation, but
   // only around a build run — every other command keeps default signal handling.
-  const code = await main(BuildClass, options.args ?? Deno.args, {
+  const code = await main(BuildClass, options.args ?? process.argv.slice(2), {
     plugins: options.plugins,
     renderer: options.renderer,
     watchSignals: true,
   });
-  Deno.exit(code);
+  await flushOutput();
+  process.exit(code);
 }

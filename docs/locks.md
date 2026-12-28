@@ -83,8 +83,13 @@ stage = target()
   leaves the lock to lapse at its TTL.
 - **A cancel never frees it beside a running body.** `zuke cancel` of a run that
   a process is still working on settles the record, but leaves the lock with
-  that process: it learns of the cancel on its next write and releases the lock
-  once its body has stopped. If that process is dead, the TTL frees it.
+  that process: it learns of the cancel within one
+  [status poll](./run-context.md#cancellation) of its own record, and releases
+  the lock once its body has stopped. If that process is dead, the TTL frees it.
+  Meanwhile a run that asks for the lock is told its holder has been settled
+  (cancelling, cancelled or failed) and is stopping, and to retry shortly, in
+  place of the target's `onConflict` advice, which was written for a live
+  holder.
 - **The TTL, for a parked run.** While a process works on the run it heartbeats
   the lock as any lock is. When the run parks, the lock is renewed for a full
   TTL and then nothing touches it, so `withTtl` is how long a parked run keeps
@@ -188,6 +193,13 @@ the [filesystem state store](./state.md) (`.zuke/runs`) **by default** — no
 `ZUKE_STATE_URL` or `stateStore()`) to share locks across machines; the server
 is authoritative for expiry, which side-steps client clock skew. A build that
 declares `.lock()` with state explicitly disabled fails with a friendly error.
+
+A lock is only as exclusive as the store's access control: anyone who can write
+the store can release or take over a lock, and can write the run records a
+resume acts on — the power to run the build with chosen non-secret parameters
+and satisfied approval gates. On a shared HTTP service, scope each bearer token
+to one build's URL prefix
+([state.md](./state.md#httpstatestore--hosted-service-for-production)).
 
 ## Concurrency guarantee
 

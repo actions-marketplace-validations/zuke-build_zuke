@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT
 // cspell:ignore Здравей
 
+import { FileTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
   assertThrows,
-} from "../../core/tests/_assert.ts";
+} from "../../../tests/_assert.ts";
 import {
   GooglePlayError,
   type GooglePlaySettings,
@@ -18,14 +20,14 @@ import {
   type PlayCall,
   type PlayRoute,
   serviceAccountKey,
-} from "./_play.ts";
+} from "../../../tests/support/google/_play.ts";
 
 const KEY = await serviceAccountKey();
 const PACKAGE = "com.example.app";
 const EDITS =
   `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE}/edits`;
-const BUNDLE = await Deno.makeTempFile({ suffix: ".aab" });
-await Deno.writeFile(BUNDLE, new Uint8Array(1234));
+const BUNDLE = await FileTasks.makeTempFile((s) => s.suffix(".aab"));
+await FileTasks.writeBytes(BUNDLE, new Uint8Array(1234));
 
 /** A fake Google that signs in and accepts an edit; `extra` answers first. */
 function google(extra: PlayRoute = () => undefined) {
@@ -66,7 +68,7 @@ function assertionOf(call: PlayCall): { parts: string[]; claims: unknown } {
   return { parts, claims: JSON.parse(decode(parts[1])) };
 }
 
-Deno.test("upload signs in, uploads, releases and commits in one edit", async () => {
+test("upload signs in, uploads, releases and commits in one edit", async () => {
   const fake = google();
   const log: string[] = [];
   const result = await GooglePlayTasks.upload((s) =>
@@ -138,10 +140,10 @@ Deno.test("upload signs in, uploads, releases and commits in one edit", async ()
     releases: [{
       versionCodes: ["42"],
       status: "completed",
-      releaseNotes: [{ language: "en-US", text: "Hello" }, {
-        language: "bg",
-        text: "Здравей",
-      }],
+      releaseNotes: [
+        { language: "en-US", text: "Hello" },
+        { language: "bg", text: "Здравей" },
+      ],
     }],
   });
   assertEquals(commit.method, "POST");
@@ -152,7 +154,7 @@ Deno.test("upload signs in, uploads, releases and commits in one edit", async ()
   ]);
 });
 
-Deno.test("a draft on a custom track without notes, committed without review", async () => {
+test("a draft on a custom track without notes, committed without review", async () => {
   const fake = google();
   const result = await GooglePlayTasks.upload((s) =>
     against(fake)(s).track("qa team").status("draft").changesNotSentForReview()
@@ -171,7 +173,7 @@ Deno.test("a draft on a custom track without notes, committed without review", a
   );
 });
 
-Deno.test("the required settings are checked before anything is sent", async () => {
+test("the required settings are checked before anything is sent", async () => {
   const fake = google();
   await assertRejects(
     () =>
@@ -182,19 +184,17 @@ Deno.test("the required settings are checked before anything is sent", async () 
   assertEquals(fake.calls.length, 0);
 });
 
-Deno.test("a missing bundle fails before signing in", async () => {
+test("a missing bundle fails before signing in", async () => {
   const fake = google();
-  await assertRejects(
-    () =>
-      GooglePlayTasks.upload((s) =>
-        against(fake)(s).bundle("/nowhere/app.aab")
-      ),
-    Deno.errors.NotFound,
+  const error = await assertRejects(() =>
+    GooglePlayTasks.upload((s) => against(fake)(s).bundle("/nowhere/app.aab"))
   );
+  // Not found, whichever runtime reports it.
+  assertEquals("code" in error ? error.code : undefined, "ENOENT");
   assertEquals(fake.calls.length, 0);
 });
 
-Deno.test("a key that is not JSON, or not a service-account key, is refused without being quoted", async () => {
+test("a key that is not JSON, or not a service-account key, is refused without being quoted", async () => {
   const fake = google();
   for (
     const [json, message] of [
@@ -220,7 +220,7 @@ Deno.test("a key that is not JSON, or not a service-account key, is refused with
   assertEquals(fake.calls.length, 0);
 });
 
-Deno.test("a refused sign-in reports Google's reason and the status", async () => {
+test("a refused sign-in reports Google's reason and the status", async () => {
   const fake = google((call) =>
     call.url.endsWith("/token")
       ? {
@@ -244,7 +244,7 @@ Deno.test("a refused sign-in reports Google's reason and the status", async () =
   assertEquals(fake.calls.length, 1);
 });
 
-Deno.test("a sign-in answer without a token is an error", async () => {
+test("a sign-in answer without a token is an error", async () => {
   const fake = google((call) =>
     call.url.endsWith("/token")
       ? { body: { error: "server_error" } }
@@ -257,7 +257,7 @@ Deno.test("a sign-in answer without a token is an error", async () => {
   );
 });
 
-Deno.test("an edit the API opens without an id is an error", async () => {
+test("an edit the API opens without an id is an error", async () => {
   const fake = google((call) =>
     call.method === "POST" && call.url === EDITS ? { body: {} } : undefined
   );
@@ -268,7 +268,7 @@ Deno.test("an edit the API opens without an id is an error", async () => {
   );
 });
 
-Deno.test("a refused step deletes the edit and reports Google's message, flattened", async () => {
+test("a refused step deletes the edit and reports Google's message, flattened", async () => {
   const fake = google((call) =>
     call.method === "PUT"
       ? {
@@ -298,7 +298,7 @@ Deno.test("a refused step deletes the edit and reports Google's message, flatten
   assertEquals([last.method, last.url], ["DELETE", `${EDITS}/edit-1`]);
 });
 
-Deno.test("a bundle answer without a versionCode fails and deletes the edit", async () => {
+test("a bundle answer without a versionCode fails and deletes the edit", async () => {
   const fake = google((call) =>
     call.url.includes("/bundles?") ? { body: { sha256: "abc" } } : undefined
   );
@@ -310,7 +310,7 @@ Deno.test("a bundle answer without a versionCode fails and deletes the edit", as
   assertEquals(fake.calls[fake.calls.length - 1].method, "DELETE");
 });
 
-Deno.test("a failed cleanup does not hide the step's error", async () => {
+test("a failed cleanup does not hide the step's error", async () => {
   const fake = google((call) =>
     call.method === "DELETE"
       ? { status: 500, body: "not json" }
@@ -325,7 +325,7 @@ Deno.test("a failed cleanup does not hide the step's error", async () => {
   );
 });
 
-Deno.test("an error body that is not JSON still names the status", async () => {
+test("an error body that is not JSON still names the status", async () => {
   const fake = google((call) =>
     call.url.endsWith(":commit") ? { status: 502, body: "<html>" } : undefined
   );
@@ -340,33 +340,67 @@ Deno.test("an error body that is not JSON still names the status", async () => {
   );
 });
 
-Deno.test("an upload that outlives .timeout() is aborted, and the edit deleted", async () => {
+/**
+ * A fetch that never answers the bundle upload until its signal aborts, and
+ * answers everything else from `fake` after `delayMs`. Like the real fetch,
+ * a signal that has already aborted rejects at once: the upload's timer starts
+ * before the token and edit calls, so on a slow machine it can fire before the
+ * bundle request is ever made, and a listener alone would then wait forever.
+ */
+function hangingBundles(
+  fake: { fetch: typeof fetch },
+  delayMs = 0,
+): typeof fetch {
+  return async (input, init) => {
+    if (String(input).includes("/bundles?")) {
+      const signal = init?.signal;
+      if (signal?.aborted) throw signal.reason;
+      return await new Promise((_, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason))
+      );
+    }
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    return await fake.fetch(input, init);
+  };
+}
+
+test("an upload that outlives .timeout() is aborted, and the edit deleted", async () => {
   const seen: string[] = [];
   const fake = google((call) => {
     seen.push(call.method);
     return undefined;
   });
-  const hanging: typeof fetch = (input, init) => {
-    if (String(input).includes("/bundles?")) {
-      return new Promise((_, reject) =>
-        init?.signal?.addEventListener(
-          "abort",
-          () => reject(init.signal?.reason),
-        )
-      );
-    }
-    return fake.fetch(input, init);
-  };
   await assertRejects(
     () =>
-      GooglePlayTasks.upload((s) => against(fake)(s).fetch(hanging).timeout(5)),
+      GooglePlayTasks.upload((s) =>
+        against(fake)(s).fetch(hangingBundles(fake)).timeout(5)
+      ),
     GooglePlayError,
     `uploading ${BUNDLE} took longer than 0s; raise .timeout()`,
   );
   assertEquals(seen, ["POST", "POST", "DELETE"]);
 });
 
-Deno.test(".timeout() refuses less than a millisecond", () => {
+test("a timer that fires before the bundle request still aborts the upload and deletes the edit", async () => {
+  const seen: string[] = [];
+  const fake = google((call) => {
+    seen.push(call.method);
+    return undefined;
+  });
+  // The token and edit calls each take longer than the whole timeout, so the
+  // bundle request is made with a signal that has already aborted.
+  await assertRejects(
+    () =>
+      GooglePlayTasks.upload((s) =>
+        against(fake)(s).fetch(hangingBundles(fake, 20)).timeout(5)
+      ),
+    GooglePlayError,
+    `uploading ${BUNDLE} took longer than 0s; raise .timeout()`,
+  );
+  assertEquals(seen, ["POST", "POST", "DELETE"]);
+});
+
+test(".timeout() refuses less than a millisecond", () => {
   assertThrows(
     () => GooglePlayTasks.upload((s) => s.timeout(0)),
     Error,
@@ -374,7 +408,7 @@ Deno.test(".timeout() refuses less than a millisecond", () => {
   );
 });
 
-Deno.test("a plaintext apiUrl or token_uri is refused before anything is sent", async () => {
+test("a plaintext apiUrl or token_uri is refused before anything is sent", async () => {
   const fake = google();
   await assertRejects(
     () =>
@@ -398,7 +432,7 @@ Deno.test("a plaintext apiUrl or token_uri is refused before anything is sent", 
   assertEquals(fake.calls.length, 0);
 });
 
-Deno.test("a loopback apiUrl is allowed, and a trailing slash dropped; the default token_uri fills in", async () => {
+test("a loopback apiUrl is allowed, and a trailing slash dropped; the default token_uri fills in", async () => {
   const fake = google((call) =>
     call.url.startsWith("http://127.0.0.1:8080/")
       ? { body: { id: "edit-1", versionCode: 7 } }

@@ -3,7 +3,7 @@
 
 /**
  * Glob helpers for build scripts: expand patterns like `src/**\/*.ts` to the
- * matching paths, dependency-free (built on `Deno.readDir`).
+ * matching paths, dependency-free.
  *
  * ```ts
  * import { glob } from "@zuke/core";
@@ -17,7 +17,9 @@
  * @module
  */
 
-import { isAbsolutePath } from "./internal.ts";
+import process from "node:process";
+import { type DirEntry, readDir, stat } from "./fs.ts";
+import { isAbsolutePath, isNotFound } from "./internal.ts";
 
 /** Escape a literal substring for use inside a regular expression. */
 function escapeRegExp(text: string): string {
@@ -75,7 +77,7 @@ function staticBase(pattern: string): string {
 /** Options for {@link glob}. */
 export interface GlobOptions {
   /**
-   * Directory to resolve the pattern against (default: `Deno.cwd()`). Ignored
+   * Directory to resolve the pattern against (default: the working directory). Ignored
    * for an absolute pattern, which names its own root.
    */
   cwd?: string;
@@ -90,12 +92,29 @@ export interface GlobOptions {
  * A relative pattern is resolved against `cwd` and its matches are returned
  * relative to it. An **absolute** pattern (a leading `/`, or a `C:`-style drive)
  * names its own root: `cwd` plays no part and the matches come back absolute.
+ *
+ * A directory removed while the walk runs, after its parent was listed and
+ * before it is read itself, has no matches and is skipped; any other error
+ * reading a directory rejects.
  */
-export async function glob(
+export function glob(
   pattern: string,
   options: GlobOptions = {},
 ): Promise<string[]> {
-  const cwd = options.cwd ?? Deno.cwd();
+  return globListing(pattern, options, readDir);
+}
+
+/**
+ * {@link glob}, listing each directory with `list`: the seam a test uses to
+ * remove a directory between its parent's listing and its own. Not part of
+ * the public surface.
+ */
+export async function globListing(
+  pattern: string,
+  options: GlobOptions,
+  list: (path: string) => Promise<DirEntry[]>,
+): Promise<string[]> {
+  const cwd = options.cwd ?? process.cwd();
   // An absolute pattern is already rooted. Joining it onto `cwd` would walk a
   // path that exists nowhere and return nothing at all — no files, no error.
   const absolute = isAbsolutePath(pattern);
@@ -107,7 +126,16 @@ export async function glob(
   const walk = async (rel: string, isDirectory: boolean) => {
     if (rel !== "" && re.test(rel)) results.push(rel);
     if (!isDirectory) return;
-    for await (const entry of Deno.readDir(absOf(rel))) {
+    let entries: DirEntry[];
+    try {
+      entries = await list(absOf(rel));
+    } catch (error) {
+      // Removed after its parent was listed (a build cleaning up a scratch
+      // directory, say): it holds nothing now, so the walk goes on.
+      if (isNotFound(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
       const childRel = rel === "" || rel === "/"
         ? `${rel}${entry.name}`
         : `${rel}/${entry.name}`;
@@ -123,10 +151,10 @@ export async function glob(
     await walk("", true);
   } else {
     try {
-      const info = await Deno.stat(absOf(base));
+      const info = await stat(absOf(base));
       await walk(base, info.isDirectory);
     } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      if (!isNotFound(error)) throw error;
       // A non-existent base simply matches nothing.
     }
   }

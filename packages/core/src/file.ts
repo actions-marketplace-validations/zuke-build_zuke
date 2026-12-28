@@ -22,8 +22,42 @@
  * @module
  */
 
-import { defaultReadEnv } from "./internal.ts";
+import process from "node:process";
+import {
+  alreadyExists,
+  chmod,
+  copyFile,
+  type FileInfo,
+  lstat,
+  makeTempDir,
+  makeTempFile,
+  mkdir,
+  mkdirRecursive,
+  readDir,
+  readFile,
+  readLink,
+  readTextFile,
+  realPath,
+  remove,
+  rename,
+  stat,
+  statSync,
+  symlink,
+  writeFile,
+} from "./fs.ts";
+import {
+  defaultReadEnv,
+  isAlreadyExists,
+  isNotFound,
+  lstatOrNull,
+} from "./internal.ts";
+import {
+  TempDirectorySettings,
+  TempFileSettings,
+  WriteSettings,
+} from "./file_settings.ts";
 import type { PathLike } from "./path.ts";
+import type { Configure } from "./tooling.ts";
 
 /** Options for {@link FileTasksApi.createDirectory}. */
 export interface CreateDirectoryOptions {
@@ -64,15 +98,61 @@ export interface SymlinkOptions {
   type?: "file" | "dir";
 }
 
+/** What is at a path, as {@link FileTasksApi.stat} and its kin report it. */
+export interface PathInfo {
+  /** Whether it is a regular file. */
+  isFile: boolean;
+  /** Whether it is a directory. */
+  isDirectory: boolean;
+  /** Whether it is a symbolic link; only ever true from `lstat`. */
+  isSymlink: boolean;
+  /** Its size in bytes. */
+  size: number;
+  /**
+   * Its permission and type bits, or `null` on Windows, whose files have no
+   * POSIX permissions to report.
+   */
+  mode: number | null;
+  /** The id of the user who owns it, or `null` on Windows, which has none. */
+  uid: number | null;
+}
+
+/** One entry of a directory, as {@link FileTasksApi.readDirectory} lists it. */
+export interface DirectoryEntry {
+  /** Its name, without the directory's path. */
+  name: string;
+  /** Whether it is a regular file; a link to one is not. */
+  isFile: boolean;
+  /** Whether it is a directory; a link to one is not. */
+  isDirectory: boolean;
+  /** Whether it is a symbolic link, whatever it points at. */
+  isSymlink: boolean;
+}
+
+/** Core's file information as the public {@link PathInfo}. */
+function pathInfo(info: FileInfo): PathInfo {
+  return {
+    ...info,
+    mode: process.platform === "win32" ? null : info.mode,
+  };
+}
+
+/**
+ * Write `data` to `path` as `configure` says: the one write behind
+ * `FileTasks.writeText` and `FileTasks.writeBytes`.
+ */
+async function writeConfigured(
+  path: PathLike,
+  data: string | Uint8Array,
+  configure: Configure<WriteSettings> = (s) => s,
+): Promise<void> {
+  const s = configure(new WriteSettings());
+  await writeFile(String(path), data, s.mode_, s.createNew_, s.append_);
+}
+
 /** Whether a filesystem entry exists; a `NotFound` maps to `false`. */
 async function entryExists(path: string): Promise<boolean> {
-  try {
-    await Deno.lstat(path);
-    return true;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
-    throw error;
-  }
+  return await lstatOrNull(path) !== null;
 }
 
 /** Recursively copy a file or directory tree from `src` to `dest`. */
@@ -81,10 +161,10 @@ async function copyEntry(
   dest: string,
   overwrite: boolean,
 ): Promise<void> {
-  const info = await Deno.stat(src);
+  const info = await stat(src);
   if (info.isDirectory) {
-    await Deno.mkdir(dest, { recursive: true });
-    for await (const entry of Deno.readDir(src)) {
+    await mkdirRecursive(dest);
+    for (const entry of await readDir(src)) {
       await copyEntry(
         `${src}/${entry.name}`,
         `${dest}/${entry.name}`,
@@ -94,11 +174,11 @@ async function copyEntry(
     return;
   }
   if (!overwrite && await entryExists(dest)) {
-    throw new Deno.errors.AlreadyExists(
+    throw alreadyExists(
       `FileTasks.copy: destination "${dest}" exists and overwrite is false.`,
     );
   }
-  await Deno.copyFile(src, dest);
+  await copyFile(src, dest);
 }
 
 /** The shape of {@link FileTasks}. */
@@ -184,10 +264,69 @@ export interface FileTasksApi {
   readText(path: PathLike): Promise<string>;
 
   /** Write `content` to the file at `path`, creating or truncating it. */
-  writeText(path: PathLike, content: string): Promise<void>;
+  writeText(
+    path: PathLike,
+    content: string,
+    configure?: Configure<WriteSettings>,
+  ): Promise<void>;
 
   /** Read and parse the JSON file at `path`. */
   readJson<T = unknown>(path: PathLike): Promise<T>;
+
+  /** Read the file at `path` as bytes. */
+  readBytes(path: PathLike): Promise<Uint8Array>;
+
+  /** Write `data` to the file at `path`, replacing it unless `createNew`. */
+  writeBytes(
+    path: PathLike,
+    data: Uint8Array,
+    configure?: Configure<WriteSettings>,
+  ): Promise<void>;
+
+  /** What `path` resolves to, following a final link. */
+  stat(path: PathLike): Promise<PathInfo>;
+
+  /** {@link FileTasksApi.stat}, without waiting. */
+  statSync(path: PathLike): PathInfo;
+
+  /** What is at `path` itself: a final link is described, not followed. */
+  lstat(path: PathLike): Promise<PathInfo>;
+
+  /** `path` with every link in it resolved, as an absolute path. */
+  realPath(path: PathLike): Promise<string>;
+
+  /** The entries of the directory at `path`, in no particular order. */
+  readDirectory(path: PathLike): Promise<DirectoryEntry[]>;
+
+  /**
+   * Create a directory of its own under the system's temporary directory, or
+   * the directory `dir` names, and return its path. Removing it is the
+   * caller's job.
+   */
+  makeTempDirectory(
+    configure?: Configure<TempDirectorySettings>,
+  ): Promise<string>;
+
+  /**
+   * Create an empty file of its own under the system's temporary directory
+   * and return its path. Removing it is the caller's job.
+   */
+  makeTempFile(configure?: Configure<TempFileSettings>): Promise<string>;
+
+  /** Set the permission bits of `path`. Not for Windows, which has none. */
+  chmod(path: PathLike, mode: number): Promise<void>;
+
+  /**
+   * Whether `error` means the path was not there, on any runtime: the check
+   * a caller makes before treating a missing file as empty.
+   */
+  isNotFound(error: unknown): error is Error;
+
+  /**
+   * Whether `error` means something was already at the path, on any runtime:
+   * the check a caller makes when a create that must be new loses a race.
+   */
+  isAlreadyExists(error: unknown): error is Error;
 }
 
 /** Filesystem task functions for build scripts. */
@@ -211,31 +350,27 @@ export const FileTasks: FileTasksApi = {
     path: PathLike,
     options: CreateDirectoryOptions = {},
   ): Promise<void> {
-    await Deno.mkdir(String(path), { recursive: options.recursive ?? true });
+    await (options.recursive ?? true ? mkdirRecursive : mkdir)(String(path));
   },
 
   async cleanDirectory(path: PathLike): Promise<void> {
     const dir = String(path);
-    let entries: AsyncIterable<Deno.DirEntry>;
     try {
-      entries = Deno.readDir(dir);
-      for await (const entry of entries) {
-        await Deno.remove(`${dir}/${entry.name}`, { recursive: true });
+      for (const entry of await readDir(dir)) {
+        await remove(`${dir}/${entry.name}`, true);
       }
     } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return; // nothing to clean
+      if (isNotFound(error)) return; // nothing to clean
       throw error;
     }
   },
 
   async remove(path: PathLike, options: RemoveOptions = {}): Promise<boolean> {
     try {
-      await Deno.remove(String(path), {
-        recursive: options.recursive ?? false,
-      });
+      await remove(String(path), options.recursive ?? false);
       return true;
     } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return false;
+      if (isNotFound(error)) return false;
       throw error;
     }
   },
@@ -253,7 +388,7 @@ export const FileTasks: FileTasksApi = {
   },
 
   move(source: PathLike, destination: PathLike): Promise<void> {
-    return Deno.rename(String(source), String(destination));
+    return rename(String(source), String(destination));
   },
 
   async symlink(
@@ -262,19 +397,14 @@ export const FileTasks: FileTasksApi = {
     options: SymlinkOptions = {},
   ): Promise<void> {
     const linkPath = String(path);
-    // Deno.symlink takes `{ type }`, and rejects an unknown key, so the
-    // force flag is this layer's own and never reaches it.
-    const denoOptions = options.type === undefined
-      ? undefined
-      : { type: options.type };
     try {
-      await Deno.symlink(String(target), linkPath, denoOptions);
+      await symlink(String(target), linkPath, options.type);
       return;
     } catch (error) {
-      // Attempt first, then replace: a caller without `force` gets Deno's own
+      // Attempt first, then replace: a caller without `force` gets the file system's own
       // AlreadyExists untouched, and nothing on disk is unlinked until the
       // path is known to be occupied.
-      if (!(error instanceof Deno.errors.AlreadyExists) || !options.force) {
+      if (!isAlreadyExists(error) || !options.force) {
         throw error;
       }
     }
@@ -289,30 +419,92 @@ export const FileTasks: FileTasksApi = {
     // rename refuses outright, so a link request cannot cost a caller a
     // directory whether it was empty or not.
     const tmp = `${linkPath}.zuke-symlink-${crypto.randomUUID()}`;
-    await Deno.symlink(String(target), tmp, denoOptions);
+    await symlink(String(target), tmp, options.type);
     try {
-      await Deno.rename(tmp, linkPath);
+      await rename(tmp, linkPath);
     } catch (error) {
       // The link exists at a name nobody asked for; take it back out before
       // reporting why it could not be published.
-      await Deno.remove(tmp).catch(() => {});
+      await remove(tmp, false).catch(() => {});
       throw error;
     }
   },
 
   readLink(path: PathLike): Promise<string> {
-    return Deno.readLink(String(path));
+    return readLink(String(path));
   },
 
   readText(path: PathLike): Promise<string> {
-    return Deno.readTextFile(String(path));
+    return readTextFile(String(path));
   },
 
-  async writeText(path: PathLike, content: string): Promise<void> {
-    await Deno.writeTextFile(String(path), content);
+  writeText(
+    path: PathLike,
+    content: string,
+    configure?: Configure<WriteSettings>,
+  ): Promise<void> {
+    return writeConfigured(path, content, configure);
   },
 
   async readJson<T = unknown>(path: PathLike): Promise<T> {
-    return JSON.parse(await Deno.readTextFile(String(path)));
+    return JSON.parse(await readTextFile(String(path)));
+  },
+
+  readBytes(path: PathLike): Promise<Uint8Array> {
+    return readFile(String(path));
+  },
+
+  writeBytes(
+    path: PathLike,
+    data: Uint8Array,
+    configure?: Configure<WriteSettings>,
+  ): Promise<void> {
+    return writeConfigured(path, data, configure);
+  },
+
+  async stat(path: PathLike): Promise<PathInfo> {
+    return pathInfo(await stat(String(path)));
+  },
+
+  statSync(path: PathLike): PathInfo {
+    return pathInfo(statSync(String(path)));
+  },
+
+  async lstat(path: PathLike): Promise<PathInfo> {
+    return pathInfo(await lstat(String(path)));
+  },
+
+  realPath(path: PathLike): Promise<string> {
+    return realPath(String(path));
+  },
+
+  readDirectory(path: PathLike): Promise<DirectoryEntry[]> {
+    return readDir(String(path));
+  },
+
+  makeTempDirectory(
+    configure: Configure<TempDirectorySettings> = (s) => s,
+  ): Promise<string> {
+    const { prefix_, dir_ } = configure(new TempDirectorySettings());
+    return makeTempDir(prefix_, dir_);
+  },
+
+  makeTempFile(
+    configure: Configure<TempFileSettings> = (s) => s,
+  ): Promise<string> {
+    const { prefix_, suffix_ } = configure(new TempFileSettings());
+    return makeTempFile(prefix_, suffix_);
+  },
+
+  chmod(path: PathLike, mode: number): Promise<void> {
+    return chmod(String(path), mode);
+  },
+
+  isNotFound(error: unknown): error is Error {
+    return isNotFound(error);
+  },
+
+  isAlreadyExists(error: unknown): error is Error {
+    return isAlreadyExists(error);
   },
 };

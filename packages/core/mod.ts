@@ -40,6 +40,7 @@ export {
   ciHost,
   denoExecutable,
   detectCiHost,
+  type HostOs,
   isCI,
   type OperatingSystem,
   operatingSystem,
@@ -238,6 +239,7 @@ export {
   type BuildDescriptor,
   type BuildLocation,
   type BuildQuery,
+  type BuildRuntime,
   type BuildSummary,
 } from "./src/registry/descriptor.ts";
 export {
@@ -301,6 +303,7 @@ export {
   type SecretSource,
 } from "./src/secret.ts";
 export { REDACTED, Redactor } from "./src/redact.ts";
+export { redactLine } from "./src/ambient_redactor.ts";
 export {
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_READY_TIMEOUT_MS,
@@ -324,11 +327,43 @@ export { glob, type GlobOptions, globToRegExp } from "./src/glob.ts";
 export {
   type CopyOptions,
   type CreateDirectoryOptions,
+  type DirectoryEntry,
   FileTasks,
   type FileTasksApi,
+  type PathInfo,
   type RemoveOptions,
   type SymlinkOptions,
 } from "./src/file.ts";
+export {
+  TempDirectorySettings,
+  TempFileSettings,
+  WriteSettings,
+} from "./src/file_settings.ts";
+export { StreamTasks, type StreamTasksApi } from "./src/stream.ts";
+export { ProcessSettings } from "./src/process_settings.ts";
+export {
+  type ChildProcess,
+  type ProcessOutput,
+  type ProcessStdio,
+  ProcessTasks,
+  type ProcessTasksApi,
+} from "./src/process_tasks.ts";
+export {
+  type RuntimeFacts,
+  RuntimeTasks,
+  type RuntimeTasksApi,
+  type StandardStream,
+} from "./src/runtime_tasks.ts";
+export {
+  ConnectSettings,
+  type FetchHandler,
+  ListenSettings,
+  type NetConnection,
+  type NetListener,
+  type NetServer,
+  NetTasks,
+  type NetTasksApi,
+} from "./src/net.ts";
 export {
   BrowserOpenSettings,
   BrowserTasks,
@@ -395,7 +430,7 @@ export {
   type InstallTreeOptions,
   type Platform,
 } from "./src/install.ts";
-export { prependPath } from "./src/env.ts";
+export { EnvTasks, type EnvTasksApi, prependPath } from "./src/env.ts";
 export { appendJobSummary } from "./src/job_summary.ts";
 export {
   installNpmTool,

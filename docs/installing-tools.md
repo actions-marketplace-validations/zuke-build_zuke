@@ -6,9 +6,9 @@ fresh clone or a bare CI runner has everything it needs — and **reproducible**
 versions are pinned, downloads are verified, and every machine runs the same
 binary.
 
-Tools are provisioned in Zuke's fluent settings-lambda style — the same
-`(s) => s.method(...)` shape the [tool wrappers](./tools.md) use — through two
-entry points in `@zuke/core`:
+Tools are provisioned in Zuke's fluent settings-lambda style — the same `(s) =>
+s.method(...)` shape the [tool wrappers](./tools.md) use — through two entry
+points in `@zuke/core`:
 
 | API                                                                           | Installs         | Reach for it when                                    |
 | ----------------------------------------------------------------------------- | ---------------- | ---------------------------------------------------- |
@@ -110,8 +110,11 @@ publish — and it does three jobs at once:
    **cache hit that skips the download** only when the pin matches _and_ the
    binary on disk still hashes to what was installed — so a swapped or corrupted
    binary (e.g. in a cache directory shared across trust boundaries) is
-   re-downloaded and re-verified, never silently reused. Bumping the checksum
-   for a new version is a natural miss that re-fetches.
+   re-downloaded and re-verified, never silently reused. For a `raw` download
+   the binary is compared with the pinned checksum itself, not with the marker's
+   copy of its hash. Bumping the checksum for a new version is a natural miss
+   that re-fetches. The marker is local evidence: the
+   [remote cache](./caching.md#security) never archives or restores one.
 
 What the checksum covers depends on the format: for an archive it's the SHA-256
 of the **archive** (what projects list in their `checksums.txt`/`sha256sum`
@@ -183,18 +186,17 @@ apply to a tree:
 | `.bins(...paths)` | Paths (relative to the stripped root) to mark executable on POSIX. Extraction keeps the archive's mode bits (tar entries, and zips made on Unix), so this is a fallback for an archive that ships a binary without the executable bit. Following a symlink chmods its real target too. |
 
 A tree always ships packed, so `.archive(...)` defaults to `"tar.gz"` and
-`"raw"` is rejected
-(`a tree install needs an archive ("tar.gz", "tar.xz" or "zip"), not "raw"`).
-`"tar.xz"` covers the runtimes that ship only that — the Flutter SDK on Linux,
-Zig — with the same checksum-before-unpack, `.strip(...)`, `.bins(...)`, symlink
-and path-traversal guarantees as `"tar.gz"`. Everything else — `.name(...)`,
-`.url(...)`, `.destDir(...)`, `.checksum(...)`, `.platform(...)`,
-`.download(...)` — behaves as for [`install()`](#settings); the tree lands at
-`<destDir>/<name>`. Pinning, verification, and caching work the same, except the
-checksum is always the SHA-256 of the **archive** and a cache hit additionally
-requires the declared `.bins(...)` to still be present. For a one-off outside a
-toolchain use `ToolTasks.installTree`; group several with
-[`Toolchain.tree`](#toolchain--many-tools), or drop to the
+`"raw"` is rejected (`a tree install needs an archive ("tar.gz", "tar.xz" or
+"zip"), not "raw"`). `"tar.xz"` covers the runtimes that ship only that — the
+Flutter SDK on Linux, Zig — with the same checksum-before-unpack, `.strip(...)`,
+`.bins(...)`, symlink and path-traversal guarantees as `"tar.gz"`. Everything
+else — `.name(...)`, `.url(...)`, `.destDir(...)`, `.checksum(...)`,
+`.platform(...)`, `.download(...)` — behaves as for [`install()`](#settings);
+the tree lands at `<destDir>/<name>`. Pinning, verification, and caching work
+the same, except the checksum is always the SHA-256 of the **archive** and a
+cache hit additionally requires the declared `.bins(...)` to still be present.
+For a one-off outside a toolchain use `ToolTasks.installTree`; group several
+with [`Toolchain.tree`](#toolchain--many-tools), or drop to the
 [`installTree`](#the-installrelease-primitive) primitive directly.
 
 ## `toolchain()` — many tools
@@ -209,7 +211,7 @@ and returns a `Map<name, AbsolutePath>` (a tree's entry is its extracted root
 directory).
 
 ```ts
-import { Build, target, toolchain } from "@zuke/core";
+import { Build, hostPlatform, target, toolchain } from "@zuke/core";
 import { HelmTasks } from "@zuke/helm";
 import { KubectlTasks } from "@zuke/kubectl";
 
@@ -222,7 +224,7 @@ class Deploy extends Build {
         s
           .name("helm")
           .archive("tar.gz")
-          .binaryPath(`linux-${arches[Deno.build.arch]}/helm`)
+          .binaryPath(`linux-${arches[hostPlatform().arch]}/helm`)
           .checksum(helmSum)
           .url(({ arch }) =>
             `https://get.helm.sh/helm-v3.15.2-linux-${arches[arch]}.tar.gz`
@@ -289,10 +291,10 @@ class Test extends Build {
 }
 ```
 
-Each package installs under `<destDir>/npm/<name>@<version>` via
-`npm install --prefix <dir> --no-save <name>@<version>`, and `install()` returns
-its bin under the same `Map<name, AbsolutePath>` as the release tools. For a
-one-off outside a toolchain, `ToolTasks.npm(spec, options?)` (or the underlying
+Each package installs under `<destDir>/npm/<name>@<version>` via `npm install
+--prefix <dir> --no-save <name>@<version>`, and `install()` returns its bin
+under the same `Map<name, AbsolutePath>` as the release tools. For a one-off
+outside a toolchain, `ToolTasks.npm(spec, options?)` (or the underlying
 `installNpmTool`) does the same for a single package.
 
 - **npm is the one ambient requirement.** It resolves and downloads the package;
@@ -339,8 +341,8 @@ catalog and `defineTool`.
 
 The `.url(...)` (and `.checksum(...)`) callback receives a `Platform`. Its `os`
 is a **Zuke `OperatingSystem`** — the union `"linux" | "macos" | "windows"`,
-normalised from Deno's raw values (`darwin` → `macos`) — so the common case
-needs no mapping at all. `osLabel`/`archLabel` remain for tools that spell
+normalised from the runtime's raw values (`darwin` → `macos`) — so the common
+case needs no mapping at all. `osLabel`/`archLabel` remain for tools that spell
 things differently, and there's no `os === "darwin" ? …` ternary in sight:
 
 <!-- check -->
@@ -387,22 +389,23 @@ const cpu = hostPlatform().archLabel({ x86_64: "amd64", aarch64: "arm64" });
 
 ## On CI
 
-The [`./zuke` launcher](./getting-started.md) bootstraps Deno, and the build
-fetches its tools on demand inside the target that needs them — so a CI job
-needs no "set up tool X" step:
+The [`./zuke` launcher](./getting-started.md) bootstraps the project's runtime
+(Node, or Deno on an older project), and the build fetches its tools on demand
+inside the target that needs them — so a CI job needs no "set up tool X" step:
 
-- **The bootstrap itself is checksum-verified.** `./zuke`/`zuke.ps1` download
-  the pinned Deno release (`DEFAULT_DENO_VERSION`/`$DefaultDenoVersion`) as a
-  zip and verify it against a hardcoded per-platform SHA-256 before unpacking it
-  — the same pin-and-verify model as `installRelease` below, applied to Deno
-  itself. The pin lives in one place, `@zuke/cli`'s `deno_pin.ts`: the launchers
-  `zuke setup` scaffolds and this repository's own are rendered from the same
-  template (`./zuke launcherSync` regenerates them), so bumping Deno is a change
-  to that file, not to two shell scripts. `DENO_VERSION` can still request a
-  different release — an exact release tag (`v2.9.0`), never `latest`, which has
-  no fixed hash to pin — but the launcher then requires `DENO_SHA256` (the
+- **The bootstrap itself is checksum-verified.** On Node, `./zuke`/`zuke.ps1`
+  download the pinned Node release (`DEFAULT_NODE_VERSION`) and verify it
+  against a hardcoded per-platform SHA-256 before unpacking it — the same
+  pin-and-verify model as `installRelease` below, applied to Node itself. The
+  pin lives in one place, `@zuke/cli`'s `node_pin.ts`, and the launchers `zuke
+  setup` scaffolds are rendered from the same template as this repository's own
+  (`./zuke launcherSync` regenerates them). `NODE_VERSION` can still request a
+  different exact release, but the launcher then requires `NODE_SHA256` (the
   expected hash for the current platform) too; it never installs an unverified
-  binary.
+  binary. The Deno launchers work the same way: they pin a Deno release in
+  `deno_pin.ts` (`DEFAULT_DENO_VERSION`/`$DefaultDenoVersion`), and
+  `DENO_VERSION` (an exact tag such as `v2.9.0`, never `latest`) requires
+  `DENO_SHA256`.
 
 ```yaml
 steps:
@@ -411,7 +414,7 @@ steps:
 ```
 
 - **Egress.** If the runner restricts network egress, allow the tools' download
-  hosts (e.g. `get.helm.sh`, `dl.k8s.io`) alongside Deno's.
+  hosts (e.g. `get.helm.sh`, `dl.k8s.io`) alongside the runtime's.
 - **Re-downloads.** An ephemeral runner starts with an empty `.zuke/`, so tools
   are fetched each run — safe and verified thanks to the checksum. To skip the
   download, persist the install directory between runs (e.g. `actions/cache`
@@ -442,16 +445,15 @@ steps:
 
 `ToolTasks.install` and `toolchain()` are built on
 **`installRelease(options)`**, the lower-level function that takes the same
-fields as a plain options object
-(`{ name, url, destDir, archive?, binaryPath?, checksum?, platform?, download? }`)
-and returns the installed `AbsolutePath`. Reach for the fluent surface above in
-a build; use `installRelease` directly if you already have an options object in
-hand.
+fields as a plain options object (`{ name, url, destDir, archive?, binaryPath?,
+checksum?, platform?, download? }`) and returns the installed `AbsolutePath`.
+Reach for the fluent surface above in a build; use `installRelease` directly if
+you already have an options object in hand.
 
 Its tree counterpart is **`installTree(options)`** — the primitive behind
 `ToolTasks.installTree` and `Toolchain.tree`. It takes an `InstallTreeOptions`
-(`{ name, url, destDir, archive, strip?, bins?, checksum?, platform?, download? }`)
-and returns the extracted tree's root `AbsolutePath`.
+(`{ name, url, destDir, archive, strip?, bins?, checksum?, platform?, download?
+}`) and returns the extracted tree's root `AbsolutePath`.
 
 ## API reference
 

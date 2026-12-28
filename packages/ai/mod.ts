@@ -32,6 +32,8 @@ export type {
   Severity,
   Usage,
 } from "./src/types.ts";
+export { FallbackSettings } from "./src/fallback.ts";
+export type { CliInstaller, ToolRunner } from "./src/claude_code.ts";
 export { AiFixer, aiFixer } from "./src/fixer.ts";
 export type { RunScope } from "./src/run_scope.ts";
 export type { Confidence, FileEdit, Fix, FixLocation } from "./src/fix.ts";
@@ -43,6 +45,7 @@ export type {
 } from "./src/agent_fixer.ts";
 export { type DiffFetch, DiffSettings } from "./src/diff.ts";
 export { GateSettings } from "./src/gate.ts";
+export { ApprovalSettings } from "./src/approval.ts";
 export type { GateRule } from "./src/gate.ts";
 export type { EnvReader } from "./src/hosts.ts";
 export type { RetryInfo, RetryOptions } from "./src/retry.ts";
@@ -69,6 +72,8 @@ export {
   aiReviewWorkflow,
   type AiReviewWorkflowSpec,
   ReviewCommandSettings,
+  type ReviewPushMode,
   type ReviewSecret,
 } from "./src/workflow.ts";
 export type { CommandRole } from "./src/callers.ts";
+export { AiTasks, type AiTasksApi, ReviewSettings } from "./src/tasks.ts";

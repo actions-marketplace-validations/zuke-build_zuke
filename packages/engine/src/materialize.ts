@@ -97,7 +97,11 @@ function declareParameter(p: ManifestParameter): AnyParameter {
 /** The fields a materialised build declares, each name used once. */
 class Fields {
   readonly #declared = new Set<string>();
-  constructor(private readonly build: Build) {}
+  private readonly build: Build;
+
+  constructor(build: Build) {
+    this.build = build;
+  }
 
   define(name: string, value: unknown): void {
     if (this.#declared.has(name)) {
@@ -198,11 +202,10 @@ export function materialize(
           }
           return builder;
         });
-        const builder = (t.kind === "service"
+        const base = t.kind === "service"
           ? serviceOf(t, runner)
-          : target().executes((ctx) =>
-            runner.runTarget(t.name, ctx)
-          ))
+          : target().executes((ctx) => runner.runTarget(t.name, ctx));
+        const builder = base
           .description(t.description).dependsOn(...deps)
           .inputs(...t.inputs).outputs(...t.outputs).produces(...t.produces)
           .retry(t.retry.times, t.retry.delayMs);

@@ -1,10 +1,21 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertStringIncludes } from "./_assert.ts";
-import { Build, parameter, target } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import type { AwaitedWriter } from "../src/stdio.ts";
 import {
-  type ByteWriter,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "../../../tests/_assert.ts";
+import { Build, parameter, RuntimeTasks, target } from "../mod.ts";
+import { $, type SpawnedProcess } from "../src/shell.ts";
+import { EVAL } from "../../../tests/_eval.ts";
+import { recorder } from "../../../tests/_fakes.ts";
+import { until, within } from "../../../tests/_until.ts";
+import { field } from "../../../tests/_mcp.ts";
+import {
+  type JsonRpcResponse,
   METHOD_NOT_FOUND,
   serveStdio,
 } from "../src/mcp/jsonrpc.ts";
@@ -43,7 +54,13 @@ function callText(result: unknown): { text: string; isError: boolean } {
   return { text: content[0].text, isError };
 }
 
-Deno.test("initialize echoes the client's protocol version and names the server", async () => {
+/** The result of `res`, failing the test plainly when there is no response. */
+function resultOf(res: JsonRpcResponse | null): unknown {
+  if (res === null) throw new Error("the server sent no response");
+  return res.result;
+}
+
+test("initialize echoes the client's protocol version and names the server", async () => {
   const server = new McpServer(new Demo());
   const res = await server.handleMessage(
     req("initialize", { protocolVersion: "2024-11-05" }),
@@ -55,7 +72,7 @@ Deno.test("initialize echoes the client's protocol version and names the server"
   // With no version supplied, it answers with the server's newest.
   const res2 = await server.handleMessage(req("initialize", {}));
   assertEquals(
-    (res2?.result as Record<string, unknown>).protocolVersion,
+    (resultOf(res2) as Record<string, unknown>).protocolVersion,
     PROTOCOL_VERSION,
   );
   // An unsupported version is NOT reflected back; the server offers its newest.
@@ -63,21 +80,21 @@ Deno.test("initialize echoes the client's protocol version and names the server"
     req("initialize", { protocolVersion: "1999-01-01" }),
   );
   assertEquals(
-    (res3?.result as Record<string, unknown>).protocolVersion,
+    (resultOf(res3) as Record<string, unknown>).protocolVersion,
     PROTOCOL_VERSION,
   );
 });
 
-Deno.test("ping returns an empty result", async () => {
+test("ping returns an empty result", async () => {
   const server = new McpServer(new Demo());
   const res = await server.handleMessage(req("ping"));
   assertEquals(res?.result, {});
 });
 
-Deno.test("tools/list is read-only until running is allowed", async () => {
+test("tools/list is read-only until running is allowed", async () => {
   const readOnly = new McpServer(new Demo());
   const res = await readOnly.handleMessage(req("tools/list"));
-  const tools = (res?.result as { tools: Array<{ name: string }> }).tools;
+  const tools = (resultOf(res) as { tools: Array<{ name: string }> }).tools;
   assertEquals(tools.map((t) => t.name), [
     "list_targets",
     "describe_build",
@@ -86,17 +103,18 @@ Deno.test("tools/list is read-only until running is allowed", async () => {
 
   const withRun = new McpServer(new Demo(), { allowRun: true });
   const res2 = await withRun.handleMessage(req("tools/list"));
-  const names = (res2?.result as { tools: Array<{ name: string }> }).tools.map((
-    t,
-  ) => t.name);
+  const names = (resultOf(res2) as { tools: Array<{ name: string }> }).tools
+    .map((
+      t,
+    ) => t.name);
   assertEquals(names.includes("run:lint"), true);
   assertEquals(names.includes("run:build"), true);
 });
 
-Deno.test("a run tool's schema is built from the build's parameters", async () => {
+test("a run tool's schema is built from the build's parameters", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   const res = await server.handleMessage(req("tools/list"));
-  const tools = (res?.result as {
+  const tools = (resultOf(res) as {
     tools: Array<
       {
         name: string;
@@ -117,7 +135,7 @@ Deno.test("a run tool's schema is built from the build's parameters", async () =
   assertEquals(run.annotations?.destructiveHint, true);
 });
 
-Deno.test("the read tools report the build's shape", async () => {
+test("the read tools report the build's shape", async () => {
   const server = new McpServer(new Demo());
   const targets = callText(
     (await server.handleMessage(
@@ -140,7 +158,7 @@ Deno.test("the read tools report the build's shape", async () => {
   assertStringIncludes(graph.text, "build -> lint");
 });
 
-Deno.test("running is refused until --allow-run", async () => {
+test("running is refused until --allow-run", async () => {
   const server = new McpServer(new Demo()); // allowRun defaults to false
   const res = await server.handleMessage(
     req("tools/call", { name: "run:build", arguments: { environment: "dev" } }),
@@ -150,7 +168,7 @@ Deno.test("running is refused until --allow-run", async () => {
   assertStringIncludes(out.text, "--allow-run");
 });
 
-Deno.test("running a target executes it and returns the captured output", async () => {
+test("running a target executes it and returns the captured output", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   const res = await server.handleMessage(
     req("tools/call", { name: "run:build", arguments: { environment: "dev" } }),
@@ -161,7 +179,7 @@ Deno.test("running a target executes it and returns the captured output", async 
   assertStringIncludes(out.text, "succeeded");
 });
 
-Deno.test("a run redacts secret values from the captured output", async () => {
+test("a run redacts secret values from the captured output", async () => {
   class Secretive extends Build {
     // A secret sourced at run time; its value must never reach the client.
     token = parameter("API token").secret().from({
@@ -182,7 +200,7 @@ Deno.test("a run redacts secret values from the captured output", async () => {
   assertEquals(out.text.includes("s3cr3t-token-xyz"), false);
 });
 
-Deno.test("a run missing a required parameter fails through the result", async () => {
+test("a run missing a required parameter fails through the result", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   // environment is required and unset in the (hermetic) environment.
   const res = await server.handleMessage(
@@ -192,7 +210,7 @@ Deno.test("a run missing a required parameter fails through the result", async (
   assertEquals(out.isError, true);
 });
 
-Deno.test("a dry-run plans without failing on a missing body result", async () => {
+test("a dry-run plans without failing on a missing body result", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   const res = await server.handleMessage(
     req("tools/call", {
@@ -204,7 +222,7 @@ Deno.test("a dry-run plans without failing on a missing body result", async () =
   assertEquals(out.isError, false);
 });
 
-Deno.test("an unknown target or tool is surfaced through the result, not the transport", async () => {
+test("an unknown target or tool is surfaced through the result, not the transport", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   const unknownTarget = callText(
     (await server.handleMessage(
@@ -228,7 +246,7 @@ Deno.test("an unknown target or tool is surfaced through the result, not the tra
   assertStringIncludes(unknownTool.text, "Unknown tool");
 });
 
-Deno.test("a run rejects a non-scalar argument instead of coercing it", async () => {
+test("a run rejects a non-scalar argument instead of coercing it", async () => {
   const server = new McpServer(new Demo(), { allowRun: true });
   const res = await server.handleMessage(
     req("tools/call", {
@@ -243,7 +261,7 @@ Deno.test("a run rejects a non-scalar argument instead of coercing it", async ()
   assertStringIncludes(out.text, "environment");
 });
 
-Deno.test("a run accepts a list argument for an array parameter", async () => {
+test("a run accepts a list argument for an array parameter", async () => {
   class WithTags extends Build {
     tags = parameter("Image tags").array();
     ship = target().executes(() => {});
@@ -267,7 +285,7 @@ Deno.test("a run accepts a list argument for an array parameter", async () => {
   assertEquals(callText(bad?.result).isError, true);
 });
 
-Deno.test("tools/call validates its parameters", async () => {
+test("tools/call validates its parameters", async () => {
   const server = new McpServer(new Demo());
   const res = await server.handleMessage(req("tools/call", {}));
   assertEquals(res?.error?.message, "tools/call requires a tool name");
@@ -275,7 +293,7 @@ Deno.test("tools/call validates its parameters", async () => {
   assertStringIncludes(res2?.error?.message ?? "", "must be a string");
 });
 
-Deno.test("an unknown method errors; an invalid message is rejected", async () => {
+test("an unknown method errors; an invalid message is rejected", async () => {
   const server = new McpServer(new Demo());
   const res = await server.handleMessage(req("does/not/exist"));
   assertEquals(res?.error?.code, METHOD_NOT_FOUND);
@@ -283,7 +301,7 @@ Deno.test("an unknown method errors; an invalid message is rejected", async () =
   assertStringIncludes(bad?.error?.message ?? "", "Invalid Request");
 });
 
-Deno.test("notifications never get a reply", async () => {
+test("notifications never get a reply", async () => {
   const server = new McpServer(new Demo());
   const initialized = await server.handleMessage({
     jsonrpc: "2.0",
@@ -308,8 +326,8 @@ function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
   });
 }
 
-/** A ByteWriter that records everything written, decodable as JSON lines. */
-function capturingWriter(): { output: ByteWriter; messages(): unknown[] } {
+/** A AwaitedWriter that records everything written, decodable as JSON lines. */
+function capturingWriter(): { output: AwaitedWriter; messages(): unknown[] } {
   const parts: string[] = [];
   const dec = new TextDecoder();
   return {
@@ -326,7 +344,7 @@ function capturingWriter(): { output: ByteWriter; messages(): unknown[] } {
   };
 }
 
-Deno.test("serveStdio frames messages and answers each request", async () => {
+test("serveStdio frames messages and answers each request", async () => {
   const seen: unknown[] = [];
   const { output, messages } = capturingWriter();
   await serveStdio(
@@ -350,7 +368,117 @@ Deno.test("serveStdio frames messages and answers each request", async () => {
   assertEquals((out[0] as { id: number }).id, 1);
 });
 
-Deno.test("serveStdio processes a final line the stream never terminated", async () => {
+test("serveStdio answers an unqueued message beside the queue, and waits for it at the end", async () => {
+  const { output, messages } = capturingWriter();
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await within(
+    5_000,
+    "serveStdio, with the slow message aside",
+    serveStdio(
+      async (message) => {
+        const raw = field(message, "id");
+        const id = typeof raw === "number" ? raw : null;
+        // The slow one waits for the message after it, which a queue would
+        // never reach while the slow one held it.
+        if (id === 1) await held;
+        if (id === 2) release();
+        return { jsonrpc: "2.0", id, result: {} };
+      },
+      streamOf(
+        '{"jsonrpc":"2.0","id":1,"method":"slow"}\n',
+        '{"jsonrpc":"2.0","id":2,"method":"fast"}\n',
+      ),
+      output,
+      (message) => field(message, "method") === "slow",
+    ),
+  );
+  assertEquals(
+    messages().map((m) => field(m, "id")),
+    [2, 1],
+  );
+});
+
+test("serveStdio ends with the error when an unqueued reply cannot be written, and reads no further", async () => {
+  const handled: unknown[] = [];
+  let failWrite = () => {};
+  const writeFailed = new Promise<void>((done) => (failWrite = done));
+  const output: AwaitedWriter = {
+    write() {
+      failWrite();
+      return Promise.reject(new Error("stdout closed"));
+    },
+  };
+  const enc = new TextEncoder();
+  const lines = [
+    '{"jsonrpc":"2.0","id":1,"method":"slow"}\n',
+    '{"jsonrpc":"2.0","id":2,"method":"fast"}\n',
+  ];
+  let sent = 0;
+  // The second line arrives only once the first one's reply has failed.
+  const input = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (sent === 1) {
+        await writeFailed;
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+      }
+      const line = lines[sent++];
+      if (line === undefined) controller.close();
+      else controller.enqueue(enc.encode(line));
+    },
+  });
+  await assertRejects(
+    () =>
+      serveStdio(
+        (message) => {
+          handled.push(field(message, "id"));
+          return Promise.resolve({ jsonrpc: "2.0", id: 1, result: {} });
+        },
+        input,
+        output,
+        (message) => field(message, "method") === "slow",
+      ),
+    Error,
+    "stdout closed",
+  );
+  assertEquals(handled, [1]);
+});
+
+test("serveStdio parses a line once for the queue choice and the handler, and lets a throwing choice surface", async () => {
+  const picked: unknown[] = [];
+  const handled: unknown[] = [];
+  const { output } = capturingWriter();
+  await serveStdio(
+    (message) => {
+      handled.push(message);
+      return Promise.resolve({ jsonrpc: "2.0", id: 1, result: {} });
+    },
+    streamOf('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+    output,
+    (message) => {
+      picked.push(message);
+      return false;
+    },
+  );
+  assertEquals(picked.length, 1);
+  // The very same object: one parse, not two.
+  assertEquals(picked[0] === handled[0], true);
+  await assertRejects(
+    () =>
+      serveStdio(
+        () => Promise.resolve(null),
+        streamOf('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+        capturingWriter().output,
+        () => {
+          throw new Error("bad queue choice");
+        },
+      ),
+    Error,
+    "bad queue choice",
+  );
+});
+
+test("serveStdio processes a final line the stream never terminated", async () => {
   const seen: unknown[] = [];
   const { output, messages } = capturingWriter();
   await serveStdio(
@@ -366,7 +494,7 @@ Deno.test("serveStdio processes a final line the stream never terminated", async
   assertEquals(messages().length, 1);
 });
 
-Deno.test("serveStdio survives a throwing dispatch and keeps reading", async () => {
+test("serveStdio survives a throwing dispatch and keeps reading", async () => {
   const { output, messages } = capturingWriter();
   await serveStdio(
     (message) => {
@@ -392,7 +520,7 @@ Deno.test("serveStdio survives a throwing dispatch and keeps reading", async () 
   assertEquals((out[1] as { id: number }).id, 2);
 });
 
-Deno.test("serveStdio answers an unparseable line with a parse error", async () => {
+test("serveStdio answers an unparseable line with a parse error", async () => {
   const { output, messages } = capturingWriter();
   await serveStdio(
     () => Promise.resolve(null),
@@ -403,7 +531,7 @@ Deno.test("serveStdio answers an unparseable line with a parse error", async () 
   assertEquals((out[0] as { error: { code: number } }).error.code, -32700);
 });
 
-Deno.test("serveMcp prints a startup banner to stderr unless quiet", async () => {
+test("serveMcp prints a startup banner to stderr unless quiet", async () => {
   const { output } = capturingWriter();
   const original = console.error;
   const banner: string[] = [];
@@ -420,7 +548,7 @@ Deno.test("serveMcp prints a startup banner to stderr unless quiet", async () =>
   assertStringIncludes(banner.join("\n"), "run enabled");
 });
 
-Deno.test("serveMcp runs the whole handshake over injected streams", async () => {
+test("serveMcp runs the whole handshake over injected streams", async () => {
   const { output, messages } = capturingWriter();
   const code = await serveMcp(new Demo(), {
     quiet: true,
@@ -437,7 +565,7 @@ Deno.test("serveMcp runs the whole handshake over injected streams", async () =>
   assertStringIncludes(JSON.stringify(out[1]), "list_targets");
 });
 
-Deno.test("the stdio banner reports read-only when running is not enabled", async () => {
+test("the stdio banner reports read-only when running is not enabled", async () => {
   const { output } = capturingWriter();
   const original = console.error;
   const banner: string[] = [];
@@ -452,7 +580,7 @@ Deno.test("the stdio banner reports read-only when running is not enabled", asyn
   assertEquals(text.includes("run enabled"), false);
 });
 
-Deno.test("the newest advertised revision is the newest one this server implements", () => {
+test("the newest advertised revision is the newest one this server implements", () => {
   // Guards against the version list drifting ahead of the behaviour. The
   // revision after this one, 2026-07-28, is not a superset: it removes
   // `initialize` and `ping`, requires a `server/discover` RPC, and makes
@@ -471,7 +599,7 @@ Deno.test("the newest advertised revision is the newest one this server implemen
   assertEquals(result.protocolVersion, "2025-11-25");
 });
 
-Deno.test("an unsupported MCP-Protocol-Version header is refused", () => {
+test("an unsupported MCP-Protocol-Version header is refused", () => {
   // Required of a server since 2025-06-18: a client must not proceed on a
   // revision the server never agreed to.
   assertEquals(unsupportedProtocolVersion(null), undefined);
@@ -505,4 +633,121 @@ Deno.test("an unsupported MCP-Protocol-Version header is refused", () => {
   const refused = unsupportedProtocolVersion("2026-07-28");
   assertStringIncludes(refused ?? "", "2026-07-28");
   assertStringIncludes(refused ?? "", "2025-11-25");
+});
+
+test("a run returns the body's command and console output, redacted", async () => {
+  // A command printing a JSON document, as a status script would.
+  const script =
+    `console.log(JSON.stringify({ healthy: true, key: process.argv.at(-1) }, null, 2))`;
+  class Status extends Build {
+    token = parameter("API token").secret().from({
+      resolve: () => Promise.resolve("s3cr3t-status-key"),
+    });
+    status = target().readOnly().executes(async () => {
+      await $`${RuntimeTasks.execPath()} ${EVAL} ${script} ${
+        this.token.value ?? ""
+      }`;
+      console.log(`checked with ${this.token.value}`);
+      console.log(
+        await $`${RuntimeTasks.execPath()} ${EVAL} ${"console.log('quiet text')"}`
+          .quiet().text(),
+      );
+    });
+  }
+  const printed: string[] = [];
+  const original = console.log;
+  console.log = (...data: unknown[]) => void printed.push(data.join(" "));
+  let out: { text: string; isError: boolean };
+  try {
+    const server = new McpServer(new Status(), { allowRun: true });
+    out = callText(resultOf(
+      await server.handleMessage(req("tools/call", { name: "run:status" })),
+    ));
+  } finally {
+    console.log = original;
+  }
+  assertEquals(out.isError, false);
+  assertStringIncludes(out.text, `"healthy": true`);
+  assertStringIncludes(out.text, `"key": "[redacted]"`);
+  assertStringIncludes(out.text, "checked with [redacted]");
+  assertStringIncludes(out.text, "quiet text");
+  assertEquals(out.text.includes("s3cr3t-status-key"), false);
+  // In order: the body's output sits between the target's header and the
+  // summary, before the status line.
+  const body = out.text.indexOf(`"healthy"`);
+  assertEquals(body < out.text.indexOf("checked with"), true);
+  assertEquals(
+    out.text.indexOf("checked with") < out.text.indexOf("succeeded"),
+    true,
+  );
+  // Nothing went to the console, which over stdio is the protocol channel.
+  assertEquals(printed.some((line) => line.includes("checked with")), false);
+});
+
+test("a run that throws still returns the output it printed", async () => {
+  class Throws extends Build {
+    boom = target().executes(() => {
+      console.log("printed before the throw");
+    });
+    // A lifecycle hook throwing is a framework error `execute` rethrows.
+    override onFinish(): void {
+      throw new Error("hook failed");
+    }
+  }
+  const server = new McpServer(new Throws(), { allowRun: true });
+  const out = callText(resultOf(
+    await server.handleMessage(req("tools/call", { name: "run:boom" })),
+  ));
+  assertEquals(out.isError, true);
+  assertStringIncludes(out.text, "printed before the throw");
+  assertStringIncludes(out.text, "errored during execution");
+});
+
+test("concurrent runs each get only their own body output", async () => {
+  /** Resolves on the next macrotask, so the two runs interleave. */
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+  class Twins extends Build {
+    left = target().readOnly().executes(async () => {
+      console.log("left one");
+      await tick();
+      console.log("left two");
+    });
+    right = target().readOnly().executes(async () => {
+      console.log("right one");
+      await tick();
+      console.log("right two");
+    });
+  }
+  const server = new McpServer(new Twins(), { allowRun: true });
+  const [left, right] = await Promise.all(
+    ["run:left", "run:right"].map(async (name) =>
+      callText(resultOf(
+        await server.handleMessage(req("tools/call", { name })),
+      ))
+    ),
+  );
+  assertStringIncludes(left.text, "left one\nleft two");
+  assertStringIncludes(right.text, "right one\nright two");
+  assertEquals(left.text.includes("right"), false);
+  assertEquals(right.text.includes("left"), false);
+});
+
+test("a service a run leaves behind writes to the server's log, not the result", async () => {
+  let service: SpawnedProcess | undefined;
+  class Leaves extends Build {
+    serve = target().readOnly().executes(() => {
+      service =
+        $`${RuntimeTasks.execPath()} ${EVAL} ${"console.log('service up'); setTimeout(() => console.log('service late'), 300)"}`
+          .spawn();
+    });
+  }
+  const log = recorder();
+  const server = new McpServer(new Leaves(), { allowRun: true, log });
+  const out = callText(resultOf(
+    await server.handleMessage(req("tools/call", { name: "run:serve" })),
+  ));
+  assertEquals(out.isError, false);
+  assertEquals(out.text.includes("service late"), false);
+  await service?.status;
+  await until("the late line", () => log.text().includes("service late"));
 });

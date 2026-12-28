@@ -92,6 +92,10 @@ async function archiveOutputs(outputs: readonly string[], host: OutputHost): Pro
   declared output that does not exist is skipped, as is anything under a
   `.git` or `.zuke` directory, other than `.zuke/tools` and whatever it holds.
 
+  Each file is read only when the compressor asks for it, so what is held in
+  memory is the compressed archive plus the one file being added — not the
+  whole tree, which for a `node_modules` runs to gigabytes.
+
 function assert(condition: unknown, message: string): asserts condition
   Assert that `condition` is truthy, narrowing it for the rest of the scope.
   Throws an {@link AssertionError} with `message` otherwise.
@@ -223,7 +227,7 @@ function defaultMcpAuthorize(identity: McpIdentity, call: McpCall): McpAuthoriza
 
   | Call | Needs |
   | --- | --- |
-  | `list_*` / `show_*` / `describe_*` | `read` |
+  | `list_*` / `show_*` / `describe_*` / `graph` / `wait_run` | `read` |
   | `run:<target>` | `run`, and the target's `requiresRole` when it declares one |
   | a run-scoped mutation | the run's initiator, or `operator` |
   | a sweep over every run | `operator` |
@@ -452,7 +456,7 @@ async function gitChangedFiles(base: string, run: (args: string[]) => Promise<st
   git and returns stdout (defaults to a real `git` subprocess); override it to
   test without a repository.
 
-async function glob(pattern: string, options: GlobOptions): Promise<string[]>
+function glob(pattern: string, options: GlobOptions): Promise<string[]>
   Expand a glob pattern to the matching paths, sorted for determinism. The walk
   starts at the pattern's static prefix, so anchor patterns (e.g.
   `src/**\/*.ts`) to avoid scanning the whole tree. Symlinked directories are
@@ -461,6 +465,10 @@ async function glob(pattern: string, options: GlobOptions): Promise<string[]>
   A relative pattern is resolved against `cwd` and its matches are returned
   relative to it. An absolute pattern (a leading `/`, or a `C:`-style drive)
   names its own root: `cwd` plays no part and the matches come back absolute.
+
+  A directory removed while the walk runs, after its parent was listed and
+  before it is read itself, has no matches and is skipped; any other error
+  reading a directory rejects.
 
 function globToRegExp(pattern: string): RegExp
   Compile a glob pattern into an anchored {@link RegExp} that matches a full
@@ -485,7 +493,7 @@ async function gzip(data: Uint8Array): Promise<Uint8Array>
   Gzip-compress `data` using the platform `CompressionStream`.
 
 function hostPlatform(): Platform
-  The current host's {@link Platform} (from `Deno.build`, with the OS
+  The current host's {@link Platform} (from the runtime, with the OS
   normalised) — the analogue of {@link "./host.ts".isCI} for "what machine am I
   running on". Its `os` is a Zuke {@link OperatingSystem} (`macos`, not
   `darwin`); use the `osLabel`/`archLabel` helpers to name it for a download URL.
@@ -619,10 +627,10 @@ function metadataUrl(resource: string): string
   path-inserted location, which is the one a client can validate under both
   halves of RFC 9728 §3.3.
 
-function operatingSystem(os: typeof Deno.build.os): OperatingSystem
+function operatingSystem(os: HostOs): OperatingSystem
   The operating system as a Zuke {@link OperatingSystem}: `darwin` becomes
   `macos`, `windows` stays `windows`, and every other Unix (`linux`, the BSDs,
-  `solaris`, …) is reported as `linux`. Pass a raw `Deno.build.os` value to
+  `solaris`, …) is reported as `linux`. Pass a raw {@link HostOs} value to
   normalise it; defaults to the running host — the platform analogue of
   {@link isCI}.
 
@@ -660,11 +668,11 @@ function plan(root: TargetBuilder, extra: readonly OrderingEdge[]): TargetBuilde
       if the planned graph contains a cycle (which can happen
       via soft edges even when the hard graph is acyclic).
 
-function prependPath(dir: PathLike, os: typeof Deno.build.os): string
+function prependPath(dir: PathLike, os: HostOs): string
   Prepend `dir` to the process `PATH`, and return the new value. A tool
   provisioned into `dir` (e.g. the `bin` directory of an {@link "./install.ts".installTree}
   runtime) then resolves for the rest of the build: the shell `$`, `Command`,
-  and every tool wrapper spawn subprocesses that inherit `Deno.env`, so the
+  and every tool wrapper spawn subprocesses that inherit the environment, so the
   `node_modules/.bin` shims and `NpmTasks` that assume a `node`/`npm` on `PATH`
   find the provisioned one.
 
@@ -706,6 +714,9 @@ async function readBytesBounded(body: ReadableStream<Uint8Array> | null, limit: 
   archive that decompresses to gigabytes — is never buffered whole just to be
   rejected. A `null` body reads as empty.
 
+function redactLine(line: string): string
+  Mask every registered secret in `line`, or return it unchanged if none.
+
 function redactUrl(raw: string): string
   Strip userinfo (`user:pass@`) and mask every credential-bearing parameter so
   a URL is safe to put in an error message or a log:
@@ -737,8 +748,9 @@ function redactUrls(text: string): string
   it. Everything outside a URL is left as written.
 
 function remoteCacheKey(name: string, fingerprint: string): string
-  The store key for a target's outputs: its name and input `fingerprint`. The
-  name is sanitised so the key is safe as a filename and a URL path segment.
+  The store key for a target's outputs: its name and input `fingerprint`,
+  behind the {@link ARCHIVE_FORMAT} version. The name is sanitised so the key
+  is safe as a filename and a URL path segment.
 
 function repoRoot(...segments: string[]): AbsolutePath
   The absolute path of the repository root — the directory containing
@@ -852,14 +864,22 @@ async function restoreOutputs(artifact: Uint8Array, host: OutputHost, outputs?: 
   Every entry is validated before anything is written, so a rejected archive
   leaves no half-written, partially-trusted output tree. An entry is refused
   when its name is absolute or escapes the workspace with `..`, when it is a
-  symlink or directory entry (which {@link archiveOutputs} never produces),
-  when it lands under `.git` or `.zuke` (`.zuke/tools` aside), when — given
-  `outputs` — it falls
-  outside the target's declared outputs, and when the path it would be written
-  to passes through, or is, a symlink that already exists on disk.
+  directory entry (which {@link archiveOutputs} never produces), when it lands
+  under `.git` or `.zuke` (`.zuke/tools` aside), when it is an install marker
+  ({@link isInstallMarker}), when it holds a colon (which names an NTFS
+  alternate data stream, so `marker.json::$DATA` would write the marker), when
+  — given `outputs` — it falls outside the target's declared outputs, and when the path it would be
+  written to passes through, or is, a symlink that already exists on disk.
 
-  That last refusal is what makes the confinement real rather than lexical. The
-  archive cannot plant a link, but a workspace can already hold one at a
+  A symlink entry is restored only when its target is relative, stays inside
+  a declared output root that holds the link (with `..` only before the
+  target's first name), and does not resolve into `.git` or `.zuke`; when no
+  other entry shares its name or sits under it; and when the host can create
+  links at all. Links are created after every file is written, so no write can
+  pass through one.
+
+  The on-disk refusal is what makes the confinement real rather than lexical.
+  The archive cannot plant a link that a write follows, but a workspace can already hold one at a
   declared output — `dist -> /tmp/build`, a checked-out `bazel-bin`, a Windows
   junction — and `writeFile` follows it. Such a workspace no longer restores
   from the remote cache and rebuilds instead; the link is left alone, because
@@ -988,7 +1008,10 @@ function signJwtRs256(privateKeyPem: string, claims: Readonly<Record<string, unk
 
 async function signSigV4(request: AwsSignableRequest, credentials: AwsCredentials, region: string, service: string, now: number): Promise<AwsSignature>
   Sign `request` for `service` in `region` at the instant `now` (epoch ms).
-  Pure apart from WebCrypto: the same inputs give the same signature.
+  Pure apart from WebCrypto: the same inputs give the same signature. The
+  payload hash is the SHA-256 of `request.body`, unless the caller set the
+  `x-amz-content-sha256` header to `UNSIGNED-PAYLOAD`: then the body is not
+  hashed and that value is signed, as S3 accepts for a streamed part.
 
 async function syncCiFiles(files: readonly CiFile[], options: CiSyncOptions): Promise<CiSyncResult[]>
   Bring each declared {@link CiFile} on disk in line with its definition. By
@@ -1036,6 +1059,12 @@ function untar(archive: Uint8Array): TarEntry[]
   pseudo-entries accumulate onto the next real member, matching GNU/bsdtar, so a
   mixed archive is read correctly; a pax record wins over a GNU long name, which
   wins over the header's own fields.
+
+  It reads an archive the way GNU tar and node-tar (npm's extractor) do, or
+  refuses it, so what a caller inspects is what a real extractor produces: the
+  archive ends at two zero blocks (or one at the end of the input), and members
+  after a lone zero block throw; a header whose checksum is wrong throws; and a
+  global pax header (`'g'`) that sets `path` or `linkpath` throws.
 
 async function unzip(archive: Uint8Array): Promise<TarEntry[]>
   Read the entries of a `.zip` archive, decompressing `stored` and `deflate`
@@ -1094,6 +1123,15 @@ const DEFAULT_READY_TIMEOUT_MS: 30000
 const DEFAULT_TOOLS_DIR: ".zuke/tools"
   The default directory a {@link Toolchain} (and {@link ToolTasks}) installs into.
 
+const EnvTasks: EnvTasksApi
+  The process environment, on whichever runtime the build runs on.
+
+  ```ts
+  import { EnvTasks } from "@zuke/core";
+
+  const token = EnvTasks.get("GITHUB_TOKEN");
+  ```
+
 const FileTasks: FileTasksApi
   Filesystem task functions for build scripts.
 
@@ -1113,8 +1151,14 @@ const INVALID_TOKEN: McpAuthReject
 const NO_BANNER_ENV: "ZUKE_NO_BANNER"
   The environment variable that turns off a run's opening banner.
 
+const NetTasks: NetTasksApi
+  TCP sockets, on whichever runtime the build runs on.
+
 const PLAIN_ENV: "ZUKE_PLAIN"
   The environment variable that asks for plain output.
+
+const ProcessTasks: ProcessTasksApi
+  Child processes and signals, on whichever runtime the build runs on.
 
 const REDACTED: "[redacted]"
   The placeholder a {@link Redactor} substitutes for each secret value.
@@ -1134,6 +1178,12 @@ const RUN_LEASE_TTL_MS: 60000
   a slow step, a busy host, a paused container — does not look like death, short
   enough that a genuinely dead run is picked up on the next sweep rather than
   hours later.
+
+const RuntimeTasks: RuntimeTasksApi
+  Facts about the running process, on whichever runtime it is.
+
+const StreamTasks: StreamTasksApi
+  Byte streams, on whichever runtime the build runs on.
 
 const ToolTasks: ToolTasksApi
   Provision external CLIs from a build. `ToolTasks.install((s) => …)` fetches a
@@ -1204,15 +1254,21 @@ const defaultRenderer: Renderer
   The built-in renderer: Zuke's ruled headers and summary table.
 
 const defaultStateHost: StateHost
-  The real, `Deno`-backed {@link StateHost}.
+  The real {@link StateHost}, over the file system.
 
 class AlreadyResumedError extends Error
   Raised when a run has already been resumed by another process.
 
-  constructor(readonly runId: string, readonly by: string, readonly at: string)
+  constructor(runId: string, by: string, at: string)
     Build the error from the run id and who is already running it.
   override name: string
     The error name.
+  readonly runId: string
+    The run that could not be resumed.
+  readonly by: string
+    The actor already running it.
+  readonly at: string
+    ISO-8601 time it went `running`.
 
 class AnnounceError extends Error
   Raised when an announcement is run before it is fully configured.
@@ -1644,6 +1700,14 @@ class CiFile
   render(): string
     Render the file's YAML content (the base pipeline; fan-out is resolved at discovery).
 
+class ConnectSettings
+  Where {@link NetTasks.connect} connects.
+
+  hostname_: string
+    The address to connect to; see {@link hostname}.
+  hostname(address: string): this
+    The address to connect to (default `127.0.0.1`, this machine).
+
 class DiscordAnnouncementSettings extends AnnouncementSettings
   Fluent settings for {@link AnnounceTasksApi.discord}. Bot mode
   (`.bot().token(t).channel(c)`) posts through the REST API with a bot token.
@@ -1715,6 +1779,11 @@ class FileSystemBuildRegistry implements BuildRegistry
 class FileSystemCacheStore implements RemoteCacheStore
   A {@link RemoteCacheStore} backed by a shared or mounted directory.
 
+  On POSIX an entry is refused (a warned rebuild) unless the current user owns
+  it and neither its group nor others may write it: anyone who can replace an
+  archive chooses files a later target runs. Windows has no such bits, so the
+  check is skipped there.
+
   constructor(dir: string, options: FileSystemCacheStoreOptions)
     Build the store over a directory.
 
@@ -1726,10 +1795,17 @@ class FileSystemCacheStore implements RemoteCacheStore
 
   readonly maxInflatedBytes?: number
     The most an artifact may decompress to; see {@link RemoteCacheStore.maxInflatedBytes}.
-  get(key: string): Promise<Uint8Array | null>
+  async get(key: string): Promise<Uint8Array | null>
     Fetch the archived outputs stored under `key`, or `null` if there are none.
-  async put(key: string, artifact: Uint8Array): Promise<void>
+  async getStream(key: string): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>
+    The archive stored under `key` as a stream, or `null` if there is none.
+    Refused when another user owns it or it is group- or world-writable.
+  put(key: string, artifact: Uint8Array): Promise<void>
     Store `artifact` (a gzipped tar of a target's outputs) under `key`.
+  async putStream(key: string, artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<void>
+    Store the archive `artifact` streams under `key`. It is written under a
+    temporary name and renamed into place, so a reader on another machine
+    never sees a half-written archive.
 
 class FileSystemStateStore implements StateStore
   A {@link StateStore} that writes one `<id>.json` file per run under a
@@ -1809,10 +1885,16 @@ class ForeignRunError extends Error
   that named one run reports it, because the operator asked about a run that is
   not this build's to touch.
 
-  constructor(readonly runId: string, readonly owner: string, readonly self: string)
+  constructor(runId: string, owner: string, self: string)
     Build the error from the run and the two disagreeing origins.
   override name: string
     The error name.
+  readonly runId: string
+    The run that was refused.
+  readonly owner: string
+    The origin recorded on the run.
+  readonly self: string
+    The origin of the build in this process.
 
 class GitHubActionsCacheStore implements RemoteCacheStore
   A {@link RemoteCacheStore} over the GitHub Actions cache service. A `get`
@@ -1831,8 +1913,17 @@ class GitHubActionsCacheStore implements RemoteCacheStore
     The most an artifact may decompress to; see {@link RemoteCacheStore.maxInflatedBytes}.
   async get(key: string): Promise<Uint8Array | null>
     Fetch the archived outputs stored under `key`, or `null` if there are none.
-  async put(key: string, artifact: Uint8Array): Promise<void>
+  async getStream(key: string): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>
+    The archive stored under `key` as a stream, or `null` if there is none.
+  put(key: string, artifact: Uint8Array): Promise<void>
     Store `artifact` (a gzipped tar of a target's outputs) under `key`.
+  async putStream(key: string, artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<void>
+    Store the archive `artifact` streams under `key`. A stream that fits one
+    part is a single `put`; a larger one goes to the blob in 8 MiB blocks,
+    committed by one block list, so memory stays at a few blocks. An upload
+    that fails part way leaves uncommitted blocks, which the blob service
+    discards, and an entry never finalized, so no half-written archive is
+    ever served.
 
 class GraphError extends Error
   Raised when the build graph is invalid (cycle or unknown dependency).
@@ -1888,7 +1979,9 @@ class HttpCacheStore implements RemoteCacheStore
   cannot write outside the workspace (see {@link restoreOutputs}). An artifact
   larger than {@link HttpCacheStoreOptions.maxArtifactBytes} is refused before
   it is buffered, and {@link restoreOutputs} separately bounds what it
-  decompresses to.
+  decompresses to. Within the declared outputs, though, a store writer
+  chooses what is restored unless `ZUKE_REMOTE_CACHE_SIGNING_KEY` is set
+  ({@link "./cache.ts".OpenCacheOptions.signingKey}).
 
   constructor(options: HttpCacheStoreOptions)
     Build the store from its URL, optional token, size caps, and `fetch` seam.
@@ -1896,8 +1989,19 @@ class HttpCacheStore implements RemoteCacheStore
     The most an artifact may decompress to; see {@link RemoteCacheStore.maxInflatedBytes}.
   async get(key: string): Promise<Uint8Array | null>
     Fetch the archived outputs stored under `key`, or `null` if there are none.
+  async getStream(key: string): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>
+    The archive stored under `key` as a stream, or `null` if there is none.
+    It is bounded as it arrives rather than measured after: a store that
+    answers with an endless body would otherwise exhaust memory or disk
+    before there was anything to reject.
   async put(key: string, artifact: Uint8Array): Promise<void>
     Store `artifact` (a gzipped tar of a target's outputs) under `key`.
+  async putStream(key: string, artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<void>
+    Store the archive `artifact` streams under `key`. For an Azure Blob SAS
+    URL a stream larger than one part is uploaded in 8 MiB blocks, so memory
+    stays at a few blocks; uncommitted blocks of a failed upload are discarded
+    by the service. Any other server may refuse a body of unknown length, so
+    the archive is buffered and sent with {@link HttpCacheStore.put}.
 
 class HttpError extends Error
   Raised when an HTTP request returns a non-2xx status. The URL appears in the
@@ -1956,16 +2060,31 @@ class InsecureBackendUrlError extends Error
   readonly setting: string
     The environment variable (or setting) carrying the plaintext URL.
 
+class ListenSettings
+  Where {@link NetTasks.listen} listens.
+
+  hostname_: string
+    The address to listen on; see {@link hostname}.
+  port_: number
+    The port to listen on; see {@link port}.
+  hostname(address: string): this
+    The address to listen on (default `127.0.0.1`, reachable only from this
+    machine). `0.0.0.0` accepts connections from anywhere the network allows.
+  port(number: number): this
+    The port to listen on (default `0`, which lets the system choose).
+
 class LockConflictError extends Error
   Raised when a target's lock is already held by another run. Its `message` is
   the rendered guidance (from the target's `onConflict`, else a default), so it
   surfaces verbatim in the CLI failure footer and the run record; `holder`
   carries the structured identity for programmatic surfaces (e.g. MCP).
 
-  constructor(readonly holder: LockHolder, guidance: string)
+  constructor(holder: LockHolder, guidance: string)
     Build the error from the current holder and the rendered guidance.
   override name: string
     The error name.
+  readonly holder: LockHolder
+    Who currently holds the contended lock.
 
 class LockSettings
   Fluent configuration for {@link TargetBuilder.lock}, in the settings-lambda
@@ -2017,6 +2136,9 @@ class LockSettings
     Render the guidance shown to a run that loses the lock. Receives the
     current {@link "./state/lock.ts".LockHolder}; the returned string becomes
     the failure message. Defaults to a generic "held by … then retry" line.
+    Used while the holder's run is live: once that run has been settled
+    (cancelled, say) and its process is only stopping, the message says so
+    instead, since advice to stop the run would no longer apply.
   holdForRun(): this
     Hold the lock for the rest of the run, not just while this target's
     body runs: it is released when the run settles — succeeded, failed or
@@ -2144,6 +2266,57 @@ class ParameterError extends Error
   override name: string
     The error name.
 
+class ProcessSettings
+  How a child process is started, for `ProcessTasks.spawn` and
+  `ProcessTasks.run`:
+
+  ```ts
+  const output = await ProcessTasks.run("git", (s) =>
+    s.args("rev-parse", "HEAD").cwd(repo).stdout("piped"));
+  ```
+
+  With nothing set, the child gets no arguments, the parent's working
+  directory and environment, and inherits all three standard streams.
+
+  args_: string[]
+    The arguments; see {@link args}.
+  cwd_: string | undefined
+    The working directory; see {@link cwd}.
+  env_: Record<string, string>
+    Variables added to the environment; see {@link env}.
+  clearEnv_: boolean
+    Whether to start from an empty environment; see {@link clearEnv}.
+  stdin_: ProcessStdio
+    How stdin is connected; see {@link stdin}.
+  stdout_: ProcessStdio
+    How stdout is connected; see {@link stdout}.
+  stderr_: ProcessStdio
+    How stderr is connected; see {@link stderr}.
+  signal_: AbortSignal | undefined
+    What terminates the child when aborted; see {@link signal}.
+  args(...values: string[]): this
+    Arguments, one per value: nothing re-splits or re-quotes them.
+    Accumulates across calls.
+  cwd(path: string): this
+    The working directory (default: the parent's).
+  env(name: string, value: string): this
+    Set `name` to `value` in the child's environment, on top of what it
+    inherits. Accumulates across calls.
+  clearEnv(): this
+    Start from an empty environment, so the variables set with {@link env}
+    are all the child sees. On Windows under Node the variables the system
+    needs are still passed on.
+  stdin(how: ProcessStdio): this
+    How the child's stdin is connected (default `inherit`).
+  stdout(how: ProcessStdio): this
+    How the child's stdout is connected (default `inherit`); `piped` to read
+    or collect it.
+  stderr(how: ProcessStdio): this
+    How the child's stderr is connected (default `inherit`); `piped` to read
+    or collect it.
+  signal(abort: AbortSignal): this
+    Terminate the child when `abort` is aborted.
+
 class ProtectedResourceError extends Error
   Raised when a protected-resource declaration cannot produce a valid document.
 
@@ -2222,10 +2395,14 @@ class RunNotSuspendedError extends Error
   reading `succeeded` has discovered a success, not a fault. Counting it would
   put a false alarm in the exit code a cron watches.
 
-  constructor(readonly runId: string, readonly status: RunStatus)
+  constructor(runId: string, status: RunStatus)
     Build the error from the run id and the status found instead.
   override name: string
     The error name.
+  readonly runId: string
+    The run that could not be resumed.
+  readonly status: RunStatus
+    The status it was in instead of `suspended`.
 
 class S3CacheStore implements RemoteCacheStore
   A {@link RemoteCacheStore} over an S3-compatible bucket: the HTTP store's
@@ -2235,7 +2412,10 @@ class S3CacheStore implements RemoteCacheStore
   A miss is a `404`, which S3 answers only to a caller allowed `s3:ListBucket`
   on the bucket; without it a missing key is a `403`, reported as a lookup
   failure (and a rebuild) rather than a miss. Grant `s3:GetObject`,
-  `s3:PutObject` and `s3:ListBucket`. Entries are never evicted by the store:
+  `s3:PutObject` and `s3:ListBucket`; a streamed upload larger than one part
+  is a multipart upload, aborted on failure, which needs `s3:AbortMultipartUpload`
+  to clean up (add a lifecycle rule aborting incomplete multipart uploads as
+  a backstop). Entries are never evicted by the store:
   put a lifecycle rule on the prefix.
 
   constructor(options: S3CacheStoreOptions)
@@ -2244,8 +2424,15 @@ class S3CacheStore implements RemoteCacheStore
     The most an artifact may decompress to; see {@link RemoteCacheStore.maxInflatedBytes}.
   get(key: string): Promise<Uint8Array | null>
     Fetch the archived outputs stored under `key`, or `null` if there are none.
+  getStream(key: string): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>
+    The archive stored under `key` as a stream, or `null` if there is none.
   put(key: string, artifact: Uint8Array): Promise<void>
     Store `artifact` (a gzipped tar of a target's outputs) under `key`.
+  putStream(key: string, artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<void>
+    Store the archive `artifact` streams under `key`. A stream that fits one
+    8 MiB part is a single `PUT`; a larger one is a multipart upload, each
+    part signed `UNSIGNED-PAYLOAD`, so memory stays at a few parts. If any
+    request fails, the upload is aborted, so no parts are left to be billed.
 
 class SecretError extends Error
   Raised when a {@link SecretSource} cannot produce a value.
@@ -2319,10 +2506,12 @@ class SlackApiError extends Error
   failure (`{ ok: false }`), carrying Slack's machine-readable error code (e.g.
   `channel_not_found`, `not_in_channel`, `invalid_auth`).
 
-  constructor(readonly error: string)
+  constructor(error: string)
     Build the error from Slack's machine-readable error code.
   override name: string
     The error name.
+  readonly error: string
+    Slack's `error` code from the `chat.postMessage` response.
 
 class TargetBuilder
   The fluent builder returned by {@link target}. All configuration methods are
@@ -2771,6 +2960,36 @@ class TeamsAnnouncementSettings extends AnnouncementSettings
   override protected sendBot(): Promise<void>
     Post the announcement through Microsoft Graph in bot mode.
 
+class TempDirectorySettings
+  How `FileTasks.makeTempDirectory` names the directory:
+
+  ```ts
+  const dir = await FileTasks.makeTempDirectory((s) => s.prefix("zuke-pack-"));
+  ```
+
+  prefix_: string | undefined
+    How the directory's name starts; see {@link prefix}.
+  dir_: string | undefined
+    Where the directory goes; see {@link dir}.
+  prefix(start: string): this
+    How the directory's name starts (default `zuke-`).
+  dir(parent: string): this
+    The directory to make it in (default the system's temporary directory),
+    for scratch space a tool must find under a project, such as a formatter
+    that reads the project's configuration.
+
+class TempFileSettings
+  How `FileTasks.makeTempFile` names its file.
+
+  prefix_: string | undefined
+    How the file's name starts; see {@link prefix}.
+  suffix_: string | undefined
+    How the file's name ends; see {@link suffix}.
+  prefix(start: string): this
+    How the file's name starts (default `zuke-`).
+  suffix(end: string): this
+    How the file's name ends, such as an extension (default none).
+
 class ToolInstallSettings
   Fluent settings for installing a release tool. Configure it in a
   settings-lambda (`(s) => s.name(...).url(...)`), the same shape as Zuke's tool
@@ -2909,6 +3128,34 @@ class WaitSettings
     compensation target (a thunk, so it can reference a target declared below
     this one), or the string `"fail"` / `"cancel-run"`. Defaults to `"fail"`.
 
+class WriteSettings
+  How a file is written, for `FileTasks.writeText`, `FileTasks.writeBytes`
+  and `StreamTasks.toFile`:
+
+  ```ts
+  await FileTasks.writeText("key.pem", pem, (s) => s.mode(0o600).createNew());
+  ```
+
+  With nothing set, the file is created or replaced with the system's default
+  permissions.
+
+  mode_: number | undefined
+    The permission bits to give the file; see {@link mode}.
+  createNew_: boolean
+    Whether to refuse a path already taken; see {@link createNew}.
+  append_: boolean
+    Whether to add to the end of the file; see {@link append}.
+  mode(bits: number): this
+    The file's permission bits, such as `0o600`, applied to a file that
+    already exists too. Windows has none and ignores it.
+  createNew(): this
+    Fail with an `AlreadyExists` when anything is at the path, instead of
+    replacing it. The check and the create are one step, so of several
+    writers racing for a path exactly one succeeds.
+  append(): this
+    Add to the end of the file instead of replacing what it holds, creating
+    it when it is missing, as a step's `$GITHUB_OUTPUT` is written.
+
 interface AbsolutePath
   An immutable, absolute filesystem path with a fluent API.
 
@@ -2918,6 +3165,8 @@ interface AbsolutePath
   yields the path string, so an `AbsolutePath` can be interpolated into the
   `$` shell helper and passed straight to tool `args()`.
 
+  (...segments: string[]): AbsolutePath
+    Append path segments, returning a new path (the callable form of {@link join}).
   readonly path: string
     The normalised path string (forward slashes, `.`/`..` resolved).
   readonly name: string
@@ -3219,6 +3468,32 @@ interface CancelResult
     Names of compensation targets whose bodies ran.
   failures: CompensationFailure[]
     Compensations that threw (recorded, non-fatal).
+  ownerStopping: boolean
+    Another process is still executing the run. It notices the settlement
+    within its status poll, stops the bodies it is running (their own
+    cleanup, such as a `catch` that rolls back, runs there), and then
+    releases the locks the run holds. Until it has, a target that needs
+    those locks is refused.
+
+interface ChildProcess
+  A started child process: what the shell reads, writes and waits on. A
+  stream is there to use only when its {@link ProcessStdio} was `piped`;
+  reading one that was not throws.
+
+  readonly pid: number
+    The operating-system process id; `-1` for a child that never started.
+  readonly status: Promise<CommandStatus>
+    Resolves when the process exits. Rejects if it could not be started.
+  readonly stdin: WritableStream<Uint8Array>
+    The child's input.
+  readonly stdout: ReadableStream<Uint8Array>
+    The child's output.
+  readonly stderr: ReadableStream<Uint8Array>
+    The child's error output.
+  kill(signal?: Signal): void
+    Deliver a signal to the process, and to everything it started when it was
+    started as a {@link ProcessOptions.tree}. Throws if the process has
+    already exited.
 
 interface CiActionRef
   A pinned action reference, and the version its commit corresponds to.
@@ -3258,6 +3533,10 @@ interface CiBootstrap
   denoVersion?: string
     Install this Deno version, for a job that runs `deno` directly rather than
     through the `./zuke` launcher (which bootstraps its own).
+  nodeVersion?: string
+    Install this Node version, for a build whose `zuke.json` says
+    `"runtime": "node"` and a job that runs `node` or `npm` directly rather
+    than through the `./zuke` launcher (which bootstraps its own).
   actionsCache?: boolean
     Expose the GitHub Actions cache to the build, so `envCacheStore` shares
     target outputs through it with no further configuration. The runner hands
@@ -3640,6 +3919,18 @@ interface CiTriggers
     filter — GitHub's default is `opened`, `synchronize`, `reopened`. Add
     `edited` when a gate reads the pull request's own description, since editing
     it changes what a check should see without pushing a commit. GitHub only.
+  pullRequestTarget?: string[]
+    Base branches whose pull requests trigger the pipeline through
+    `pull_request_target`: the run uses the base branch's workflow and
+    checkout, never the pull request's, and holds the repository's secrets —
+    for a fork's pull request too. A job behind it must never execute the pull
+    request's code; read it as data, and gate the job on the head repository
+    when it must not run for forks. An empty array means every branch; omit
+    the field to disable the trigger. GitHub only.
+  pullRequestTargetTypes?: string[]
+    Which pull-request activity types fire the {@link pullRequestTarget}
+    trigger — GitHub's default is `opened`, `synchronize`, `reopened`. GitHub
+    only.
   manual?: boolean
     Allow manual runs (workflow dispatch / web).
   issueComment?: string[]
@@ -3784,6 +4075,18 @@ interface DescribeCliOptions
   omitSecrets?: boolean
     Drop `.secret()` parameters from the surface (used for registry descriptors).
 
+interface DirectoryEntry
+  One entry of a directory, as {@link FileTasksApi.readDirectory} lists it.
+
+  name: string
+    Its name, without the directory's path.
+  isFile: boolean
+    Whether it is a regular file; a link to one is not.
+  isDirectory: boolean
+    Whether it is a directory; a link to one is not.
+  isSymlink: boolean
+    Whether it is a symbolic link, whatever it points at.
+
 interface EffectContext extends TargetContext
   The context an effect body receives: the target's own context, plus which
   effect this is and whether it has been driven before.
@@ -3816,6 +4119,19 @@ interface EffectState
     The failure message when `status` is `failed`.
   attempts: number
     How many times the body has been driven. Above one means it was re-driven.
+
+interface EnvTasksApi
+  The shape of {@link EnvTasks}.
+
+  get(name: string): string | undefined
+    The value of the environment variable `name`, or `undefined` when it is
+    not set. A runtime that denies reading the environment, as Deno can, reads
+    as unset rather than throwing.
+  set(name: string, value: string): void
+    Set the environment variable `name` to `value` for this process and the
+    processes it starts from now on.
+  delete(name: string): void
+    Remove the environment variable `name`; a no-op when it is not set.
 
 interface ExecuteOptions
   Options for {@link execute}.
@@ -3861,7 +4177,7 @@ interface ExecuteOptions
     environment, then its declared default before any target runs.
   readEnv?: (name: string) => string | undefined
     Reads an environment variable as a parameter fallback. Defaults to
-    `Deno.env.get` (returning `undefined` when env access is unavailable);
+    the process environment (returning `undefined` when env access is unavailable);
     overridable so parameter resolution can be tested hermetically.
   prompt?: (flag: string, description: string | undefined) => string | undefined
     Prompt for a missing required parameter, returning the entered value (or
@@ -3928,6 +4244,12 @@ interface ExecuteOptions
     `running`; carries the existing record, its store version, and the targets
     already succeeded (which are not re-run). Not for direct use — call
     `resumeRun`.
+  statusPollMs?: number
+    How often a run with durable state re-reads its own record, in
+    milliseconds, to notice that another process cancelled or settled it.
+    Defaults to five seconds. A body that writes nothing for minutes still
+    stops within this interval of a `zuke cancel` elsewhere: the run's signal
+    aborts, which ends its `$` commands. Must be a positive whole number.
 
 interface ExtractOptions
   Options common to {@link extractTarGzip}, {@link extractTarXz} and {@link extractZip}.
@@ -3966,6 +4288,9 @@ interface FileSystemCacheStoreOptions
   maxInflatedBytes?: number
     The most a fetched artifact may decompress to, in bytes — see
     {@link RemoteCacheStore.maxInflatedBytes}. Defaults to 2 GiB.
+  uid?: () => number | null
+    The current user's id, or `null` where the platform has none (Windows).
+    Defaults to the user the process runs as; overridable for tests.
 
 interface FileTasksApi
   The shape of {@link FileTasks}.
@@ -4017,10 +4342,39 @@ interface FileTasksApi
     `Deno.readLink` gives.
   readText(path: PathLike): Promise<string>
     Read the UTF-8 text content of the file at `path`.
-  writeText(path: PathLike, content: string): Promise<void>
+  writeText(path: PathLike, content: string, configure?: Configure<WriteSettings>): Promise<void>
     Write `content` to the file at `path`, creating or truncating it.
   readJson(path: PathLike): Promise<T>
     Read and parse the JSON file at `path`.
+  readBytes(path: PathLike): Promise<Uint8Array>
+    Read the file at `path` as bytes.
+  writeBytes(path: PathLike, data: Uint8Array, configure?: Configure<WriteSettings>): Promise<void>
+    Write `data` to the file at `path`, replacing it unless `createNew`.
+  stat(path: PathLike): Promise<PathInfo>
+    What `path` resolves to, following a final link.
+  statSync(path: PathLike): PathInfo
+    {@link FileTasksApi.stat}, without waiting.
+  lstat(path: PathLike): Promise<PathInfo>
+    What is at `path` itself: a final link is described, not followed.
+  realPath(path: PathLike): Promise<string>
+    `path` with every link in it resolved, as an absolute path.
+  readDirectory(path: PathLike): Promise<DirectoryEntry[]>
+    The entries of the directory at `path`, in no particular order.
+  makeTempDirectory(configure?: Configure<TempDirectorySettings>): Promise<string>
+    Create a directory of its own under the system's temporary directory, or
+    the directory `dir` names, and return its path. Removing it is the
+    caller's job.
+  makeTempFile(configure?: Configure<TempFileSettings>): Promise<string>
+    Create an empty file of its own under the system's temporary directory
+    and return its path. Removing it is the caller's job.
+  chmod(path: PathLike, mode: number): Promise<void>
+    Set the permission bits of `path`. Not for Windows, which has none.
+  isNotFound(error: unknown): error is Error
+    Whether `error` means the path was not there, on any runtime: the check
+    a caller makes before treating a missing file as empty.
+  isAlreadyExists(error: unknown): error is Error
+    Whether `error` means something was already at the path, on any runtime:
+    the check a caller makes when a create that must be new loses a race.
 
 interface ForEachItem
   One materialised fan-out item: a unique label plus its pipeline stages.
@@ -4094,7 +4448,7 @@ interface GlobOptions
   Options for {@link glob}.
 
   cwd?: string
-    Directory to resolve the pattern against (default: `Deno.cwd()`). Ignored
+    Directory to resolve the pattern against (default: the working directory). Ignored
     for an absolute pattern, which names its own root.
 
 interface HeldLease
@@ -4410,6 +4764,76 @@ interface McpRequestContext
     Its body is deliberately empty: the body belongs to the transport, which
     reads it once to parse the JSON-RPC message, and a credential never lives
     there. Everything else — method, URL, headers — is the real request's.
+  readonly signal?: AbortSignal
+    Aborts when the caller is gone: the stdio input ended, the HTTP server is
+    shutting down, or the HTTP client went away where the runtime reports it.
+    A long call, such as `wait_run`, stops waiting when it aborts.
+
+interface NetConnection
+  One TCP connection, accepted or opened.
+
+  readonly readable: ReadableStream<Uint8Array>
+    What the other side sends. It ends when the other side closes its half,
+    and errors when the connection is reset.
+  write(bytes: Uint8Array): Promise<void>
+    Send `bytes`, resolving once they are handed to the operating system.
+  closeWrite(): Promise<void>
+    Close this side's half: the other side reads an end, and may still send.
+  close(): void
+    Close the connection in both directions, at once.
+
+interface NetListener
+  A TCP port being listened on.
+
+  readonly port: number
+    The port, which the system chose when `0` was asked for.
+  accept(): Promise<NetConnection>
+    The next connection, as it arrives.
+
+    @throws
+        once the listener is closed.
+
+  close(): void
+    Stop listening. Connections already accepted stay open.
+
+interface NetServer
+  An HTTP server {@link NetTasks.serve} started.
+
+  readonly port: number
+    The port, which the system chose when `0` was asked for.
+  close(): Promise<void>
+    Stop serving, resolving once the server has closed.
+
+interface NetTasksApi
+  The shape of {@link NetTasks}.
+
+  listen(configure?: Configure<ListenSettings>): Promise<NetListener>
+    Listen as `configure` says: on loopback, on a port the system chooses,
+    unless set otherwise. Every accepted connection sends a
+    short message at once rather than holding it for more.
+
+    ```ts
+    const listener = await NetTasks.listen((s) => s.port(8080));
+    ```
+  connect(port: number, configure?: Configure<ConnectSettings>): Promise<NetConnection>
+    Connect to `port`, on loopback unless `configure` names another host.
+
+    ```ts
+    const connection = await NetTasks.connect(8080);
+    ```
+
+    @throws
+        when nothing accepts the connection.
+
+  serve(handler: FetchHandler, configure?: Configure<ListenSettings>): Promise<NetServer>
+    Answer HTTP requests with `handler`, listening where `configure` says, as
+    {@link listen} does, until the server is closed.
+
+    ```ts
+    const server = await NetTasks.serve(() => new Response("ok"));
+    await fetch(`http://127.0.0.1:${server.port}/`);
+    await server.close();
+    ```
 
 interface NpmToolSpec
   A specification of an npm-registry package to provision as a tool.
@@ -4432,6 +4856,14 @@ interface OpenCacheOptions
     declare {@link TargetBuilder.outputs}.
   warn?: (message: string) => void
     Report a non-fatal remote-cache error (a get/put failure never fails the build).
+  signingKey?: string
+    A secret that authenticates the remote store's artifacts — the executor
+    passes `ZUKE_REMOTE_CACHE_SIGNING_KEY`. With it, each upload is stored
+    with an HMAC-SHA256 trailer under a key of its own (`<key>.signed`), and
+    an artifact whose MAC is missing or wrong is refused and rebuilt, so
+    writing to the store no longer chooses what a restore writes. Without it,
+    anything under the plain key is restored, and signed artifacts are never
+    read.
 
 interface OutputHost
   Filesystem effects used to archive and restore a target's outputs.
@@ -4453,6 +4885,19 @@ interface OutputHost
   writeFile(path: string, bytes: Uint8Array, mode?: number): Promise<void>
     Write a file, creating parent directories as needed, with the permission
     bits `mode` where the platform has them.
+  readLink?(path: string): Promise<string>
+    The raw target of the symlink at `path`. A host without it archives every
+    link as a copy of what it points at, as older Zuke releases did.
+  symlink?(target: string, path: string, type: "file" | "dir"): Promise<void>
+    Create a symlink at `path` pointing at `target`, creating parent
+    directories as needed. `type` is what Windows needs to know and POSIX
+    ignores. A host without it refuses an archive that carries a link, so the
+    target rebuilds.
+  realPath?(path: string): Promise<string>
+    The canonical path of `path`, every symlink resolved. Lets the archive walk
+    notice a directory link that loops back to a directory it is already
+    inside; a host without it cannot, and such a loop recurses until the OS
+    refuses the path.
 
 interface OutputMode
   What {@link resolveOutputMode} decides.
@@ -4477,7 +4922,24 @@ interface OutputModeOptions
   readEnv?: (name: string) => string | undefined
     Reads an environment variable; defaults to the process environment.
   isTerminal?: () => boolean
-    Whether stdout is an interactive terminal; defaults to asking Deno.
+    Whether stdout is an interactive terminal; defaults to asking the system.
+
+interface PathInfo
+  What is at a path, as {@link FileTasksApi.stat} and its kin report it.
+
+  isFile: boolean
+    Whether it is a regular file.
+  isDirectory: boolean
+    Whether it is a directory.
+  isSymlink: boolean
+    Whether it is a symbolic link; only ever true from `lstat`.
+  size: number
+    Its size in bytes.
+  mode: number | null
+    Its permission and type bits, or `null` on Windows, whose files have no
+    POSIX permissions to report.
+  uid: number | null
+    The id of the user who owns it, or `null` on Windows, which has none.
 
 interface Platform extends InstallPlatform
   A platform with helpers to name it the way a tool's downloads do. `osLabel`
@@ -4529,6 +4991,38 @@ interface Plugin
     run (`zuke cancel`), this process observes it through `cancelling` and stops
     — the canceller's process owns the final `cancelled` — so treat `cancelling`
     as run-ended for the owning process.
+
+interface ProcessOutput extends CommandStatus
+  How a process run to its end finished, and what it wrote to its pipes.
+
+  stdout: Uint8Array
+    What it wrote to stdout; empty unless stdout was `piped`.
+  stderr: Uint8Array
+    What it wrote to stderr; empty unless stderr was `piped`.
+
+interface ProcessTasksApi
+  The shape of {@link ProcessTasks}.
+
+  spawn(command: string, configure?: Configure<ProcessSettings>): ChildProcess
+    Start `command` and return the running child.
+
+    @throws
+        when the command cannot be started and the runtime knows at once.
+        Where it learns later, the child's `status` rejects.
+
+  run(command: string, configure?: Configure<ProcessSettings>): Promise<ProcessOutput>
+    Run `command` to its end, collecting what it writes to the streams that
+    are `piped`.
+
+    @throws
+        when the command cannot be started.
+
+  addSignalListener(signal: Signal, handler: () => void): void
+    Call `handler` each time this process receives `signal`. On Windows only
+    `SIGINT` and `SIGBREAK` arrive, and Deno refuses a listener for any other
+    there, so a portable caller listens for those two on Windows.
+  removeSignalListener(signal: Signal, handler: () => void): void
+    Stop calling `handler` for `signal`.
 
 interface Remediation
   A recovery step plugged into a target with {@link TargetBuilder.recoverWith}.
@@ -4590,12 +5084,22 @@ interface RemoteCacheStore
   readonly maxInflatedBytes?: number
     The most an artifact from this store may decompress to, in bytes, before
     {@link restoreOutputs} refuses it. Defaults to 2 GiB; raise it for a target
-    whose outputs are genuinely larger, such as a whole SDK. The restore holds
-    the inflated archive in memory, so the bound is also its memory ceiling.
+    whose outputs are genuinely larger, such as a whole SDK. The restore streams
+    the inflated archive rather than holding it, so raising the bound does not
+    raise its memory use.
   get(key: string): Promise<Uint8Array | null>
     Fetch the archived outputs stored under `key`, or `null` if there are none.
   put(key: string, artifact: Uint8Array): Promise<void>
     Store `artifact` (a gzipped tar of a target's outputs) under `key`.
+  getStream?(key: string): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null>
+    {@link RemoteCacheStore.get} as a stream, or `null` if there is nothing
+    under `key`: the executor writes it straight to a temporary file and
+    restores from there, so a large artifact is never held in memory. A store
+    without it is read with `get`.
+  putStream?(key: string, artifact: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<void>
+    {@link RemoteCacheStore.put} from a stream, so the archive is written as
+    it is compressed rather than buffered first. A store without it is given
+    the whole artifact through `put`.
 
 interface RemoveOptions
   Options for {@link FileTasksApi.remove}.
@@ -4799,7 +5303,7 @@ interface RunOptions
   Options for {@link run}.
 
   args?: string[]
-    Command-line arguments. Defaults to `Deno.args`.
+    Command-line arguments. Defaults to the arguments the process was started with.
   plugins?: Plugin[]
     Lifecycle observers to run alongside the build's own hooks.
   renderer?: Renderer
@@ -5010,6 +5514,63 @@ interface RunningService
   stop(): Promise<void>
     Stop the service; never rejects (failures are the registry's concern).
 
+interface RuntimeFacts
+  What is known about the runtime the process is running on.
+
+  name: "deno" | "node"
+    The runtime's name, as a person would type it.
+  version: string
+    Its version, e.g. `2.8.3`.
+  typescript: string | undefined
+    The TypeScript version it bundles, where it says.
+  standalone: boolean
+    Whether the process is a compiled binary with the runtime inside it,
+    and not the runtime started on a script.
+
+interface RuntimeTasksApi
+  The shape of {@link RuntimeTasks}.
+
+  facts(): RuntimeFacts
+    Which runtime this is, its version, and whether it is a compiled binary.
+  os(): HostOs
+    The operating system, by the names Deno uses: `windows`, `darwin`, …
+  execPath(): string
+    The path of the executable running this process.
+  mainModule(): string
+    The URL of the module the process was started on.
+  args(): string[]
+    The arguments the process was started with, after the module.
+  userId(): number | null
+    The id of the user this process runs as, or `null` on Windows.
+  arch(): string
+    The CPU architecture: `x86_64` or `aarch64`, by the names Deno uses, on
+    every runtime. Any other CPU is named as the runtime's `process.arch`
+    reports it.
+  cwd(): string
+    The process's current working directory.
+  chdir(path: PathLike): void
+    Make `path` the process's working directory.
+  isTerminal(stream: StandardStream): boolean
+    Whether `stream` is connected to a terminal.
+  confirm(question: string): boolean
+    Ask `question` with a ` [y/N]` hint and return whether the answer was `y`
+    or `yes` (any case). Anything else, and the end of input, is `false`. When
+    stdin is not a terminal nothing is asked and the answer is `false`, on
+    every runtime, so piped input is never taken as consent. The question is
+    shown as given.
+  prompt(message: string): string | null
+    Show `message` and return the line typed in answer, without its line
+    break; `null` when stdin ends first. When stdin is not a terminal nothing
+    is shown or read and the answer is `null`, on every runtime, so a piped or
+    closed stdin never blocks and is never taken as an answer. Works on Node,
+    which has no global `prompt`, as well as Deno. The message is shown as
+    given.
+  exit(code: number): never
+    End the process with exit `code`.
+
+    @throws {RangeError}
+        when `code` is not an integer.
+
 interface S3CacheStoreOptions
   Configuration for an {@link S3CacheStore}.
 
@@ -5131,6 +5692,19 @@ interface StateStore
     not having one. A caller that needs the listing rather than an empty result
     should go through {@link listStoreLocks}, which fails with a message naming
     the backend instead of pretending the store holds nothing.
+
+interface StreamTasksApi
+  The shape of {@link StreamTasks}.
+
+  toFile(path: PathLike, data: ReadableStream<Uint8Array>, configure?: Configure<WriteSettings>): Promise<void>
+    Write everything `data` carries to the file at `path`, as `configure`
+    says: replacing it unless `createNew`, in which case nothing is read from
+    a stream whose path is taken. A stream that fails leaves the file with
+    what had arrived, and the failure is thrown.
+
+    ```ts
+    await StreamTasks.toFile("app.zip", response.body, (s) => s.createNew());
+    ```
 
 interface SummaryEntry
   One rendered `key: value` note on a target's summary row.
@@ -5551,11 +6125,14 @@ type Architecture = "x86_64" | "aarch64"
 type ArchiveFormat = "tar.gz" | "tar.xz" | "zip"
   A packed download format, unpacked after the checksum is verified.
 
-type BuildLocation = { kind: "module"; module: string; cwd: string; repo?: string; } | { kind: "command"; command: string[]; cwd: string; repo?: string; }
+type BuildLocation = { kind: "module"; module: string; runtime?: BuildRuntime; cwd: string; repo?: string; } | { kind: "command"; command: string[]; cwd: string; repo?: string; }
   Where a registered build lives, so a runner can launch it. Two forms: a
-  `module` (the entry file `deno run` executes — the form `zuke register`
+  `module` (the entry file its runtime executes — the form `zuke register`
   writes) or an explicit `command` (a launch argv, for a build fronted by a
   wrapper script). Both carry the working directory and, in CI, the repository.
+
+type BuildRuntime = "deno" | "node"
+  The runtimes a registered {@link BuildLocation} module can launch on.
 
 type ChallengeError = "invalid_token" | "insufficient_scope"
   How a bearer challenge names the failure, when there is one to name.
@@ -5631,6 +6208,9 @@ type EffectStatus = "pending" | "done" | "failed"
   body may or may not have run. A process that dies mid-effect leaves exactly
   that, which is what tells a later resume to drive it again.
 
+type FetchHandler = (request: Request) => Response | Promise<Response>
+  A handler that answers a web request with a web response.
+
 type ForEachFactory<Item> = (item: Item, index: number) => Record<string, TargetBuilder>
   Builds one item's ordered pipeline of sub-targets for {@link TargetBuilder.forEach}.
   The returned record's keys are stage names and its values are targets; each
@@ -5643,6 +6223,11 @@ type ForceDenial = "unknown_run" | "run_terminal" | "unknown_target" | "already_
 
 type ForcedOutcome = "skipped" | "succeeded"
   What an operator may force a target to, without running it.
+
+type HostOs = "darwin" | "linux" | "android" | "windows" | "freebsd" | "netbsd" | "aix" | "solaris" | "illumos"
+  The host operating system by its raw name, before {@link operatingSystem}
+  normalises it: the names the Rust target triples use, which are the ones
+  Zuke has always passed around.
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue; }
   A JSON-serialisable value — the only thing that may be persisted in a
@@ -5686,7 +6271,7 @@ type OnTimeout = () => TargetBuilder | "fail" | "cancel-run"
   What a timed-out wait does — resolved from {@link WaitSettings.onTimeout}.
 
 type OperatingSystem = "linux" | "macos" | "windows"
-  The operating systems Zuke recognises — Deno's raw `Deno.build.os` values
+  The operating systems Zuke recognises — the raw {@link HostOs} names
   normalised to a friendly set (notably `darwin` → `macos`). Used across the
   ecosystem so builds branch on `"macos"` rather than the surprising `"darwin"`.
 
@@ -5708,6 +6293,9 @@ type PathLike = string | AbsolutePath
   {@link AbsolutePath}. Anywhere a tool wrapper or build helper takes a path,
   it accepts a `PathLike` and coerces it to a string.
 
+type ProcessStdio = "inherit" | "piped" | "null"
+  How one of a child's standard streams is connected.
+
 type PutBuildResult = { ok: true; version: string; } | { ok: false; conflict: true; }
   The result of a {@link BuildRegistry.register} compare-and-swap write.
 
@@ -5721,6 +6309,9 @@ type RunStatus = "running" | "suspended" | "cancelling" | "succeeded" | "failed"
   The lifecycle status of a whole run. `cancelling` is the transient state a
   cancellation moves through — the run has been asked to stop and its
   compensations are running — before it settles as `cancelled`.
+
+type StandardStream = "stdin" | "stdout" | "stderr"
+  A standard stream of the process, for {@link RuntimeTasksApi.isTerminal}.
 
 type SummaryPairs = Readonly<Record<string, SummaryValue>>
   The notes a target reports, keyed by their label — `{ Passed: 837, Failed: 0 }`.
@@ -5755,7 +6346,7 @@ type TargetStatus = "passed" | "failed" | "skipped" | "cached" | "waiting"
 type WaitDisposition = "fail" | "cancel-run" | { target: string; }
   What a timed-out wait does: fail, cancel the run, or run a compensation target.
 
-Ergonomic process execution built on `Deno.Command`, exposed as the `$`
+Ergonomic process execution, exposed as the `$`
 tagged template.
 
 ```ts
@@ -5886,6 +6477,33 @@ class Command implements PromiseLike<CommandOutput>
     Only affects the run paths. A {@link Command.spawn}ed long-running process
     keeps its inherited stdin, since a service that reads from the terminal is a
     different thing from a one-shot that takes a secret.
+  stdoutToFile(path: PathLike, configure: Configure<WriteSettings>): this
+    Write the process's stdout to the file at `path`, as the shell's `cmd > path` does: byte for byte, as it arrives, neither echoed to the terminal
+    nor captured, so {@link CommandOutput.stdout} is empty and a binary or
+    multi-gigabyte output is written whole. stderr streams and is captured as
+    usual. `configure` takes the {@link WriteSettings} `FileTasks.writeText`
+    takes: `(s) => s.append()` adds to the file, as `>>` does.
+
+    The file is opened before the process starts, so a path that cannot be
+    written fails the command without running it; once open, it is replaced
+    (or added to) even if the process then fails, as the shell's redirect is.
+    A relative `path` resolves against the build's working directory, not
+    {@link cwd}. A dry run writes nothing.
+
+    Whatever reads stdout sees none: `.text()` is empty, and a tool wrapper
+    that parses its output or registers the secrets it prints for redaction
+    gets nothing to work on. So send a credential-printing command's output
+    to a file only when nothing will print that file.
+
+    @throws {StdoutFileError}
+        When the file cannot be opened.
+
+        Only affects the run paths, as {@link stdin} does.
+
+        ```ts
+        await $`marked-man man/marked.1.md`.stdoutToFile("man/marked.1");
+        ```
+
   maxCapturedBytes(bytes: number): this
     Cap how much of each captured stream is kept in memory, in bytes
     (default 8 MiB). Capture keeps the newest bytes: once the cap is reached the
@@ -5903,7 +6521,8 @@ class Command implements PromiseLike<CommandOutput>
     run signal for this command. Composes with {@link killAfter}: either the
     timeout or the abort kills the process, whichever fires first.
   get commandLine(): string
-    The command line, for diagnostics — argv joined by spaces, with the resolved
+    The command line, for diagnostics — argv joined by spaces, then the
+    {@link stdoutToFile} redirect as the shell writes it, with the resolved
     value of every `secret` parameter of the enclosing run masked. This is the
     only rendered form of the command (the echo under `--dry-run`, a
     {@link CommandError} message), so a secret passed as an argv token cannot
@@ -5922,44 +6541,78 @@ class Command implements PromiseLike<CommandOutput>
     exit, returning a {@link SpawnedProcess} handle. Use this for a service —
     a dev server, a database, `docker compose up` — that must keep running
     while other targets execute; stop it with {@link SpawnedProcess.stop}.
-    stdout/stderr are inherited so the process's output is visible.
+    stdout/stderr are inherited so the process's output is visible. Inside a
+    target that runs alongside others they are piped into that target's block
+    instead, so the service's output does not land in another target's block.
+    A piped service is not attached to a terminal, so it may drop colours or
+    buffer its output, and one still running when the build exits loses its
+    output stream: stop it in teardown rather than leaving it behind.
 
 class CommandError extends Error
   Raised when a command exits non-zero and throwing was not suppressed.
 
-  constructor(readonly command: string, readonly code: number, readonly stderr: string)
+  constructor(command: string, code: number, stderr: string)
     Build the error from the failed command line, exit code, and stderr.
   override name: string
     The error name.
+  readonly command: string
+    The command line that failed (argv joined by spaces).
+  readonly code: number
+    The process exit code.
+  readonly stderr: string
+    Captured stderr, if any.
 
 class CommandOutput
   The resolved result of a command, available when awaiting a {@link Command}.
 
-  constructor(readonly code: number, readonly stdout: string, readonly stderr: string, readonly truncated: boolean, readonly maxCapturedBytes: number)
+  constructor(code: number, stdout: string, stderr: string, truncated: boolean, maxCapturedBytes: number)
     Build the output from the process exit code and captured streams.
+  readonly code: number
+    The process exit code.
+  readonly stdout: string
+    Captured standard output.
+  readonly stderr: string
+    Captured standard error.
+  readonly truncated: boolean
+    Whether either captured stream hit the capture cap, in which case it holds
+    only its tail — the newest bytes — and its beginning is gone. See
+    {@link Command.maxCapturedBytes}.
+  readonly maxCapturedBytes: number
+    The per-stream capture cap that applied, in bytes.
   text(): string
     Trimmed stdout, prefixed with a one-line notice when {@link truncated} — so
-    a caller reading the output cannot mistake a tail for the whole of it.
+    a caller reading the output cannot mistake a tail for the whole of it. A
+    truncated capture also loses its first line, which the cap cut part-way
+    (so output with no newline at all reads as the notice alone); read
+    {@link stdout} for the raw tail.
 
 class CommandTimeoutError extends Error
   Raised when a command is killed for exceeding its {@link Command.killAfter}
   budget. Thrown regardless of {@link Command.noThrow}, since a timeout is a
   distinct, exceptional outcome from a normal non-zero exit.
 
-  constructor(readonly command: string, readonly timeoutMs: number)
+  constructor(command: string, timeoutMs: number)
     Build the error from the command line and the elapsed-time budget.
   override name: string
     The error name.
+  readonly command: string
+    The command line that timed out (argv joined by spaces).
+  readonly timeoutMs: number
+    The elapsed-time budget, in milliseconds, that was exceeded.
 
 class ShellArgsError extends Error
   Raised when {@link splitShellArgs} reaches the end of the input with a quote
   still open. Names the offending quote character and the offset at which it was
   opened so the bad spot in a long command line is findable.
 
-  constructor(readonly quote: string, readonly offset: number)
+  constructor(quote: string, offset: number)
     Build the error from the unclosed quote character and its offset.
   override name: string
     The error name.
+  readonly quote: string
+    The quote character that was never closed — `'` or `"`.
+  readonly offset: number
+    The zero-based index in the input at which that quote was opened.
 
 class SpawnedProcess
   A long-lived process started with {@link Command.spawn} — the handle a
@@ -5967,23 +6620,56 @@ class SpawnedProcess
   {@link Command}, spawning does not wait for the process to exit; call
   {@link SpawnedProcess.stop} to terminate it (which is also the default
   service teardown). Its stdout/stderr are inherited so the process's own
-  output is visible.
+  output is visible, except while its target runs alongside others: then the
+  output goes to that target's block, and passes through live once the block
+  has been printed.
 
-  constructor(child: Deno.ChildProcess | undefined, readonly commandLine: string)
+  constructor(child: ChildProcess | undefined, commandLine: string)
     Wrap a spawned child process (or none, for a stub) and its command line.
+  readonly commandLine: string
+    The command line the process was started with (argv joined by spaces).
   get pid(): number
     The operating-system process id (`-1` for a dry-run stub).
-  get status(): Promise<Deno.CommandStatus>
+  get status(): Promise<CommandStatus>
     Resolves when the process exits (immediate success for a dry-run stub).
-  stop(signal: Deno.Signal, graceMs: number): Promise<void>
+  stop(signal: Signal, graceMs: number): Promise<void>
     Terminate the process and wait for it to exit. Sends `signal` (default
     `SIGTERM`); if the process has not exited within `graceMs` (default 5s), it
     escalates to `SIGKILL` so a process that ignores `SIGTERM` cannot hang
     teardown. A process that has already exited is treated as stopped. A
-    dry-run stub (no child) is a no-op.
+    dry-run stub (no child) is a no-op. Rejects with the reason for a process
+    that could not be started, where that was not already thrown by `spawn`.
+
+class StdoutFileError extends Error
+  Raised when the file a command's stdout is sent to ({@link
+  Command.stdoutToFile}) cannot be opened. The command has not run. Its
+  `cause` is the file system's own error, such as a missing directory, so the
+  message names the file rather than reading as a tool that was not found.
+
+  constructor(command: string, path: string, cause: unknown)
+    Build the error from the command line, the file and why it failed.
+  override name: string
+    The error name.
+  readonly command: string
+    The command line that was not run, redirect included.
+  readonly path: string
+    The file that could not be opened.
+
+interface CommandStatus
+  How a process ended.
+
+  success: boolean
+    Whether it exited with code 0.
+  code: number
+    Its exit code.
+  signal: Signal | null
+    The signal that ended it, or `null` when it exited on its own.
 
 type Interpolatable = string | number | AbsolutePath | Array<string | number | AbsolutePath>
   A value that may be interpolated into a `$` template.
+
+type Signal = "SIGABRT" | "SIGALRM" | "SIGBREAK" | "SIGBUS" | "SIGCHLD" | "SIGCONT" | "SIGEMT" | "SIGFPE" | "SIGHUP" | "SIGILL" | "SIGINFO" | "SIGINT" | "SIGIO" | "SIGPOLL" | "SIGUNUSED" | "SIGKILL" | "SIGPIPE" | "SIGPROF" | "SIGPWR" | "SIGQUIT" | "SIGSEGV" | "SIGSTKFLT" | "SIGSTOP" | "SIGSYS" | "SIGTERM" | "SIGTRAP" | "SIGTSTP" | "SIGTTIN" | "SIGTTOU" | "SIGURG" | "SIGUSR1" | "SIGUSR2" | "SIGVTALRM" | "SIGWINCH" | "SIGXCPU" | "SIGXFSZ"
+  A POSIX signal name, as a process is sent one or reports dying of one.
 
 Foundations for typed tool wrappers (settings-lambda task functions).
 
@@ -6031,7 +6717,7 @@ function runSettings<S extends ToolSettings>(settings: S, configure?: Configure<
   };
   ```
 
-function shimFallbackArgv(argv: ReadonlyArray<string>, os: typeof Deno.build.os): string[] | null
+function shimFallbackArgv(argv: ReadonlyArray<string>, os: HostOs): string[] | null
   On Windows, wrap an argv in a `cmd /c` invocation so `.cmd`/`.bat` shims
   (such as npm's) become spawnable; returns `null` on other platforms.
 
@@ -6044,7 +6730,7 @@ function shimFallbackArgv(argv: ReadonlyArray<string>, os: typeof Deno.build.os)
       escaping for the command processor as it does. Scheduled for removal in the
       next major.
 
-function windowsCmdShim(argv: ReadonlyArray<string>, os: typeof Deno.build.os): string[]
+function windowsCmdShim(argv: ReadonlyArray<string>, os: HostOs): string[]
   On Windows, wrap a resolved `.cmd`/`.bat` shim in `cmd /c`. Returns `argv`
   unchanged on other platforms or when the binary is not a batch shim.
 
@@ -6139,23 +6825,25 @@ abstract class SubcommandSettings extends ToolSettings
 class ToolNotFoundError extends Error
   Raised when a tool's binary cannot be found on the system.
 
-  constructor(readonly tool: string, sawNodeModules: boolean)
+  constructor(tool: string, sawNodeModules: boolean)
     Build the error naming the tool binary that could not be found.
   override name: string
     The error name.
+  readonly tool: string
+    The binary that could not be resolved.
 
 abstract class ToolSettings
   Abstract fluent base for tool settings. Subclasses provide the binary
   ({@link defaultTool}) and the pure subcommand argv ({@link buildArgs});
   the base provides the shared chainers and {@link run}.
 
-  os_: typeof Deno.build.os
+  os_: HostOs
     The platform identifier used when resolving a tool from `node_modules`,
     which on Windows means looking for the `.cmd` shim rather than the bare
     name.
 
-    In production this is always `Deno.build.os`. It is exposed as a public
-    field — rather than read from `Deno.build.os` inline — so that tests can
+    In production this is always the running host's. It is exposed as a public
+    field — rather than read inline — so that tests can
     pin a specific platform without spawning a subprocess or touching the
     environment:
 
@@ -6180,6 +6868,9 @@ abstract class ToolSettings
     settings — the wrapper is what knows which of its fields is a credential.
     A build marks its own values by declaring them with
     {@link "./params.ts".parameter} and `.secret()`, which is the same redactor.
+    Under GitHub Actions, on the real console, registering a value also prints
+    `::add-mask::` for it, as a `.secret()` parameter's value is, so the runner
+    masks it in a later command's own output as well.
 
     Does nothing outside a run, where there is no redactor to register with —
     a wrapper used standalone in a script still works, it simply has nothing
@@ -6290,6 +6981,17 @@ abstract class ToolSettings
     @throws {RangeError}
         If `bytes` is not a positive whole number.
 
+  stdoutToFile(path: PathLike, configure?: Configure<WriteSettings>): this
+    Write the tool's stdout to the file at `path`, as the shell's `tool > path` does: byte for byte, neither echoed nor captured, so the output's
+    `stdout` is empty. `(s) => s.append()` adds to the file, as `>>` does. The
+    file is opened before the tool starts; a relative `path` resolves against
+    the build's working directory, not {@link cwd}. See
+    {@link "./shell.ts".Command.stdoutToFile}.
+
+    ```ts
+    await CmdTasks.exec("marked-man", (s) =>
+      s.args("man/marked.1.md").stdoutToFile("man/marked.1"));
+    ```
   toolPath(path: PathLike): this
     Override the binary to run (e.g. an absolute path to the tool).
   fromNodeModules(): this
@@ -6740,16 +7442,37 @@ runs it in `zuke.json`:
 { "name": "App", "sdk": { "command": ["uv", "run", "build.py"] }, "engine": "1.0.0" }
 ```
 
-The `./zuke` launcher and the global `zuke` command then run
-`deno run -A jsr:@zuke/engine@1.0.0 <args>` from the project root, so the
-whole CLI — targets, `--list --json`, `graph`, `generate-ci`, `mcp`,
-`resume` — is the engine's, with the worker serving the bodies.
+The `./zuke` launcher runs `deno run -A jsr:@zuke/engine@1.0.0 <args>`
+from the project root, and the global `zuke` binary runs the engine
+compiled into it, so the whole CLI — targets, `--list --json`, `graph`,
+`generate-ci`, `mcp`, `resume` — is the engine's, with the worker serving
+the bodies.
 
 Imported as a library, the module exports the host-mode pieces a
 TypeScript program can drive itself: {@link WorkerHost} starts a worker
 and speaks the protocol, {@link materialize} turns its manifest into a
-`Build` subclass `run` accepts.
+`Build` subclass `run` accepts, and {@link hostedBuild} does both for the
+project's `zuke.json`. The global `zuke` binary is such a program: it is
+compiled with this engine and every wrapper release, which
+{@link embeddedTools} serves `tool.call`s from, so a Python build runs
+with no Deno installed.
 @module
+
+function embeddedTools(releases: Readonly<Record<string, EmbeddedRelease>>): ToolResolver
+  The {@link ToolResolver} of a binary holding `releases`, by package name
+  after `@zuke/`. A package it does not hold, or a release that does not
+  serve the version asked for, is refused with a message naming both and the
+  two ways past it.
+
+async function hostedBuild(tools?: ToolResolver, resolveProgram?: WorkerOptions["resolveProgram"]): Promise<new () => Build>
+  Start the worker the `zuke.json` above the working directory names, and
+  materialise the build it describes. `tools` resolves a `tool.call`'s
+  wrapper release, a `jsr:` import when omitted; `resolveProgram` finds the
+  worker's program (see {@link WorkerOptions.resolveProgram}).
+
+async function importTool(pkg: string, version: string): Promise<Record<string, unknown>>
+  The default {@link ToolResolver}: a dynamic import of the release from JSR,
+  or from the workspace when it holds that version of the package.
 
 function materialize(manifest: Manifest, runner: TargetRunner): new () => Build
   Build the class. Dependencies must be declared before the targets that use
@@ -6760,8 +7483,18 @@ function materialize(manifest: Manifest, runner: TargetRunner): new () => Build
 function parseManifest(value: unknown): Manifest
   Validate a `build.describe` result.
 
+function parseToolCall(value: unknown): ToolCall
+  Validate a `tool.call` request's params.
+
 function sdkCommand(configText: string, where: string): string[]
   Read `sdk.command` from the `zuke.json` text, naming what is wrong if not.
+
+function servesRelease(carried: string, wanted: string): boolean
+  Whether the release `carried` serves what was asked for as `wanted`: the
+  same major version, and no older than `wanted`, which semantic versioning
+  says is compatible. A prerelease is older than its release, so it serves
+  only an older release or itself. A version that is not an exact release
+  serves nothing and is served by nothing.
 
 const PROTOCOL_VERSION: 1
   The protocol version this engine speaks.
@@ -6769,7 +7502,7 @@ const PROTOCOL_VERSION: 1
 class WorkerHost
   The worker host. Start one with {@link WorkerHost.start}.
 
-  private constructor(options: WorkerOptions, worker: Worker)
+  private constructor(options: WorkerOptions, output: WorkerOutput, worker: Worker)
   get sdk(): string
     The SDK the worker announced itself as.
   static async start(options: WorkerOptions): Promise<WorkerHost>
@@ -6819,6 +7552,14 @@ interface ConfigureParams
 
   readonly parameters: Readonly<Record<string, string | null>>
     Each parameter's resolved value in its CLI form, or null when unset.
+
+interface EmbeddedRelease
+  One wrapper release compiled into the binary.
+
+  readonly version: string
+    The release's version, such as `1.4.0`.
+  readonly load: () => Promise<Record<string, unknown>>
+    Load the release's module: a literal `import(...)` the compile embeds.
 
 interface LateSettings
   What `target.settings` answers for one target: the sections it declared.
@@ -6999,6 +7740,14 @@ interface ManifestTarget
   readonly validateDuring: boolean
     Whether `target.settings` answers a `validateDuring` section for this target.
 
+interface SpawnBase
+  The worker's environment and working directory: the base of every spawn.
+
+  readonly env: Readonly<Record<string, string>>
+    The environment the wrapper's command inherits, under the caller's overrides.
+  readonly cwd: string
+    The working directory the command runs in, unless a setter moves it.
+
 interface TargetRunner
   What a materialised build needs from its host.
 
@@ -7026,6 +7775,27 @@ interface TargetRunner
     Run the named target's body; reject when it fails.
   finish: WorkerHost["finish"]
     Tell the worker the run is over.
+
+interface ToolCall
+  A `tool.call` request: a wrapper's task the engine runs on the worker's
+  behalf, with the worker's environment and directory under its settings.
+
+  readonly target: string
+    The target whose body or phase is asking, for attribution and cancellation.
+  readonly package: string
+    The wrapper's name after `@zuke/`, e.g. `docker`.
+  readonly version: string
+    The wrapper's exact release, e.g. `1.4.0`.
+  readonly tasks: string
+    The task object the wrapper exports, e.g. `DockerTasks`.
+  readonly task: string
+    The task on it, e.g. `build`.
+  readonly args: readonly JsonValue[]
+    The task's arguments as JSON. An argument that is an object with a single
+    `configure` key is a settings lambda as data: an ordered list of
+    `[setter, [arguments]]` pairs the engine applies to the task's settings.
+    A setter's argument of the same form is a nested lambda, applied to the
+    settings that setter hands it.
 
 interface ValidateDuringSpec
   Checks run on an interval while the body runs, as `ValidateDuringSettings` configures them.
@@ -7062,6 +7832,14 @@ interface WorkerOptions
     process) finds one up instead of paying the spawn inside its request. Off
     by default: a one-shot run has no next run. A pre-warm that fails is
     dropped, and the next run spawns its own worker and meets the error.
+  readonly tools?: ToolResolver
+    How a `tool.call` finds the wrapper release it names: a dynamic import of
+    `jsr:@zuke/<package>@<version>` by default, which the workspace resolves
+    locally for a member's own version. A test hands in a module of its own.
+  readonly resolveProgram?: (program: string) => Promise<string>
+    The executable to start for the first word of {@link command}, asked
+    before each spawn: the `zuke` binary finds (or installs) the `uv` a Python
+    build runs this way. The word itself is started when omitted.
 
 type Duration = string | number
   A duration as the wrappers take it: `"5m"` or milliseconds.
@@ -7071,6 +7849,9 @@ type HookName = keyof ManifestHooks
 
 type ManifestParameter = ManifestParameterBase & ({ readonly kind: "string"; readonly default?: string; readonly options: readonly string[]; } | { readonly kind: "number"; readonly default?: number; } | { readonly kind: "boolean"; readonly default?: boolean; })
   One build parameter as the worker describes it, by kind.
+
+type ToolResolver = (pkg: string, version: string) => Promise<Record<string, unknown>>
+  Resolves a wrapper release to its module: what `tool.call` imports.
 
 type WaitTriggerSpec = { readonly kind: "externalSignal"; readonly name: string; } | { readonly kind: "resumeWhen"; readonly interval?: Duration; }
   What a wait gate waits on.
@@ -7109,10 +7890,12 @@ const DenoTasks: DenoTasksApi
 class CoverageThresholdError extends Error
   Raised when measured coverage falls below a configured threshold.
 
-  constructor(readonly failures: string[])
+  constructor(failures: string[])
     Construct the error from one message per metric that fell short.
   override name: string
     The error name, `"CoverageThresholdError"`.
+  readonly failures: string[]
+    One human-readable message per metric that fell short.
 
 class DenoAddSettings extends DenoLockSettings
   Settings for `deno add`.
@@ -7195,6 +7978,21 @@ class DenoBumpVersionSettings extends DenoSettings
     Release notes file to prepend to in conventional-commits mode (`--release-notes`).
   override protected buildArgs(): string[]
     Assemble the `deno bump-version` argv.
+
+class DenoBundleSettings extends DenoSettings
+  Settings for `deno bundle`.
+
+  script(path: PathLike): this
+    The entrypoint to bundle (required).
+  output(path: PathLike): this
+    The file to write (`--output`); without it the bundle goes to stdout.
+  platform(value: DenoBundlePlatform): this
+    The platform to bundle for (`--platform`). `deno`, the default, leaves
+    `node:` built-ins as imports, which is what a Node program needs too.
+  minify(): this
+    Minify the output (`--minify`).
+  override protected buildArgs(): string[]
+    Assemble the `deno bundle` argv.
 
 class DenoCacheSettings extends DenoSettings
   Settings for `deno cache`.
@@ -8549,6 +9347,8 @@ interface DenoTasksApi
     Run benchmarks: `deno bench`.
   compile(configure?: Configure<DenoCompileSettings>): Promise<CommandOutput>
     Build a self-contained executable: `deno compile`.
+  bundle(configure?: Configure<DenoBundleSettings>): Promise<CommandOutput>
+    Bundle a module and its dependencies into one file: `deno bundle`.
   clean(configure?: Configure<DenoCleanSettings>): Promise<CommandOutput>
     Remove the cache directory: `deno clean`.
   info(configure?: Configure<DenoInfoSettings>): Promise<CommandOutput>
@@ -8582,6 +9382,9 @@ interface DenoTasksApi
     build can assert on what its entry point actually pulls in.
   cacheInfo(configure?: Configure<DenoInfoSettings>): Promise<DenoCacheInfo>
     The toolchain's cache locations, parsed from `deno info --json`.
+
+type DenoBundlePlatform = "deno" | "browser"
+  The platform `deno bundle` builds for (`--platform`).
 
 type DenoCompileTarget = "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-pc-windows-msvc" | "x86_64-apple-darwin" | "aarch64-apple-darwin"
   A target triple `deno compile` can cross-compile to, as listed by
@@ -9309,6 +10112,43 @@ class NpmTokenSettings extends NpmSettings
   override protected subcommandArgs(): string[]
     Assemble the `npm token` argv.
 
+class NpmTrustSettings extends NpmSettings
+  Settings for `npm trust`. Pick the subcommand with {@link github},
+  {@link gitlab}, {@link circleci}, {@link list}, or {@link revoke}; the
+  provider flags apply to the three provider subcommands.
+
+  override protected readonly taskName: string
+    The `NpmTasks` method this backs.
+  github(pkg?: string, file?: string): this
+    Trust a GitHub Actions workflow (`trust github [<pkg>]`).
+  gitlab(pkg?: string, file?: string): this
+    Trust a GitLab CI/CD pipeline file (`trust gitlab [<pkg>]`).
+  circleci(pkg?: string, file?: string): this
+    Trust a CircleCI pipeline (`trust circleci [<pkg>]`).
+  list(pkg?: string): this
+    List a package's trusted publishers (`trust list [<pkg>]`), the default.
+  revoke(id: string, pkg?: string): this
+    Remove a trusted publisher by id (`trust revoke [<pkg>] --id=<id>`).
+  file(name: string): this
+    The workflow or pipeline file to trust (`--file=<name>`).
+  repo(name: string): this
+    The source repository as `owner/name` (`--repo=<owner/name>`).
+  environment(name: string): this
+    Bind the trust to a deployment environment (`--environment=<name>`).
+  allowPublish(): this
+    Let the trusted workflow publish the package (`--allow-publish`).
+  allowStagePublish(): this
+    Let the trusted workflow stage a publish (`--allow-stage-publish`).
+  yes(): this
+    Skip the confirmation prompt (`--yes`).
+  otp(code: string): this
+    Provide a one-time password.
+
+    Carried in `npm_config_otp` rather than on the command line — see
+    {@link NpmSettings.applyOtp} for why.
+  override protected subcommandArgs(): string[]
+    Assemble the `npm trust` argv.
+
 class NpmUninstallSettings extends NpmDependencySettings
   Settings for `npm uninstall`.
 
@@ -9470,6 +10310,8 @@ interface NpmTasksApi
     Warn installers off a version: `npm deprecate`.
   distTag(configure?: Configure<NpmDistTagSettings>): Promise<CommandOutput>
     Manage dist-tags: `npm dist-tag add|rm|ls`.
+  trust(configure?: Configure<NpmTrustSettings>): Promise<CommandOutput>
+    Manage trusted publishers: `npm trust github|gitlab|circleci|list|revoke`.
   view(configure?: Configure<NpmViewSettings>): Promise<CommandOutput>
     Read registry metadata: `npm view`.
   ping(configure?: Configure<NpmPingSettings>): Promise<CommandOutput>
@@ -11098,7 +11940,7 @@ class DockerComposeCanary
 
   constructor(configure: Configure<DockerComposeCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "replicas"
+  readonly exposure: string
     Compose runs replicas, so exposure is a share of instances.
   describe(): string
     `"Compose service app"`, for the build summary.
@@ -12159,7 +13001,7 @@ class KubectlCanary
 
   constructor(configure: Configure<KubectlCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "replicas"
+  readonly exposure: string
     Traffic follows ready pods, so exposure is a share of replicas.
   describe(): string
     `"Kubernetes deployment api (canary api-canary)"`, for the summary.
@@ -13197,7 +14039,7 @@ class HelmCanary
 
   constructor(configure: Configure<HelmCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "replicas"
+  readonly exposure: string
     Exposure is a share of replicas, quantised to whole pods.
   describe(): string
     `"Helm release api in prod"`, for the build summary.
@@ -14826,6 +15668,8 @@ abstract class JsrSettings extends ToolSettings
 
   override protected defaultTool(): string
     The tool binary is `jsr`.
+  override protected defaultResolution(): ToolResolution
+    Resolve the binary from `node_modules/.bin` by default — the jsr CLI is an npm-distributed tool.
 
 interface JsrRegistryOptions
   Options shared by the JSR registry helpers.
@@ -14936,6 +15780,250 @@ interface ViteTasksApi
     Build for production: `vite build`.
   preview(configure?: Configure<VitePreviewSettings>): Promise<CommandOutput>
     Preview a production build: `vite preview`.
+
+========================================================================
+# @zuke/astro
+========================================================================
+
+`@zuke/astro` — typed `AstroTasks` wrappers for the Astro CLI
+(astro.build (https://astro.build)), for use in Zuke builds.
+
+```ts
+import { AstroTasks } from "@zuke/astro";
+
+await AstroTasks.check((s) => s.minimumFailingSeverity("warning"));
+await AstroTasks.build((s) => s.site("https://example.com").outDir("dist"));
+```
+@module
+
+const AstroTasks: AstroTasksApi
+  Typed task functions for the `astro` CLI.
+
+class AstroAddSettings extends AstroSettings
+  Settings for `astro add` (install and configure integrations).
+
+  integrations(name: string, ...more: string[]): this
+    The integrations to add, e.g. `react` or `@astrojs/tailwind` (positional).
+    Calls accumulate; at least one is required.
+  yes(): this
+    Accept every prompt (`--yes`) — a build has no one to answer them, so
+    without it the command waits on stdin.
+  override protected subcommand(): string[]
+    The subcommand and the integrations: `add <integrations...>`.
+  override protected optionArgs(): string[]
+    The shared flags, then `--yes`.
+
+class AstroBuildSettings extends AstroProjectSettings
+  Settings for `astro build` (build the site for deployment).
+
+  devOutput(): this
+    Build with development-mode output, for debugging (`--devOutput`).
+  timings(): this
+    Print a summary of where the build spent its time (`--timings`).
+  override protected subcommand(): string[]
+    The subcommand: `build`.
+  override protected optionArgs(): string[]
+    The common flags, then the build ones.
+
+class AstroCheckSettings extends AstroSettings
+  Settings for `astro check` (diagnostics, type checking included).
+
+  watch(): this
+    Keep checking as files change (`--watch`).
+  tsconfig(path: PathLike): this
+    Use this `tsconfig.json` (`--tsconfig`).
+  minimumFailingSeverity(severity: AstroSeverity): this
+    The lowest severity that fails the check (`--minimumFailingSeverity`;
+    Astro's default is `error`).
+  minimumSeverity(severity: AstroSeverity): this
+    The lowest severity reported (`--minimumSeverity`; Astro's default is
+    `hint`).
+  preserveWatchOutput(): this
+    Do not clear the output between checks in watch mode (`--preserveWatchOutput`).
+  noSync(): this
+    Skip the `astro sync` that runs before the check (`--noSync`).
+  override protected subcommand(): string[]
+    The subcommand: `check`.
+  override protected optionArgs(): string[]
+    The shared flags, then the check ones.
+
+class AstroDevSettings extends AstroServerSettings
+  Settings for `astro dev` (the development server).
+
+  override protected subcommand(): string[]
+    The subcommand: `dev`.
+
+class AstroInfoSettings extends AstroSettings
+  Settings for `astro info` (report the project's environment, for bug reports).
+
+  copy(): this
+    Copy the report to the clipboard without asking (`--copy`).
+  override protected subcommand(): string[]
+    The subcommand: `info`.
+  override protected optionArgs(): string[]
+    The shared flags, then `--copy`.
+
+class AstroLogsSettings extends AstroServerControlSettings
+  Settings for `astro <server> logs` (print the background server's output).
+
+  follow(): this
+    Keep streaming new output, like `tail -f` (`--follow`). The task then runs
+    until the server stops or the process is killed.
+  override protected verb(): AstroServerVerb
+    The verb: `logs`.
+  override protected optionArgs(): string[]
+    The shared flags, then `--follow`.
+
+class AstroPreviewSettings extends AstroServerSettings
+  Settings for `astro preview` (serve the built site locally).
+
+  override protected subcommand(): string[]
+    The subcommand: `preview`.
+
+abstract class AstroProjectSettings extends AstroSettings
+  The common flags of the commands that load and render a project (`dev`,
+  `build`, `preview`, `sync`): `--site`, `--base`, `--mode`, `--outDir` and
+  `--force`.
+
+  site(url: string): this
+    The deployed site's URL, overriding `site` in the config (`--site`).
+  base(pathname: string): this
+    The base path the site is served under (`--base`).
+  mode(name: string): this
+    The mode, e.g. `production` or `staging` (`--mode`).
+  outDir(path: PathLike): this
+    The output directory, overriding `outDir` in the config (`--outDir`).
+  force(): this
+    Clear the content layer cache first (`--force`).
+  protected forcing(): boolean
+    Whether {@link force} was called.
+  override protected optionArgs(): string[]
+    The shared flags, then these common ones.
+
+abstract class AstroServerControlSettings extends AstroSettings
+  Base for the background-server subcommands: which server they act on, `dev`
+  unless `server()` names `preview`.
+
+  server(name: AstroServer): this
+    Act on this server, `dev` (the default) or `preview` (the first word).
+  abstract protected verb(): AstroServerVerb
+    The verb after the server: `stop`, `status` or `logs`.
+  override protected subcommand(): string[]
+    The server, then the verb: `dev stop`.
+
+abstract class AstroServerSettings extends AstroProjectSettings
+  The flags of the two commands that serve a project (`dev` and `preview`):
+  `--host`, `--port`, `--open`, `--allowed-hosts`, `--background` and
+  `--ignore-lock`.
+
+  host(address?: string): this
+    Listen beyond localhost (`--host`): on every address when called bare, or
+    on one `address` (`--host <address>`).
+  port(value: number): this
+    Serve on a specific port (`--port`).
+  open(target?: string): this
+    Open the site in the browser on start (`--open`): its root when called
+    bare, or a URL or pathname (`--open /about`).
+  allowedHosts(host: string, ...more: string[]): this
+    The hostnames the server answers to beyond localhost (`--allowed-hosts`,
+    comma-separated).
+  allowAnyHost(): this
+    Answer to any hostname (`--allowed-hosts true`).
+  background(): this
+    Start a detached background server and return once it is up
+    (`--background`), which also switches logging to JSON.
+
+    Without it the task runs until the server is stopped, so a target that
+    starts a server for a later step (an e2e run, a health check) needs this.
+    `AstroTasks.status`, `logs` and `stop` then manage the running server.
+  ignoreLock(): this
+    Start even when another server of the project is running, neither checking
+    nor writing its lock file (`--ignore-lock`). The new server is then not
+    one `stop`, `status` or `logs` can reach.
+
+    Astro refuses it with {@link background} or {@link force}, which both rely
+    on the lock file, so the argv is refused here first.
+  override protected optionArgs(): string[]
+    The common flags, then the serving ones.
+
+abstract class AstroSettings extends ToolSettings
+  Base for all `astro` subcommand settings: the binary is `astro`, with the
+  `--root`, `--config`, `--verbose`, `--silent` and `--json` flags every
+  subcommand takes.
+
+  override protected defaultTool(): string
+    The default binary this wrapper invokes: `astro`.
+  override protected defaultResolution(): ToolResolution
+    Resolve the binary from `node_modules/.bin` by default — astro is an npm-distributed tool.
+  root(path: PathLike): this
+    The project root, when it is not the working directory (`--root`).
+  config(path: PathLike): this
+    Use an explicit config file instead of `astro.config.*` (`--config`).
+  verbose(): this
+    Log verbosely, for debugging (`--verbose`).
+  silent(): this
+    Log nothing (`--silent`).
+  json(): this
+    Log as JSON, for a machine to read (`--json`).
+  abstract protected subcommand(): string[]
+    The subcommand and its positional arguments (`["add", "react"]`).
+  protected optionArgs(): string[]
+    The option arguments; a subclass appends its own after `super`'s.
+  override protected buildArgs(): string[]
+    Assemble the `astro` argv: the subcommand, then its options.
+
+class AstroStatusSettings extends AstroServerControlSettings
+  Settings for `astro <server> status` (report whether the project's
+  background server is running, and where).
+
+  override protected verb(): AstroServerVerb
+    The verb: `status`.
+
+class AstroStopSettings extends AstroServerControlSettings
+  Settings for `astro <server> stop` (stop the project's background server).
+
+  override protected verb(): AstroServerVerb
+    The verb: `stop`.
+
+class AstroSyncSettings extends AstroProjectSettings
+  Settings for `astro sync` (generate the TypeScript types for every Astro
+  module, without building).
+
+  override protected subcommand(): string[]
+    The subcommand: `sync`.
+
+interface AstroTasksApi
+  The shape of {@link AstroTasks}.
+
+  dev(configure?: Configure<AstroDevSettings>): Promise<CommandOutput>
+    Start the development server: `astro dev`.
+  build(configure?: Configure<AstroBuildSettings>): Promise<CommandOutput>
+    Build the site for deployment: `astro build`.
+  preview(configure?: Configure<AstroPreviewSettings>): Promise<CommandOutput>
+    Serve the built site locally: `astro preview`.
+  check(configure?: Configure<AstroCheckSettings>): Promise<CommandOutput>
+    Run diagnostics, type checking included: `astro check`.
+  sync(configure?: Configure<AstroSyncSettings>): Promise<CommandOutput>
+    Generate the types for every Astro module: `astro sync`.
+  add(configure: Configure<AstroAddSettings>): Promise<CommandOutput>
+    Install and configure integrations: `astro add <integrations...>`.
+  info(configure?: Configure<AstroInfoSettings>): Promise<CommandOutput>
+    Report the project's environment: `astro info`.
+  stop(configure?: Configure<AstroStopSettings>): Promise<CommandOutput>
+    Stop a background server: `astro dev stop` (or `preview stop`).
+  status(configure?: Configure<AstroStatusSettings>): Promise<CommandOutput>
+    Report a background server's state: `astro dev status` (or `preview status`).
+  logs(configure?: Configure<AstroLogsSettings>): Promise<CommandOutput>
+    Print a background server's output: `astro dev logs` (or `preview logs`).
+
+type AstroServer = "dev" | "preview"
+  The server a background-server subcommand acts on.
+
+type AstroServerVerb = "stop" | "status" | "logs"
+  A background-server subcommand: what is done to the server.
+
+type AstroSeverity = "error" | "warning" | "hint"
+  A diagnostic severity `astro check` reports or fails on.
 
 ========================================================================
 # @zuke/storybook
@@ -16199,8 +17287,18 @@ class DprintFmtSettings extends DprintSettings
 
   override protected subcommand(): string
     The dprint subcommand this settings class runs: `fmt`.
+  stdin(name: string, text: string): this
+    Format `text` instead of files, as the file `name` would be formatted
+    (`--stdin`): `name` is a file name, a path, or just an extension such as
+    `ts`, and picks the plugin and the config's rules. The result is the
+    command's stdout, and nothing is written.
+  override protected buildArgs(): string[]
+    Assemble the argv, with `--stdin <name>` when formatting given text.
+  override protected stdinInput(): string | undefined
+    The text {@link stdin} formats, written to the tool's standard input.
   override protected onOutput(output: CommandOutput): void
     Report `Formatted`, the files the run changed, onto the build summary.
+    Formatting given text changes no file, and its stdout is the result.
 
 abstract class DprintSettings extends ToolSettings
   Shared options for a `dprint` subcommand (`fmt` or `check`).
@@ -16546,7 +17644,7 @@ class CloudRunCanary
 
   constructor(configure: Configure<CloudRunCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "traffic"
+  readonly exposure: string
     Cloud Run splits requests, so exposure is a traffic share.
   describe(): string
     `"Cloud Run service api"`, for the build summary.
@@ -17082,10 +18180,14 @@ class GcloudOutputError extends Error
   payload an application logged, and an error that echoed it would put a
   secret in the build log.
 
-  constructor(readonly task: string, readonly detail: string)
+  constructor(task: string, detail: string)
     Build the error from the reader that failed and what was wrong.
   override name: string
     The error name.
+  readonly task: string
+    The reader that could not use the output, e.g. `GcloudTasks.logEntryCount`.
+  readonly detail: string
+    What was wrong with the output, without quoting it.
 
 class GcloudRunDeploySettings extends GcloudSettings
   Settings for `gcloud run deploy`.
@@ -18204,7 +19306,7 @@ class AwsLambdaCanary
 
   constructor(configure: Configure<AwsLambdaCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "traffic"
+  readonly exposure: string
     The alias splits invocations, so exposure is a traffic share.
   describe(): string
     `"Lambda alias api:live"`, for the build summary.
@@ -18563,10 +19665,14 @@ class AwsLogsQueryError extends Error
   `Failed`, `Cancelled` or `Timeout`, or it was still running when the
   reader's own timeout ran out.
 
-  constructor(readonly queryId: string, readonly status: string, message: string)
+  constructor(queryId: string, status: string, message: string)
     Build the error from the query, its last status and an explanation.
   override name: string
     The error name.
+  readonly queryId: string
+    The id `logs start-query` returned.
+  readonly status: string
+    The last status `logs get-query-results` reported.
 
 class AwsLogsStartQuerySettings extends AwsSettings
   Settings for `aws logs start-query`.
@@ -18624,10 +19730,14 @@ class AwsOutputError extends Error
   credentials and secret payloads, and an error that echoed what the CLI
   printed would put the secret in the build log it was read to stay out of.
 
-  constructor(readonly task: string, readonly detail: string)
+  constructor(task: string, detail: string)
     Build the error from the reader that failed and what was wrong.
   override name: string
     The error name.
+  readonly task: string
+    The reader that could not use the output, e.g. `AwsTasks.metricValue`.
+  readonly detail: string
+    What was wrong with the output, without quoting it.
 
 class AwsS3CpSettings extends AwsSettings
   Settings for `aws s3 cp`.
@@ -19417,7 +20527,7 @@ class AzContainerAppCanary
 
   constructor(configure: Configure<AzContainerAppCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "traffic"
+  readonly exposure: string
     Container Apps splits requests, so exposure is a traffic share.
   describe(): string
     `"container app api"`, for the build summary.
@@ -19547,8 +20657,10 @@ class AzContainerappRevisionSettings extends AzResourceSettings
   Settings for `az containerapp revision activate` and `deactivate`: the
   app, and the revision to switch.
 
-  constructor(readonly verb_: "activate" | "deactivate")
+  constructor(verb_: "activate" | "deactivate")
     The settings for `revision <verb>`.
+  readonly verb_: "activate" | "deactivate"
+    `activate` or `deactivate`.
   revision(name: string): this
     The revision to activate or deactivate (`--revision`).
   override protected leadingTokens(): string[]
@@ -20069,10 +21181,14 @@ class AzOutputError extends Error
   tokens and secret values, and an error that echoed what the CLI printed
   would put the secret in the build log it was read to stay out of.
 
-  constructor(readonly task: string, readonly detail: string)
+  constructor(task: string, detail: string)
     Build the error from the reader that failed and what was wrong.
   override name: string
     The error name.
+  readonly task: string
+    The reader that could not use the output, e.g. `AzTasks.metricValue`.
+  readonly detail: string
+    What was wrong with the output, without quoting it.
 
 abstract class AzResourceSettings extends AzSettings
   Settings for a command on one named resource in a resource group.
@@ -22392,8 +23508,10 @@ class GhApiSettings extends ToolSettings
   real `gh api` flags: `--method`, `--field`, `--raw-field`, `--header`,
   `--jq`, and `--silent`.
 
-  constructor(readonly endpoint: string)
+  constructor(endpoint: string)
     Build settings for a call to `endpoint` (e.g. `"user/starred/o/r"`).
+  readonly endpoint: string
+    The REST endpoint path, or `graphql`.
   override protected defaultTool(): string
     The default binary: `gh`.
   method(verb: string): this
@@ -25674,6 +26792,26 @@ class BrewTestSettings extends BrewCommandSettings
   protected commandFlags(): string[]
     The flags set, in brew's manual order.
 
+class BrewTrustSettings extends BrewCommandSettings
+  Settings for `brew trust`, which lets Homebrew load a non-official tap's
+  formulae, casks or commands. Current Homebrew refuses to load them from a tap
+  it has not been told to trust.
+
+  targets(...names: string[]): this
+    What to trust: taps, formulae, casks or commands by name; repeatable.
+  tap(): this
+    The names are taps (`--tap`).
+  formula(): this
+    The names are formulae (`--formula`).
+  cask(): this
+    The names are casks (`--cask`).
+  externalCommand(): this
+    The names are external commands (`--command`).
+  protected verb(): string
+    The subcommand: `trust`.
+  protected commandFlags(): string[]
+    The flags set.
+
 class BrewUninstallSettings extends BrewCommandSettings
   Settings for `brew uninstall`.
 
@@ -25964,6 +27102,8 @@ interface BrewTasksApi
     Remove taps (`brew untap`).
   tapNew(configure: Configure<BrewTapNewSettings>): Promise<CommandOutput>
     Generate a new local tap (`brew tap-new`).
+  trust(configure: Configure<BrewTrustSettings>): Promise<CommandOutput>
+    Trust a non-official tap's formulae, casks or commands (`brew trust`).
   repository(configure?: Configure<BrewRepositorySettings>): Promise<string>
     The directory of Homebrew's repository, or of a tap
     (`brew --repository [tap]`), as a path with the trailing newline removed.
@@ -26012,9 +27152,9 @@ interface HomebrewTasksApi
     alone — reporting `unchanged` — when the tap already holds exactly that
     source.
   verify(configure: Configure<HomebrewVerifySettings>): Promise<void>
-    Install a formula file through a throwaway local tap, run its test, then
-    uninstall it and remove the tap — the cleanup runs whether or not the
-    install and test succeeded.
+    Install a formula file through a throwaway local tap, trusted first, run
+    its test, then uninstall it and remove the tap — the cleanup runs whether
+    or not the install and test succeeded.
   verifyJob(configure: Configure<HomebrewVerifyJobSettings>): CiInvocation
     The CI job that runs a verifying target across macOS and Linux runners,
     ready to list in `cicd({ invokes: [...] })`.
@@ -26042,24 +27182,77 @@ scaffold Zuke into any project with `zuke setup`, then run its build from
 anywhere inside the project with `zuke <target>`: every command that is not
 the CLI's own (`setup`, `import`, `doc`, `upgrade`, and the project
 commands `add`, `remove`, `cache` and `relock`) is forwarded to the
-nearest `zuke.ts`, exactly as the `./zuke` launcher would run it. Update the
+nearest `zuke.ts`, which it runs on Node or Deno, installing either when
+the machine has none. Update the
 installed CLI itself with `zuke upgrade`, and manage a project's
 dependencies and lock with `zuke add`, `remove`, `cache` and `relock`.
 @module
 
-async function main(args: string[], host: SetupHost, prompter: Prompter, docRunner: DocRunner, starActions: StarActions, buildRunner: BuildRunner, buildProbe: BuildProbe, upgradeHost: UpgradeHost, projectHost: ProjectHost): Promise<number>
+function binaryMain(args: string[], engine: EmbeddedEngine): Promise<number>
+  The compiled `zuke` binary's entry point: {@link main} with every default
+  and the `engine` the binary carries, so a project with no `zuke.ts` runs on
+  it with no Deno installed.
+
+async function main(args: string[], host: SetupHost, prompter: Prompter, docRunner: DocRunner, starActions: StarActions, buildRunner: BuildRunner, buildProbe: BuildProbe, upgradeHost: UpgradeHost, projectHost: ProjectHost, engine?: EmbeddedEngine): Promise<number>
   The CLI entry point. Returns a process exit code; `host`, `prompter`,
   `docRunner`, `starActions`, `buildRunner`, `buildProbe`, `upgradeHost` and
-  `projectHost` are injectable for testing.
+  `projectHost` are injectable for testing. `engine` is the engine the
+  compiled binary carries, absent under `deno run`: see {@link binaryMain}.
 
 function parseImportFlags(args: string[]): ImportFlags
   Parse the argument list following `zuke import`.
 
+  @throws {Error}
+      on an argument `import` does not take — `setup`'s
+      `--launcher-name` and `--sdk` among them — a flag missing its value, or a
+      `--from` naming no source.
+
 function parseSetupFlags(args: string[]): SetupFlags
   Parse the argument list following `zuke setup`.
 
+  @throws {Error}
+      on an argument `setup` does not take, or a flag missing its
+      value.
+
+const EMBEDDED_ENGINE_ENV: "ZUKE_EMBEDDED_ENGINE"
+  Set to `1` in the environment of the process that runs a hosted build on
+  the binary's own engine: the compiled entry reads it, before the CLI does,
+  and removes it, so nothing the build starts inherits it.
+
+const FORWARDED_ENV: "ZUKE_FORWARDED"
+  Set to `1` by the launchers `zuke setup` writes, in the environment of what
+  they start; this command does not read it.
+
+const WorkerTasks: WorkerTasksApi
+  What starts a hosted build's worker: finding (or installing) its program.
+
 const defaultPrompter: Prompter
-  The real {@link Prompter}, backed by Deno's `prompt`/`confirm`.
+  The real {@link Prompter}, backed by core's `RuntimeTasks.prompt` and
+  `RuntimeTasks.confirm`, which read the terminal on Node as well as Deno.
+
+class UvNotFoundError extends Error
+  Thrown when a build's worker runs uv and none was found or installed.
+
+  constructor(tried: readonly string[])
+    Build the failure from the candidates that were tried, in order.
+
+    @param tried
+        The executables that were looked for and not found.
+
+  override name: string
+    The error's name, as reported by `String(error)` and stack traces.
+  readonly tried: readonly string[]
+    The executables that were looked for and not found, in the order tried.
+
+interface BinaryPin
+  The pinned `zuke` release, the engine inside it, and each archive's digest.
+
+  readonly version: string
+    The release, without the tag's `cli-v` prefix, e.g. `"2.4.0"`.
+  readonly engine: string
+    The `@zuke/engine` release compiled into it.
+  readonly checksums: Readonly<Record<BinaryTarget, string>>
+    Lowercase hex SHA-256 of each target's archive.
 
 interface BuildLocation
   Where a forwarded command runs, and how.
@@ -26068,13 +27261,15 @@ interface BuildLocation
     The absolute repository root: the directory holding `zuke.json`.
   frozen: boolean
     Whether a `deno.lock` sits at the root, so the run passes `--frozen`.
-  launcher: string | null
-    The absolute path of the executable `zuke` launcher at the root, run in
-    place of `deno run` — or `null` when there is none, or the platform
-    reports no file mode to tell (Windows).
+  build: string
+    The build file's name: the one the root's `zuke.json` names in its
+    `build` field, `zuke.ts` when it names none.
+  runtime: ProjectRuntime
+    The runtime the build file runs on: the `runtime` field of the root's
+    `zuke.json`, `deno` when it names none.
   engine: string | null
     The `@zuke/engine` release that runs the build when the root has no
-    `zuke.ts`: the `engine` field of its `zuke.json`, which then describes a
+    build file: the `engine` field of its `zuke.json`, which then describes a
     build another SDK hosts. `null` when the root has its own build file.
 
 interface BuildProbe
@@ -26096,11 +27291,47 @@ interface BuildProbe
   readText(path: string): Promise<string>
     The text of a file.
 
+interface BuildRunOptions
+  How a {@link BuildRunner} runs a build.
+
+  dependencies?: "current" | "as they are"
+    What a build on Node needs of its dependencies: `current`, the default,
+    installs them first when they are missing or out of date; `as they are`
+    runs it with what is there, for a command that only asks about the build,
+    and waits for no other install.
+
+interface EmbeddedEngine
+  The engine a compiled `zuke` carries, as its entry point describes it.
+
+  readonly version: string
+    The `@zuke/engine` release compiled in, such as `1.3.0`.
+  readonly program: string
+    The executable to start in engine mode: the binary itself.
+  serves(pin: string): boolean
+    Whether the compiled-in release serves the one `zuke.json` pins.
+
+interface EnginePinHost
+  What moving the pin reaches outside the process, injectable for tests.
+
+  entry(path: string): Promise<"file" | "missing" | "other">
+    What is at `path`, not following a link: a regular `file`, nothing
+    (`missing`), or `other` — a directory, or a link, which a write would
+    follow out of the project.
+  readText(path: string): Promise<string>
+    Read a regular text file.
+  writeText(path: string, text: string): Promise<void>
+    Write a text file, replacing what is there.
+  cliMeta(): Promise<unknown>
+    Fetch and parse `@zuke/cli`'s JSR `meta.json`, whose latest is the newest zuke.
+  binaryPin(version: string): Promise<BinaryPin>
+    Resolve the pin of a `zuke` release.
+
 interface ImportFlags extends SetupFlags
   Flags accepted by `zuke import` — the setup flags plus `--from`.
 
   from?: ImportSource
-    Force a source (`package.json` or `makefile`); auto-detected when unset.
+    Force a source (`package.json`, `makefile` or `pyproject`); auto-detected
+    when unset.
 
 interface InstallHost
   The process facts {@link installSource} reads, injectable so each install
@@ -26128,6 +27359,10 @@ interface ProjectHost
   What the project commands reach outside the process, injectable so they
   are testable without a real `deno`.
 
+  entry(path: string): Promise<"file" | "missing" | "other">
+    What is at `path`, not following a link: a regular `file`, nothing
+    (`missing`), or `other` — a directory, or a link, which a write would
+    follow out of the project.
   readText(path: string): Promise<string>
     Read a text file, rejecting when it cannot be read.
   writeText(path: string, text: string): Promise<void>
@@ -26136,6 +27371,14 @@ interface ProjectHost
     Remove a file.
   deno(denoArgs: string[], cwd: string): Promise<number>
     Run `deno <denoArgs>` in `cwd`, returning its exit code.
+  npm(npmArgs: string[], cwd: string): Promise<number>
+    Run `npm <npmArgs>` in `cwd`, a Node project's root, returning its exit
+    code. It changes `node_modules`, so it waits for another install there.
+  npmLockOnly?(npmArgs: string[], cwd: string): Promise<number>
+    Run `npm <npmArgs>` as {@link ProjectHost.npm} does, for arguments that
+    write the lockfile alone. It touches no `node_modules`, so it waits for no
+    install: `zuke relock` has emptied the lockfile by the time it runs this,
+    and must not leave it so. A host without it runs {@link ProjectHost.npm}.
   denoVersion(): string
     The version of the Deno that runs the command.
 
@@ -26149,6 +27392,13 @@ interface Prompter
   confirm(question: string): boolean
     Ask a yes/no question.
 
+interface SdkSetupOptions
+  What `--sdk python` scaffolds against.
+
+  pin: BinaryPin
+    The `zuke` release the launchers run; `zuke.json` pins the engine it
+    carries.
+
 interface SetupFlags
   Flags accepted by `zuke setup`.
 
@@ -26157,7 +27407,9 @@ interface SetupFlags
   yes: boolean
     Skip prompts and accept defaults.
   name?: string
-    Build class name for the starter `zuke.ts`.
+    Build class name for the starter build file.
+  buildFile?: string
+    The TypeScript build file's name (`--build-file`). Unset: ask, else `build.ts`.
   dir?: string
     Directory to scaffold into (defaults to the current directory).
   launcherName?: string
@@ -26167,10 +27419,19 @@ interface SetupFlags
   allowRun: boolean
     Register that server with `--allow-run`, so the agent may execute targets. Implies `mcp`.
   bootstrapDeno?: boolean
-    Which launchers to scaffold: `true` (`--bootstrap-deno`) for ones that
-    install a pinned, checksum-verified Deno when none is on `PATH`, `false`
-    (`--no-bootstrap-deno`) for ones that require it and fail closed. Unset:
-    ask when interactive, else take the default (bootstrap).
+    Which launchers to scaffold: `true` (`--bootstrap`) for ones that
+    download their pinned, checksum-verified runtime when it is missing —
+    Deno for a `zuke.ts` build, the `zuke` binary for a hosted one — `false`
+    (`--no-bootstrap`) for ones that require it on `PATH` and fail closed.
+    Unset: ask when interactive, else take the default (bootstrap).
+  sdk?: string
+    The SDK whose build to scaffold (`--sdk python`): a `build.py` the engine
+    runs, in place of a `zuke.ts`. Unset: a TypeScript build.
+  runtime?: string
+    The runtime of a TypeScript build (`--runtime deno|node`). Unset: the project's own, else Node; asked when interactive.
+  zuke?: string
+    The `zuke` release an SDK build's launchers run (`--zuke`), whose engine
+    `zuke.json` pins. Unset: this zuke's own release.
 
 interface SetupHost
   Injected side effects, so {@link runSetup} is unit-testable.
@@ -26240,6 +27501,10 @@ interface UpgradeHost extends InstallHost
     Whether this is Windows, where the running shim is a `.cmd` file.
   meta(): Promise<unknown>
     Fetch and parse `@zuke/cli`'s JSR `meta.json`.
+  binaryPin(version: string): Promise<BinaryPin>
+    Resolve the pin of `zuke` release `version`, which `zuke setup --sdk`
+    scaffolds a hosted build's launchers with and `zuke upgrade --engine`
+    moves them to: its archives' digests and the engine it carries.
   install(denoArgs: string[]): Promise<number>
     Run `deno <denoArgs>` to reinstall, returning its exit code.
   denoVersion(): string
@@ -26248,18 +27513,42 @@ interface UpgradeHost extends InstallHost
   readText(path: string): Promise<string>
     Read a text file, rejecting when it cannot be read.
 
-type BuildRunner = (root: string, args: string[], program?: string, env?: Readonly<Record<string, string>>) => Promise<number>
-  Runs `program <args>` from `root` — Deno when `program` is omitted, else the
-  project's launcher at that path — and resolves to its exit code: the
+interface WorkerTasksApi
+  The shape of {@link WorkerTasks}.
+
+  resolveProgram(program: string): Promise<string>
+    The executable to start a worker whose `sdk.command` begins with
+    `program`: for `uv`, the one on `PATH`, else the pinned uv `zuke`
+    installed, else that uv installed now (asking first on a terminal); any
+    other program unchanged. The `zuke` binary hands this to the engine as its
+    `resolveProgram`.
+
+    @param program
+        The first word of the build's `sdk.command`.
+
+    @throws {UvNotFoundError}
+        when there is no uv and none may be installed.
+
+type BinaryTarget = "aarch64-apple-darwin" | "x86_64-apple-darwin" | "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu" | "x86_64-pc-windows-msvc"
+  A platform a `zuke` release ships a binary for, as its archive names it.
+
+type BuildRunner = (root: string, args: string[], program?: string, env?: Readonly<Record<string, string>>, options?: BuildRunOptions) => Promise<number>
+  Runs `program <args>` from `root` — Deno when `program` is omitted,
+  {@link NODE} for a build file on Node, else the program at that path (this
+  binary, to run its built-in engine) — and resolves to its exit code: the
   injectable subprocess seam, so the forwarding is testable without a build.
-  `env` adds variables to the environment the child inherits.
+  `env` adds variables to the environment the child inherits, and `options`
+  says how the build is run.
 
 type DocRunner = (denoArgs: string[]) => Promise<number>
   Runs `deno doc <args>` — the injectable subprocess seam for
   {@link commandDoc}, so the command is testable without spawning `deno`.
 
-type ImportSource = "package.json" | "Makefile"
+type ImportSource = "package.json" | "Makefile" | "pyproject.toml"
   The kinds of project `zuke import` can read.
+
+type ProjectRuntime = "deno" | "node"
+  A runtime a project's build file can run on.
 
 ========================================================================
 # @zuke/codecov
@@ -26361,6 +27650,9 @@ await ClaudeTasks.run((s) =>
 ```
 @module
 
+const CLAUDE_RELEASES_URL: "https://downloads.claude.ai/claude-code-releases"
+  Where Claude Code's native releases are published.
+
 const ClaudeTasks: ClaudeTasksApi
   Typed task functions for the Claude Code CLI.
 
@@ -26382,6 +27674,42 @@ class ClaudeConfigSettings extends ClaudeCommandSettings
   override protected group(): string
     The leading subcommand group token: `"config"`.
 
+class ClaudeInstallSettings
+  Fluent settings for {@link ClaudeTasks.install}: the release to install and
+  where to put it. {@link version} is required.
+
+  version_?: string
+    The exact release to install. Set by {@link version}.
+  destDir_?: PathLike
+    The install directory. Set by {@link destDir}.
+  checksums_?: Readonly<Record<string, string>>
+    Pinned SHA-256s, by platform name. Set by {@link checksums}.
+  platform_?: InstallPlatform
+    The platform to install for. Set by {@link platform}.
+  download_?: DownloadFn
+    The downloader. Set by {@link download}.
+  fetchManifest_?: ManifestFetcher
+    The manifest fetcher. Set by {@link fetchManifest}.
+  version(version: string): this
+    The exact release, such as `"2.1.337"`. A channel such as `latest` is
+    refused: a build installs the same CLI every time it runs.
+  destDir(dir: PathLike): this
+    The directory to install `claude` into. Defaults to a per-version
+    directory under `.zuke/tools`, so two versions never share a path.
+  checksums(byPlatform: Readonly<Record<string, string>>): this
+    Pin the binary's SHA-256 for each platform, keyed by the release's
+    platform name (`linux-x64`, `darwin-arm64`, `win32-x64`, …). With a pin
+    the release manifest is not fetched, so the integrity check does not
+    rest on the download host. Without one, the checksum the release's
+    `manifest.json` records is used; a platform missing from the pins is
+    refused, never installed unchecked.
+  platform(platform: InstallPlatform): this
+    Install for this platform rather than the host's.
+  download(fn: DownloadFn): this
+    Override the downloader (an HTTPS download by default; a test seam).
+  fetchManifest(fn: ManifestFetcher): this
+    Override how the release manifest is fetched (a test seam).
+
 class ClaudeMcpSettings extends ClaudeCommandSettings
   Settings for a `claude mcp …` invocation (manage MCP servers).
 
@@ -26395,7 +27723,8 @@ class ClaudeRunSettings extends ToolSettings
   override protected defaultTool(): string
     The underlying executable: `claude`.
   prompt(text: string): this
-    The prompt to run non-interactively. Required.
+    The prompt to run non-interactively, as the `--print` argument. One of
+    this or {@link stdinPrompt} is required.
   model(id: string): this
     Pin the model by name or alias, e.g. `model("sonnet")` (`--model`).
   fallbackModel(id: string): this
@@ -26430,6 +27759,35 @@ class ClaudeRunSettings extends ToolSettings
     Resume a conversation, optionally by session id (`--resume`).
   verbose(): this
     Emit verbose logging (`--verbose`).
+  stdinPrompt(text: string): this
+    Send the prompt on standard input instead of as an argument — `claude --print` with no prompt operand reads it from stdin. For a prompt too
+    large for a command line, or one that should not appear in the process
+    table. With a {@link prompt} too, both are sent, as `cat file | claude -p "question"` sends both: the prompt operand, and stdin as its input.
+  systemPrompt(text: string): this
+    Replace the default system prompt entirely (`--system-prompt`).
+  jsonSchema(schema: string): this
+    Validate the final answer against a JSON Schema, given as JSON text
+    (`--json-schema`). With `outputFormat("json")` the validated value is the
+    result's `structured_output` field.
+  tools(...names: string[]): this
+    The built-in tools to make available (`--tools`). Called with no names it
+    renders `--tools ""`, which makes none available.
+  effort(level: ClaudeEffort): this
+    The effort level for the session (`--effort`).
+  safeMode(): this
+    Start with every customization — CLAUDE.md, skills, plugins, hooks, MCP
+    servers, custom agents — disabled (`--safe-mode`). Unlike `--bare`,
+    subscription (OAuth) authentication keeps working.
+  noSessionPersistence(): this
+    Don't save the session to disk (`--no-session-persistence`).
+  strictMcpConfig(): this
+    Only use MCP servers from `--mcp-config` (`--strict-mcp-config`).
+  settingSources(...sources: ClaudeSettingSource[]): this
+    The setting sources to load (`--setting-sources`). Called with none it
+    renders `--setting-sources ""`, which loads no user, project or local
+    settings file.
+  override protected stdinInput(): string | undefined
+    The prompt set with {@link stdinPrompt}, written to the CLI's stdin.
   override protected buildArgs(): string[]
     Assemble the `claude --print` argv.
 
@@ -26452,6 +27810,21 @@ interface ClaudeTasksApi
     Manage configuration (`claude config …`).
   update(configure?: Configure<ClaudeUpdateSettings>): Promise<CommandOutput>
     Self-update the CLI (`claude update`).
+  install(configure: Configure<ClaudeInstallSettings>): Promise<AbsolutePath>
+    Install the CLI from Claude Code's native release, the binary its own
+    installer downloads, and resolve to the installed `claude`. The download
+    is checked against a SHA-256 before it is installed: the one
+    {@link ClaudeInstallSettings.checksums} pins, or else the one the
+    release's manifest records. Nothing runs at install time. Point a task at
+    the result with `.toolPath(...)`.
+
+    ```ts
+    const claude = await ClaudeTasks.install((s) => s.version("2.1.337"));
+    await ClaudeTasks.run((s) => s.toolPath(String(claude)).prompt("hi"));
+    ```
+
+type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max"
+  Effort level for a run (`--effort`).
 
 type ClaudeInputFormat = "text" | "stream-json"
   Input format for a headless `claude --print` run (`--input-format`).
@@ -26461,6 +27834,13 @@ type ClaudeOutputFormat = "text" | "json" | "stream-json"
 
 type ClaudePermissionMode = "default" | "acceptEdits" | "bypassPermissions" | "plan"
   Permission mode for a run (`--permission-mode`).
+
+type ClaudeSettingSource = "user" | "project" | "local"
+  A settings file the CLI can load (`--setting-sources`).
+
+type ManifestFetcher = (url: string) => Promise<unknown>
+  Fetches a release's `manifest.json` and returns it parsed: an HTTPS fetch
+  in production, a fake in tests.
 
 ========================================================================
 # @zuke/codex
@@ -26958,6 +28338,8 @@ abstract class ReleasePleaseSettings extends ToolSettings
 
   override protected defaultTool(): string
     The default binary name, `release-please`.
+  override protected defaultResolution(): ToolResolution
+    Resolve the binary from `node_modules/.bin` by default — release-please is an npm-distributed tool.
   abstract protected subcommand(): string
     The subcommand token, e.g. `release-pr`.
   token(value: string): this
@@ -27264,6 +28646,9 @@ function suppressions(configure?: Configure<Suppressions>): Suppressions
   file and inline fingerprints can be set inline — e.g.
   `suppressions((s) => s.file(".zuke/suppress.json").add("abc"))`.
 
+const AiTasks: AiTasksApi
+  Typed task functions over the reviewers, for a build that calls rather than declares them.
+
 class AgentFixer implements Remediation
   A fluent agent fixer. Construct one via {@link agentFixer} with a runner, and
   attach it to a target with `.recoverWith(...)`. Diagnose/report defaults are
@@ -27513,6 +28898,16 @@ class AiReviewError extends Error
   override name: string
     The error name.
 
+class ApprovalSettings
+  Fluent settings for `Reviewer.approve`.
+
+  requestChanges(enabled: boolean): this
+    Also request changes while the review has open findings — any finding,
+    gating or not — so the pull request shows "changes requested" until a
+    clean review replaces it with an approval.
+  requestChanges_(): boolean
+    Whether `.requestChanges()` is set.
+
 class Budget
   A running token and cost budget for AI provider calls. Build one with
   {@link budget}, set caps with the fluent setters, then fold each call's usage
@@ -27629,6 +29024,25 @@ class DiscussionSettings
   threads_(): boolean
     INTERNAL: whether findings are also anchored to review threads.
 
+class FallbackSettings
+  Settings for a reviewer's fallback, configured through
+  `Reviewer.fallback((f) => …)`. `.provider(...)` and `.apiKey(...)` are
+  required for the fallback to be used; the model defaults to the provider's
+  recommended one.
+
+  get provider_(): Provider | undefined
+    The fallback's provider, once `.provider(...)` has been called.
+  get apiKey_(): AnyParameter | string | undefined
+    The fallback's key (a parameter — for its env var — or a literal).
+  provider(provider: Provider): this
+    Set the fallback's provider.
+  apiKey(apiKey: AnyParameter | string): this
+    Set the fallback's key, from a secret parameter or a literal string.
+  model(model: string): this
+    Override the fallback's model (default: the provider's recommended).
+  get model_(): string | undefined
+    INTERNAL: the configured model, if `.model(...)` was called.
+
 class GateSettings
   Fluent gate configuration passed to {@link "./reviewer.ts".Reviewer.failWhen}.
 
@@ -27698,11 +29112,23 @@ class ReviewCommandSettings
     Other comment commands that also start a run, matched like {@link text}.
     Same alphabet.
   secrets(...secrets: ReviewSecret[]): this
-    Pass these repository secrets to the command job's review step as env vars
-    — the build's parameters, whose env names the workflow reads off them, or
-    plain names. Only the command job receives them; the `pull_request` job is
-    unchanged. Secrets both jobs should hold go on
-    {@link AiReviewWorkflowSpec.secrets} instead.
+    Pass these repository secrets to the command's review step as env vars —
+    the build's parameters, whose env names the workflow reads off them, or
+    plain names. Only the command's review job receives them; the
+    `pull_request` job is unchanged. Secrets both jobs should hold go on
+    {@link AiReviewWorkflowSpec.secrets} instead. With
+    {@link AiReviewWorkflowSpec.push} set to `"trusted"` the push job runs the
+    base branch's code, not the pull request's, and receives these too.
+
+    A command that adds a secret the `pull_request` job lacks reviews in its
+    own job on every pull request, and that job holds no `actions: write`.
+    Only when every secret it names is also on the `pull_request` job does it
+    re-run that job's review: the re-run would otherwise drop what the secret
+    enables. Then the commenter check and the re-run get a job of their own,
+    `commandPreflight`, the only one granted `actions: write`, and it holds
+    the workflow token alone, none of these secrets. GitHub grants
+    permissions per job, so the review job that holds them, `commandReview`,
+    runs after it without that scope.
   role(role: CommandRole): this
     The least repository role a commenter needs to start a run — `"read"`,
     `"triage"`, `"write"` (the default: push access), `"maintain"` or
@@ -27714,6 +29140,27 @@ class ReviewCommandSettings
     Logins admitted to start a run whatever their role — an outside
     contributor the project trusts, say. Checked before the collaborators API
     is asked.
+
+class ReviewSettings
+  The reviewers one `AiTasks.review` runs, as `.validateBefore(a, b)` would
+  run them, and the target they review for.
+
+  target(name: string): this
+    The target the reviewers are attached to, named in their output; `review` by default.
+  generic(configure?: Configure<Reviewer>): this
+    Add a code-quality reviewer, as {@link genericReviewer} makes it.
+  security(configure?: Configure<Reviewer>): this
+    Add a security reviewer, as {@link securityReviewer} makes it.
+  secrets(configure?: Configure<Reviewer>): this
+    Add a leaked-secrets reviewer, as {@link secretsReviewer} makes it.
+  correctness(configure?: Configure<Reviewer>): this
+    Add a correctness reviewer, as {@link correctnessReviewer} makes it.
+  license(configure?: Configure<Reviewer>): this
+    Add a license reviewer, as {@link licenseReviewer} makes it.
+  get target_(): string
+    The target name.
+  get reviewers_(): readonly Reviewer[]
+    The reviewers, in the order they were added.
 
 class Reviewer implements Validation
   A fluent AI reviewer. Construct one via {@link securityReviewer} (and the
@@ -27729,6 +29176,8 @@ class Reviewer implements Validation
     The model provider, once `.provider(...)` has been called.
   get apiKey_(): AnyParameter | string | undefined
     The configured API key (a parameter — for its env var — or a literal).
+  get fallback_(): FallbackSettings | undefined
+    The fallback route, once `.fallback(...)` has been called.
   get commentEnabled_(): boolean
     Whether `.comment()` is set — i.e. this reviewer posts to the PR.
   get commentToken_(): CommentTokenSource | undefined
@@ -27742,6 +29191,22 @@ class Reviewer implements Validation
     Set the API key, from a secret parameter or a literal string (required).
   model(model: string): this
     Override the model (default: the provider's recommended model).
+  fallback(configure: Configure<FallbackSettings>): this
+    Where to send the review when the primary provider cannot: its key is
+    missing, or its call fails — a subscription out of quota, a CLI that is
+    missing or errors, an API still failing after its retries. Every call of
+    the review (the assessment, verify, adjudication, the reworded-finding
+    check) falls back the same way, and the report says when one did, and
+    why, so a stand-in review is never mistaken for the primary's.
+
+    ```ts
+    r.provider("claude-code").apiKey(this.claudeToken)
+      .fallback((f) => f.provider("openai").apiKey(this.openaiKey));
+    ```
+
+    Pairs with `claude-code`: a subscription's usage limit is a failure an API
+    key does not share. With `.skipIfKeyMissing()`, the review skips only when
+    neither key is set.
   effort(effort: Effort): this
     Set the thinking-effort hint (honoured by Claude; ignored elsewhere).
   criteria(criteria: string): this
@@ -27819,6 +29284,13 @@ class Reviewer implements Validation
     remember its result, since a review posts more than once. The generated
     workflow cannot name a secret for a function, so it passes the host's
     default token alongside, for the function to fall back to.
+  withholdEnv(...secrets: (AnyParameter | string)[]): this
+    Secrets a CLI provider's tool must not see, as the parameters that read
+    them or as variable names — the build's other credentials, such as a
+    GitHub App's private key a {@link commentToken} function mints with. The
+    CLI is handed the subscription token alone: the runner's own tokens, the
+    fallback's key and a parameter comment token are withheld without being
+    named here. Repeated calls add to the list.
   githubToken(token: CommentTokenSource): this
     Backwards-compatible alias for {@link commentToken}.
   reactions(enabled: boolean): this
@@ -27834,6 +29306,28 @@ class Reviewer implements Validation
     GitLab have the reactions; on Azure DevOps and Bitbucket this is a no-op.
     `false` turns all of it off, as does `.quiet()`, under which the reviewer
     does not speak on the pull request.
+  approve(configure?: Configure<ApprovalSettings>): this
+    Submit a review decision on the pull request as the comment token: approve
+    it when the review is clean, and withdraw that approval when a later run
+    is not. Clean means the whole diff reviewed (nothing truncated, no changed
+    file left out by the globs), a gate that passed, and no finding left open
+    or accepted by a maintainer — an accepted finding is a known issue kept on
+    purpose, so a person approves. A finding fixed, refuted, or dismissed on
+    a rebuttal is resolved. With `.requestChanges()` in `configure`, also
+    request changes while findings are open; the next review with nothing
+    open lifts the request, and replaces it with an approval when it can.
+
+    The decision is the run's: in a panel (see {@link comment}) it covers
+    every member once any of them sets this, approves only when every member
+    is clean, and requests changes for any member's open finding. It is pinned
+    to the head behind the pull request's merge commit and submitted only
+    while that commit is still the head; approvals on older commits are
+    withdrawn as each run starts. A literal `.diff((d) => d.text(...))` never
+    decides, and nor does a pull request opened by the account the review
+    posts as, which the host would refuse. Needs `.comment()`. GitHub only
+    for now; elsewhere it warns and does nothing. Best-effort: a decision
+    that does not go through is never a failed review; the review comment
+    says why, under its verdict.
   badge(emoji: string): this
     The emoji that marks this reviewer's findings — in the combined comment
     the reviewers of one target share (see {@link comment}), and on the review
@@ -27845,6 +29339,11 @@ class Reviewer implements Validation
     Suppress the findings printout and the job-summary section.
   fetch(impl: typeof fetch): this
     The `fetch` implementation for the API call (test seam).
+  runTool(impl: ToolRunner): this
+    How a CLI provider's tool is run, e.g. `claude-code`'s (test seam).
+  installCli(impl: CliInstaller): this
+    How a CLI provider's tool is installed, resolving to its path (test seam;
+    `claude-code` installs its pinned release otherwise).
   exec(run: (argv: string[]) => Promise<string>): this
     The `git` runner used to produce the diff (test seam).
   env(reader: EnvReader): this
@@ -27939,7 +29438,10 @@ class Reviewer implements Validation
   async preflight(context: ValidationContext): Promise<void>
     The run's preflight: on a comment-started run, refuse a commenter who may
     not start a review before any target — a dependency included — has
-    started (see {@link Validation.preflight}). A no-op on any other run.
+    started (see {@link Validation.preflight}), and, for an admitted command
+    the generated workflow lets stand in for the pull request's own review,
+    re-run that review and set the step's `rerun=true` output. A no-op on any
+    other run.
   async validate(context: ValidationContext): Promise<void>
     Run the review and gate the build. Throws an {@link AiReviewError} when the
     gate trips (or on a configuration/API error with `onError: "fail"`).
@@ -28030,15 +29532,17 @@ interface AiReviewWorkflowSpec
   secrets?: readonly ReviewSecret[]
     Repository secrets every review step receives as env vars of the same
     name, beyond the reviewers' own keys and the host token — on the
-    pull-request job and, with a {@link command}, the command job alike. The
-    case for it is a GitHub App the build mints its `.commentToken(...)`
-    from: the Actions token may post a review and reply in its threads, but
+    pull-request job and, with a {@link command}, the command's review job
+    alike. The command's preflight job, which checks the commenter and is the
+    only job granted `actions: write`, never receives them. The case for it
+    is a GitHub App the build mints its `.commentToken(...)` from: the
+    Actions token may post a review and reply in its threads, but
     GitHub refuses it the mutation that resolves a thread, so a review
     that closes the threads it answers needs the App's token on the job that
     answers most of them, the pull-request job. Name secrets here only for a
     repository whose pull-request job you would hand them to: it executes the
     pull request's own build, so everyone who can push a branch can read what
-    it holds. Secrets for the command job alone go on
+    it holds. Secrets for the command's review job alone go on
     {@link ReviewCommandSettings.secrets}.
 
     Each is the build's parameter — its env name is read off it, so a rename
@@ -28073,6 +29577,53 @@ interface AiReviewWorkflowSpec
       command: (c) => c.text("@zuke-build review"),
     });
     ```
+  push?: ReviewPushMode
+    Which code the review a push starts runs — see {@link ReviewPushMode}.
+    Defaults to `"untrusted"`, the pull request's own checkout. GitHub only.
+
+    `"trusted"` makes the push-started review the one that can approve. It
+    listens on `pull_request_target` (opened, synchronize, reopened,
+    ready_for_review) and runs only for a pull request whose head is a branch
+    of this repository. It checks out the base branch — never the pull
+    request's head — runs that build, and reviews the pull request as data
+    through `ZUKE_REVIEW_PR`, exactly as the command's review does; so
+    {@link fetchBase} and {@link baseBranch} do not apply to it. It holds the
+    command's secrets too, the App key `.approve(...)` needs included. A fork's
+    pull request gets no push review; a maintainer's command reviews it.
+
+    It approves only when the command would admit both the pull request's
+    author and everyone who pushed to its branch: the same
+    {@link ReviewCommandSettings.role} and
+    {@link ReviewCommandSettings.users}, `"write"` without a command. For
+    anyone else, a bot included, the review still runs and reports, and the
+    approval waits for a command from someone the command admits.
+
+    It also makes a command's review the newest-wins run: an admitted command
+    that arrives while a review of the pull request is running or queued
+    cancels that review instead of queueing a second model run behind it, and
+    a push still cancels whatever review is in flight. The commenter is
+    checked in a job of its own first, outside the concurrency group, so a
+    refused command cancels nothing.
+
+    ```ts
+    aiReviewWorkflow({
+      reviewers: [this.security],
+      push: "trusted",
+      command: (c) => c.secrets(this.appId, this.appKey),
+    });
+    ```
+
+interface AiTasksApi
+  The tasks of {@link AiTasks}.
+
+  review(configure: Configure<ReviewSettings>): Promise<void>
+    Run the configured reviewers as peers of one target, in order. Throws when
+    a reviewer's gate trips, as the target it guards would fail.
+  preflight(configure: Configure<ReviewSettings>): Promise<void>
+    Run the reviewers' preflight: on a comment-started run, refuse a commenter
+    who may not start a review, and for an admitted command the generated
+    workflow lets stand in for the pull request's own review, re-run that
+    review and set the step's `rerun=true` output. A no-op on any other run.
 
 interface Assessment
   The structured result of a review.
@@ -28247,6 +29798,11 @@ type AgentRunner = (context: AgentContext) => Promise<AgentResult> | AgentResult
 type AssessmentType = "generic" | "security" | "secrets" | "correctness" | "license"
   The kind of review an assessment performs.
 
+type CliInstaller = () => Promise<string>
+  Installs the Claude Code CLI and resolves to the binary's path:
+  {@link ClaudeTasks.install} of the pinned release in production, a fake in
+  tests.
+
 type CommandRole = "read" | "triage" | "write" | "maintain" | "admin"
   A repository role a commenter may hold, as GitHub's collaborators API
   reports it (`role_name`) — see `ReviewCommandSettings.role`.
@@ -28269,8 +29825,24 @@ type EnvReader = (name: string) => string | undefined
 type GateRule = { kind: "score"; value: number; } | { kind: "severity"; value: Severity; }
   A configured rule for {@link "./reviewer.ts".Reviewer.failWhen}.
 
-type Provider = "claude" | "openai" | "gemini"
-  A supported model provider.
+type Provider = "claude" | "openai" | "gemini" | "claude-code"
+  A supported model provider. `claude`, `openai` and `gemini` call the vendor's
+  HTTP API with an API key; `claude-code` runs the Claude Code CLI with a
+  Claude subscription's token (`claude setup-token`) instead of API credits.
+
+type ReviewPushMode = "untrusted" | "trusted"
+  Which code the GitHub review a push starts runs, set by
+  {@link AiReviewWorkflowSpec.push}:
+
+  - `"untrusted"` (the default) — a `pull_request` job that runs the pull
+    request's own checkout and build. It holds the reviewers' keys and
+    {@link AiReviewWorkflowSpec.secrets}, never the command's own secrets,
+    so it cannot hold a GitHub App key and cannot approve.
+  - `"trusted"` — a `pull_request_target` job that runs the base branch's
+    checkout and build, never the pull request's, reviews the pull request
+    as data through `ZUKE_REVIEW_PR`, and holds the same secrets as the
+    command's review job, so a reviewer's `.approve(...)` applies on push.
+    Same-repository pull requests only: a fork's is never reviewed on push.
 
 type ReviewSecret = AnyParameter | string
   A repository secret named to a workflow: the build's parameter, or its name.
@@ -28299,6 +29871,10 @@ type RunScope = "local" | "ci" | "both"
 
 type Severity = "none" | "low" | "medium" | "high" | "critical"
   A severity level, ordered `none` < `low` < `medium` < `high` < `critical`.
+
+type ToolRunner = (settings: ToolSettings) => Promise<CommandOutput>
+  Runs a configured tool and returns its output: `settings.run()` in
+  production, a fake in tests (the seam that keeps them hermetic).
 
 ========================================================================
 # @zuke/otel
@@ -28431,10 +30007,14 @@ const QrTasks: QrTasksApi
 class QrCapacityError extends Error
   Thrown when the text does not fit the largest symbol at the requested level.
 
-  constructor(readonly bytes: number, readonly level: ErrorCorrectionLevel)
+  constructor(bytes: number, level: ErrorCorrectionLevel)
     Build the error for a text of `bytes` UTF-8 bytes refused at `level`.
   override name: string
     The error's class name, for `instanceof`-free identification.
+  readonly bytes: number
+    The UTF-8 length of the text that was refused.
+  readonly level: ErrorCorrectionLevel
+    The error-correction level the text was refused at.
 
 class QrSettings
   Configuration for encoding and rendering a QR code, set through a lambda
@@ -28599,10 +30179,16 @@ class AppStoreConnectError extends Error
   message names the request and every error the API listed; it never carries
   the API key or the token signed with it.
 
-  constructor(readonly request: string, readonly status: number, readonly errors: ReadonlyArray<AppStoreConnectErrorDetail>)
+  constructor(request: string, status: number, errors: ReadonlyArray<AppStoreConnectErrorDetail>)
     Build the error from the request, the status and the API's errors.
   override name: string
     The error name.
+  readonly request: string
+    The request, e.g. `GET /v1/apps`.
+  readonly status: number
+    The HTTP status.
+  readonly errors: ReadonlyArray<AppStoreConnectErrorDetail>
+    The errors the response listed, possibly none.
 
 class AppStoreConnectSettings
   Settings for a task that calls the App Store Connect API with an API key
@@ -28648,7 +30234,7 @@ class AppStoreConnectSettings
   fetch(fetcher: typeof fetch): this
     Send with this `fetch` instead of the global one — the seam tests use.
   readEnv(reader: (name: string) => string | undefined): this
-    Read environment variables through `reader` instead of `Deno.env`.
+    Read environment variables through `reader` instead of the process environment.
   sleep(sleeper: (ms: number) => Promise<void>): this
     Wait through `sleeper` instead of a timer — the seam tests use.
   now(clock: () => number): this
@@ -28794,13 +30380,15 @@ class KeychainCleanupError extends Error
   one that threw. When the callback had already failed, that error is the
   {@link Error.cause}, so neither is lost.
 
-  constructor(readonly failures: ReadonlyArray<KeychainCleanupFailure>, options?: ErrorOptions)
+  constructor(failures: ReadonlyArray<KeychainCleanupFailure>, options?: ErrorOptions)
     Build the error from the failed cleanup steps and, when setup or the
     callback had failed first, `{ cause }` holding that error — whatever was
     thrown, `undefined` included, since its presence is what records that the
     callback failed.
   override name: string
     The error name.
+  readonly failures: ReadonlyArray<KeychainCleanupFailure>
+    Each cleanup step that threw, in the order they ran.
 
 class KeychainError extends Error
   Raised by `SecurityTasks.temporaryKeychain` when the keychain cannot be set
@@ -28817,10 +30405,14 @@ class NotarizationError extends Error
   status and lists the issues from the submission's notarization log, which
   the task fetched with the same credentials.
 
-  constructor(readonly submission: NotarytoolSubmission, readonly log: NotarytoolLog | undefined)
+  constructor(submission: NotarytoolSubmission, log: NotarytoolLog | undefined)
     Build the error from the finished submission and, if fetched, its log.
   override name: string
     The error name.
+  readonly submission: NotarytoolSubmission
+    The submission as `notarytool submit` reported it.
+  readonly log: NotarytoolLog | undefined
+    The submission's notarization log, or `undefined` if it could not be fetched.
 
 class NotarytoolHistorySettings extends NotarytoolSettings
   Settings for `xcrun notarytool history`.
@@ -28856,10 +30448,12 @@ class NotarytoolOutputError extends Error
   an older Xcode, a crash, or output that is not a notarytool result at all.
   The raw output is kept on the error rather than in its message.
 
-  constructor(message: string, readonly stdout: string)
+  constructor(message: string, stdout: string)
     Build the error from a description of the problem and the raw stdout.
   override name: string
     The error name.
+  readonly stdout: string
+    What notarytool printed on stdout.
 
 abstract class NotarytoolSettings extends ToolSettings
   The shared settings of every `xcrun notarytool` subcommand: the credentials,
@@ -29508,7 +31102,7 @@ interface ProvisioningHost
   writeFile(path: string, data: Uint8Array): Promise<void>
     Write a file, replacing one that exists.
   remove(path: string): Promise<void>
-    Remove a file.
+    Remove a file; one that is already gone is not an error.
   exists(path: string): Promise<boolean>
     Whether a file exists.
   home(): string
@@ -29735,10 +31329,12 @@ class GooglePlayError extends Error
   refused request, Google's own error message; it never carries the
   service-account key or an access token.
 
-  constructor(message: string, readonly status?: number)
+  constructor(message: string, status?: number)
     Build the error from its message and, for a refused request, the HTTP status.
   override name: string
     The error name.
+  readonly status?: number
+    The HTTP status of the refused request, or `undefined` when no request was refused.
 
 class GooglePlaySettings
   Settings for `GooglePlayTasks.upload`.
@@ -29803,7 +31399,7 @@ class GooglePlaySettings
   fetch(fetcher: typeof fetch): this
     Send with this `fetch` instead of the global one — the seam tests use.
   readEnv(reader: (name: string) => string | undefined): this
-    Read environment variables through `reader` instead of `Deno.env`.
+    Read environment variables through `reader` instead of the process environment.
   now(clock: () => number): this
     Read the time from `clock` (epoch ms) instead of `Date.now`.
   log(sink: (line: string) => void): this
@@ -29965,7 +31561,7 @@ class SignPathConnectionSettings
   fetch(fetcher: typeof fetch): this
     Send with this `fetch` instead of the global one — the seam tests use.
   readEnv(reader: (name: string) => string | undefined): this
-    Read environment variables through `reader` instead of `Deno.env`.
+    Read environment variables through `reader` instead of the process environment.
   sleep(sleeper: (ms: number) => Promise<void>): this
     Wait through `sleeper` instead of a timer — the seam tests use.
   now(clock: () => number): this

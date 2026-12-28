@@ -22,21 +22,24 @@
  * @module
  */
 
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
-import { Build, target } from "../../packages/core/mod.ts";
+  Build,
+  FileTasks,
+  RuntimeTasks,
+  target,
+} from "../../packages/core/mod.ts";
 import { NotarytoolTasks, SecurityTasks } from "../../packages/apple/mod.ts";
 import {
   fakeNotarytool,
   writeFakeSecurity,
-} from "../../packages/apple/tests/_fake_tool.ts";
+} from "../support/apple/_fake_tool.ts";
 import {
   defaultKeychainHost,
   type KeychainHost,
 } from "../../packages/apple/src/keychain_host.ts";
-import { runCli } from "./_harness.ts";
+import { runCli, withoutMaskDirectives } from "./_harness.ts";
 
 const LOGIN = "/Users/ci/Library/Keychains/login.keychain-db";
 const HASH = "0123456789ABCDEF0123456789ABCDEF01234567";
@@ -68,36 +71,38 @@ async function inFakeSecurityDir(
   >,
   fn: () => Promise<void>,
 ): Promise<void> {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-it-apple-" });
-  const previous = Deno.cwd();
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-it-apple-")
+  );
+  const previous = RuntimeTasks.cwd();
   try {
     await writeFakeSecurity(dir, { ...SECURITY, ...overrides });
-    Deno.chdir(dir);
+    RuntimeTasks.chdir(dir);
     await fn();
   } finally {
-    Deno.chdir(previous);
-    await Deno.remove(dir, { recursive: true });
+    RuntimeTasks.chdir(previous);
+    await FileTasks.remove(dir, { recursive: true });
   }
 }
 
 /** Whether `path` exists. */
 async function exists(path: string): Promise<boolean> {
   try {
-    await Deno.stat(path);
+    await FileTasks.stat(path);
     return true;
   } catch {
     return false;
   }
 }
 
-Deno.test("a target signs from a temporary keychain that is gone afterwards", async () => {
+test("a target signs from a temporary keychain that is gone afterwards", async () => {
   await inFakeSecurityDir({}, async () => {
     let seen = { keychain: "", hash: "", certificateWasPrivate: false };
     class Sign extends Build {
       sign = target().executes(async () => {
         await SecurityTasks.temporaryKeychain(
           (s) =>
-            s.toolPath(Deno.execPath()).certificate(P12_BASE64)
+            s.toolPath(RuntimeTasks.execPath()).certificate(P12_BASE64)
               .certificatePassword(P12_PASSWORD),
           async ({ keychain, identity }) => {
             const dir = keychain.slice(0, keychain.lastIndexOf("/"));
@@ -122,11 +127,14 @@ Deno.test("a target signs from a temporary keychain that is gone afterwards", as
       await exists(seen.keychain.slice(0, seen.keychain.lastIndexOf("/"))),
       false,
     );
-    assertEquals(`${out}${err}`.includes(P12_PASSWORD), false);
+    assertEquals(
+      withoutMaskDirectives(`${out}${err}`).includes(P12_PASSWORD),
+      false,
+    );
   });
 });
 
-Deno.test("a failing keychain step fails the target, masks the password, and still cleans up", async () => {
+test("a failing keychain step fails the target, masks the password, and still cleans up", async () => {
   await inFakeSecurityDir({
     "unlock-keychain": { stderr: "SecKeychainUnlock: bad password", code: 51 },
   }, async () => {
@@ -143,7 +151,7 @@ Deno.test("a failing keychain step fails the target, masks the password, and sti
       sign = target().executes(async () => {
         await SecurityTasks.temporaryKeychain(
           (s) =>
-            s.toolPath(Deno.execPath()).certificate(P12_BASE64)
+            s.toolPath(RuntimeTasks.execPath()).certificate(P12_BASE64)
               .certificatePassword(P12_PASSWORD).host(recording),
           () => Promise.resolve(),
         );
@@ -175,7 +183,7 @@ Deno.test("a failing keychain step fails the target, masks the password, and sti
   });
 });
 
-Deno.test("a rejected notarization fails the target with the log's issues", async () => {
+test("a rejected notarization fails the target with the log's issues", async () => {
   const id = "2efe2717-52ef-43a5-96dc-0797e4ca1041";
   const dir = await fakeNotarytool({
     submit: {
@@ -194,7 +202,7 @@ Deno.test("a rejected notarization fails the target with the log's issues", asyn
     class Release extends Build {
       notarize = target().executes(async () => {
         await NotarytoolTasks.submit((s) =>
-          s.toolPath(Deno.execPath()).cwd(dir).file("dist/a.zip")
+          s.toolPath(RuntimeTasks.execPath()).cwd(dir).file("dist/a.zip")
             .keychainProfile("ci").wait().timeout("30m")
         );
       });
@@ -207,11 +215,11 @@ Deno.test("a rejected notarization fails the target with the log's issues", asyn
     );
     assertStringIncludes(err, "error: The binary is not signed.");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("an accepted notarization passes the target and returns the result", async () => {
+test("an accepted notarization passes the target and returns the result", async () => {
   const id = "4b8c1c8e-0000-4000-8000-000000000000";
   const dir = await fakeNotarytool({
     submit: {
@@ -224,7 +232,7 @@ Deno.test("an accepted notarization passes the target and returns the result", a
     class Release extends Build {
       notarize = target().executes(async () => {
         const result = await NotarytoolTasks.submit((s) =>
-          s.toolPath(Deno.execPath()).cwd(dir).file("dist/a.zip")
+          s.toolPath(RuntimeTasks.execPath()).cwd(dir).file("dist/a.zip")
             .keychainProfile("ci").wait()
         );
         status = result.status;
@@ -234,6 +242,6 @@ Deno.test("an accepted notarization passes the target and returns the result", a
     assertEquals(code, 0, err);
     assertEquals(status, "Accepted");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });

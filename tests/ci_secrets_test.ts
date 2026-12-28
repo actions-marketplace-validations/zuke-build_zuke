@@ -22,27 +22,26 @@
  * @module
  */
 
-import { assertEquals } from "../packages/core/tests/_assert.ts";
-import { isRecord, jobsOf, readWorkflow, stepsOf } from "./_workflow.ts";
+import { FileTasks } from "@zuke/core";
+import { test } from "./_testing.ts";
+import { assertEquals } from "./_assert.ts";
+import {
+  isRecord,
+  jobsOf,
+  readWorkflow,
+  secretsOf,
+  stepsOf,
+} from "./_workflow.ts";
 
 const CI = ".github/workflows/ci.yml";
 const AI_REVIEW = ".github/workflows/ai-review.yml";
-
-/** Every `secrets.NAME` a job's own text refers to, sorted and deduplicated. */
-function secretsOf(job: Record<string, unknown>): string[] {
-  const names = new Set<string>();
-  for (const match of JSON.stringify(job).matchAll(/secrets\.([A-Z0-9_]+)/g)) {
-    names.add(match[1]);
-  }
-  return [...names].sort();
-}
 
 /** Every job in a committed workflow, keyed by id. */
 function jobs(path: string): Map<string, Record<string, unknown>> {
   return jobsOf(readWorkflow(path));
 }
 
-Deno.test("only the gate job in ci.yml holds secrets", async (t) => {
+test("only the gate job in ci.yml holds secrets", async (t) => {
   const found = new Map(
     [...jobs(CI)].map(([id, job]) => [id, secretsOf(job)]),
   );
@@ -64,7 +63,7 @@ Deno.test("only the gate job in ci.yml holds secrets", async (t) => {
   });
 });
 
-Deno.test("the ai-review jobs hold only what posting a review needs", () => {
+test("the ai-review jobs hold only what posting a review needs", () => {
   // The reviewers' key, the workflow token, and the zuke-build App's
   // credentials — the last because GitHub refuses the Actions token the
   // mutation that resolves a review thread (#631), so the job that answers a
@@ -72,7 +71,10 @@ Deno.test("the ai-review jobs hold only what posting a review needs", () => {
   // pull-request job is the widening `docs/assurance-case.md` records under
   // the write-access adversary: maintainers can already read every repository
   // secret from a branch they push, and a fork's run receives none.
+  // The reviewers run on the Claude subscription token and fall back to the
+  // OpenAI key, so the job holds both.
   const expected = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "GITHUB_TOKEN",
     "OPENAI_API_KEY",
     "ZUKE_BUILD_APP_ID",
@@ -85,11 +87,30 @@ Deno.test("the ai-review jobs hold only what posting a review needs", () => {
   }
 });
 
-Deno.test("no workflow triggers on pull_request_target", async () => {
+test("only the command's preflight may re-run workflows, and it holds no secret", () => {
+  // GitHub grants permissions per job, not per step. The re-run of a pull
+  // request's own review needs `actions: write`, which can also cancel and
+  // dispatch workflows, so it gets a job of its own holding the workflow token
+  // alone; the jobs holding the reviewers' keys never get the scope.
+  const all = jobs(AI_REVIEW);
+  const preflight = all.get("commandPreflight") ?? {};
+  assertEquals(secretsOf(preflight), ["GITHUB_TOKEN"]);
+  for (const [id, job] of all) {
+    const permissions = isRecord(job.permissions) ? job.permissions : {};
+    assertEquals(
+      permissions.actions,
+      id === "commandPreflight" ? "write" : undefined,
+      id,
+    );
+  }
+  assertEquals(all.get("commandReview")?.needs, ["commandPreflight"]);
+});
+
+test("no workflow triggers on pull_request_target", async () => {
   // The trigger that would run a fork's code with this repository's secrets.
   // Nothing here uses it, and nothing should start to without the change being
   // argued for.
-  for await (const entry of Deno.readDir(".github/workflows")) {
+  for (const entry of await FileTasks.readDirectory(".github/workflows")) {
     if (!entry.name.endsWith(".yml")) continue;
     const workflow = readWorkflow(`.github/workflows/${entry.name}`);
     // `on` is YAML 1.1 truthy, so a parser may key it as `true`.
@@ -103,7 +124,7 @@ Deno.test("no workflow triggers on pull_request_target", async () => {
   }
 });
 
-Deno.test("only the gate persists credentials, and only it needs to", () => {
+test("only the gate persists credentials, and only it needs to", () => {
   // A persisted token is what lets the fixer push. Any other job keeping one in
   // git config would be holding a push capability it never uses.
   for (const [id, job] of jobs(CI)) {
@@ -118,17 +139,18 @@ Deno.test("only the gate persists credentials, and only it needs to", () => {
   }
 });
 
-Deno.test("the gate and both review jobs block egress", () => {
+test("the gate and every review job block egress", () => {
   // `docs/assurance-case.md` claims blocking for every job that holds a
   // credential a compromised dependency could send somewhere. The review jobs
-  // hold the App key, so they block like the gate, to the launcher's
-  // endpoints plus the reviewers' provider. If that changes, the prose has to
-  // change with it.
+  // hold the App key, and the command's preflight a token that can re-run
+  // workflows, so they block like the gate, to the launcher's endpoints plus
+  // the reviewers' provider. If that changes, the prose has to change with it.
   const gate = JSON.stringify(jobs(CI).get("ci") ?? {});
   assertEquals(gate.includes('"egress-policy":"block"'), true);
-  // The launcher's bootstrap and GitHub, then the one provider Zuke's
-  // reviewers call — compared whole, so an endpoint arriving or leaving is a
-  // deliberate edit here too.
+  // The launcher's bootstrap and GitHub, then the reviewers' providers — the
+  // Claude subscription and its OpenAI fallback — and the host the
+  // Claude Code CLI is downloaded from. Compared whole, so an endpoint arriving or
+  // leaving is a deliberate edit here too.
   const expected = [
     "deno.land:443",
     "dl.deno.land:443",
@@ -138,9 +160,11 @@ Deno.test("the gate and both review jobs block egress", () => {
     "codeload.github.com:443",
     "objects.githubusercontent.com:443",
     "release-assets.githubusercontent.com:443",
+    "api.anthropic.com:443",
     "api.openai.com:443",
+    "downloads.claude.ai:443",
   ];
-  for (const id of ["review", "commandReview"]) {
+  for (const id of ["review", "commandPreflight", "commandReview"]) {
     const [prelude] = stepsOf(jobs(AI_REVIEW).get(id) ?? {});
     const inputs = isRecord(prelude.with) ? prelude.with : {};
     assertEquals(inputs["egress-policy"], "block", id);

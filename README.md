@@ -1,10 +1,18 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/zuke-build/zuke/raw/master/assets/logo-white.png" />
-  <img width="400px" alt="Zuke" src="https://github.com/zuke-build/zuke/raw/master/assets/logo.png" />
+  <source
+    media="(prefers-color-scheme: dark)"
+    srcset="https://github.com/zuke-build/zuke/raw/master/assets/logo-white.png"
+  />
+  <img
+    width="400px"
+    alt="Zuke"
+    src="https://github.com/zuke-build/zuke/raw/master/assets/logo.png"
+  />
 </picture>
 
-> A code-first, strongly-typed build automation system for Deno & TypeScript.
-> Your build and your CI are one typed file — and your agent can run it.
+> A code-first, strongly-typed build automation system for TypeScript, on Node
+> or Deno. Your build and your CI are one typed file — and your agent can run
+> it.
 
 <p align="center">
   <a href="https://github.com/zuke-build/zuke/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/zuke-build/zuke/actions/workflows/ci.yml/badge.svg" /></a>
@@ -13,10 +21,12 @@
   <a href="https://scorecard.dev/viewer/?uri=github.com/zuke-build/zuke"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/zuke-build/zuke/badge" /></a>
   <a href="https://www.bestpractices.dev/projects/14036"><img alt="OpenSSF Best Practices" src="https://www.bestpractices.dev/projects/14036/badge" /></a>
   <a href="https://github.com/marketplace/actions/zuke-build"><img alt="GitHub Marketplace" src="https://img.shields.io/github/v/release/zuke-build/zuke?filter=%21%2A-%2A&amp;label=Marketplace&amp;logo=github&amp;color=2ea44f" /></a>
+  <a href="https://www.npmjs.com/package/@zuke-build/core"><img alt="npm" src="https://img.shields.io/npm/v/@zuke-build/core?label=npm&amp;logo=npm" /></a>
   <a href="https://jsr.io/@zuke/core"><img alt="JSR" src="https://jsr.io/badges/@zuke/core" /></a>
   <a href="https://jsr.io/@zuke/core"><img alt="JSR score" src="https://jsr.io/badges/@zuke/core/score" /></a>
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-yellow.svg" /></a>
-  <a href="https://deno.com/"><img alt="Built for Deno" src="https://img.shields.io/badge/Deno-2.x-000?logo=deno&logoColor=white" /></a>
+  <a href="https://nodejs.org/"><img alt="Runs on Node" src="https://img.shields.io/badge/Node-26-5FA04E?logo=nodedotjs&logoColor=white" /></a>
+  <a href="https://deno.com/"><img alt="Runs on Deno" src="https://img.shields.io/badge/Deno-2.x-000?logo=deno&logoColor=white" /></a>
 </p>
 
 Zuke lets you define a build as a **TypeScript class**. Each target is a class
@@ -28,52 +38,46 @@ whole thing to **AI agents** as typed tools. Inspired by
 
 ## Five minutes to a typed build
 
-**1. Install the CLI** — pick one. Every route is the same CLI and fully
-supported; the binaries need no Deno up front. See [Install](#install).
-
-From JSR (any OS, with Deno):
+**1. Install the CLI.** With Node 24.12 or newer:
 
 ```sh
-deno install -A -g -n zuke jsr:@zuke/cli
+npm install -g @zuke-build/cli
 ```
 
-With Homebrew (macOS, Linux):
-
-```sh
-brew install zuke-build/tap/zuke
-```
-
-With Chocolatey (Windows):
-
-```powershell
-choco install zuke
-```
+Homebrew, Chocolatey and Deno work too, and the Homebrew and Chocolatey builds
+need no Node or Deno at all: see [Install](#install).
 
 **2. Set up a project and run it**, whichever way you installed:
 
 ```sh
-zuke setup         # scaffold zuke.ts + the ./zuke launcher
-zuke               # run the build
-zuke generate-ci   # write .github/workflows/ci.yml from the build
+zuke setup          # scaffold build.ts, package.json, zuke.json and the ./zuke launcher
+zuke                # run the default target; any other command runs the build, like zuke ci
+zuke generate-ci    # write .github/workflows/ci.yml from the build
 ```
 
+`zuke setup --mcp` also registers the build's MCP server for your agent, `zuke
+import` migrates `package.json` scripts, a `Makefile` or `pyproject.toml` tasks
+instead, and `zuke add docker` adds `@zuke/docker` to the project (with
+`remove`, `cache` and `relock` beside it).
+
 `zuke generate-ci` needs one line in the build. Here is the whole file after you
-have replaced the scaffolded sample target with real work:
+have replaced the scaffolded sample target with real work, with `@zuke/npm`
+added by `zuke add npm`:
 
 <!-- check -->
 
 ```ts
 import { Build, cicd, run, target } from "@zuke/core";
-import { DenoTasks } from "@zuke/deno";
+import { NpmTasks } from "@zuke/npm";
 
 class MyBuild extends Build {
   ci = cicd({ provider: "github" }); // ← the pipeline, generated and verified
 
-  lint = target().executes(() => DenoTasks.lint());
+  lint = target().executes(() => NpmTasks.run((s) => s.script("lint")));
 
   test = target()
     .dependsOn(this.lint)
-    .executes(() => DenoTasks.test((s) => s.allowAll().coverage("cov")));
+    .executes(() => NpmTasks.test());
 
   default = target().dependsOn(this.test).executes(() => {});
 }
@@ -87,12 +91,16 @@ the workflow file is regenerated on every run and verified on CI, so the YAML
 can never drift from the build.
 
 <p align="center">
-  <img src="https://github.com/zuke-build/zuke/raw/master/assets/demo.svg" alt="Zuke in action: scaffold a build, list targets, run the gate" width="760" />
+  <img
+    src="https://github.com/zuke-build/zuke/raw/master/assets/demo.svg"
+    alt="Zuke in action: scaffold a build, list targets, run the gate"
+    width="760"
+  />
 </p>
 
-Already have `package.json` scripts or a `Makefile`? `zuke import` turns them
-into a `zuke.ts` with a target per script. Details, the launcher, and a longer
-first build: **[Getting started](./docs/getting-started.md)**.
+Details, the launcher, `zuke import` (which writes `build.py` for a
+`pyproject.toml`), and a longer first build:
+**[Getting started](./docs/getting-started.md)**.
 
 Prefer to poke at something real? [`examples/`](./examples) holds six cloneable
 projects — a Deno library gate, a generated-CI-only project, a Node app, a
@@ -110,25 +118,25 @@ Three short recipes cover what a small project wants first:
 - **Typed, refactor-safe dependencies.** You wire targets together with
   `this.clean`, not `"clean"`. Rename a target and every reference moves with
   it; a typo is a compile error, not a runtime surprise.
-- **Never write CI YAML again.** Declare the pipeline in the build with
-  `cicd({ provider: "github" })` — the provider is the only required field — and
-  Zuke generates GitHub Actions, GitLab CI, Azure Pipelines, or Bitbucket YAML.
+- **Never write CI YAML again.** Declare the pipeline in the build with `cicd({
+  provider: "github" })` — the provider is the only required field — and Zuke
+  generates GitHub Actions, GitLab CI, Azure Pipelines, or Bitbucket YAML.
   `fanOut: true` turns every target into its own job wired by `needs:` edges
-  that mirror `dependsOn`. It is regenerated on every run, and
-  `generate-ci --check` fails CI when the committed file has drifted. You run
-  the exact same targets locally with `zuke ci` before you push.
+  that mirror `dependsOn`. It is regenerated on every run, and `generate-ci
+  --check` fails CI when the committed file has drifted. You run the exact same
+  targets locally with `zuke ci` before you push.
 - **Let your agent run the build.** `zuke mcp` serves the build over the
   [Model Context Protocol](./docs/mcp.md): an agent lists the targets, reads the
-  graph, and runs one with typed parameters, instead of guessing
-  `npm run what?`. `zuke setup --mcp` writes the client registration on day one.
-  `zuke --list --json` and the generated [`llms.txt`](./llms.txt) are the static
+  graph, and runs one with typed parameters, instead of guessing `npm run
+  what?`. `zuke setup --mcp` writes the client registration on day one. `zuke
+  --list --json` and the generated [`llms.txt`](./llms.txt) are the static
   counterparts, and the [agent skills](./docs/agent-skills.md) teach Claude
-  Code, Codex, and Gemini CLI to write a `zuke.ts` the right way.
+  Code, Codex, and Gemini CLI to write a `build.ts` the right way.
 - **Just TypeScript.** Build logic is ordinary async functions with full editor
   support — no bespoke DSL. The `$` tagged template from `@zuke/core/shell` runs
   processes with sane defaults and is injection-safe, so it also replaces the
   `scripts/*.sh` nobody dares touch.
-- **A typed wrapper for every tool.** 72 packages: a tiny core, the CLI, and a
+- **A typed wrapper for every tool.** 73 packages: a tiny core, the CLI, and a
   `*Tasks` object per tool — Deno, npm, pnpm, Bun, Docker, Kubernetes,
   Terraform, Vite, Playwright, GitHub, Claude Code, and the rest — whose
   settings lambdas mirror the real flags. See [Packages](./docs/packages.md).
@@ -145,8 +153,15 @@ Teams running Zuke in production:
 
 <a href="https://payhawk.com">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/zuke-build/zuke/raw/master/assets/users/payhawk-white.svg" />
-    <img width="170px" alt="Payhawk" src="https://github.com/zuke-build/zuke/raw/master/assets/users/payhawk.svg" />
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://github.com/zuke-build/zuke/raw/master/assets/users/payhawk-white.svg"
+    />
+    <img
+      width="170px"
+      alt="Payhawk"
+      src="https://github.com/zuke-build/zuke/raw/master/assets/users/payhawk.svg"
+    />
   </picture>
 </a>
 
@@ -157,8 +172,17 @@ Teams running Zuke in production:
 ## Install
 
 The `zuke` CLI scaffolds a project, migrates an existing one, and runs its
-build. It ships three ways, built from the same release: pick the one that suits
+build. It ships four ways, built from the same release: pick the one that suits
 the machine. `zuke --version` tells you which one you are running.
+
+### From npm (any OS, with Node)
+
+```sh
+npm install -g @zuke-build/cli
+```
+
+Needs [Node](https://nodejs.org/) 24.12 or newer. Upgrade with `npm install -g
+@zuke-build/cli@latest`.
 
 ### From JSR (any OS, with Deno)
 
@@ -167,7 +191,8 @@ deno install -A -g -n zuke jsr:@zuke/cli
 ```
 
 Needs [Deno](https://deno.com/) 2. Upgrade with `zuke upgrade`, which moves the
-install to the latest release (or to a given one).
+install to the latest release (or to a given one). Builds on Deno are supported
+until October 2027; see [Moving to Node](./docs/moving-to-node.md).
 
 ### With Homebrew (macOS, Linux)
 
@@ -175,7 +200,7 @@ install to the latest release (or to a given one).
 brew install zuke-build/tap/zuke
 ```
 
-A standalone binary: no Deno needed. The macOS builds are signed with a
+A standalone binary: no Node or Deno needed. The macOS builds are signed with a
 Developer ID and notarized by Apple, and every archive carries a
 build-provenance attestation you can verify. Upgrade with `brew upgrade zuke`.
 See [installing](./docs/install.md) for how to check a download, and for the
@@ -187,41 +212,40 @@ See [installing](./docs/install.md) for how to check a download, and for the
 choco install zuke
 ```
 
-A standalone binary: no Deno needed. The executable is **not Authenticode-signed
-yet**, so SmartScreen may warn on first run; until it is, the archive it is
-installed from carries the same SHA-256 pin and build-provenance attestation as
-the others. Upgrade with `choco upgrade zuke`. See
-[installing](./docs/install.md#with-chocolatey-windows) for how to check a
+A standalone binary: no Node or Deno needed. The executable is **not
+Authenticode-signed yet**, so SmartScreen may warn on first run; until it is,
+the archive it is installed from carries the same SHA-256 pin and
+build-provenance attestation as the others. Upgrade with `choco upgrade zuke`.
+See [installing](./docs/install.md#with-chocolatey-windows) for how to check a
 download.
 
-### Set up a project
+### Node or Deno
 
-The same steps, however you installed the CLI:
+Whichever way you installed the CLI, `zuke setup` (see the
+[quick start](#five-minutes-to-a-typed-build)) picks the project's runtime. A
+new project's build runs on Node, with `@zuke/*` installed from npm as
+`@zuke-build/*`. The scaffolded `./zuke` launcher (and `zuke.ps1` on Windows)
+bootstraps a pinned, checksum-verified Node on first use and installs the
+dependencies, so a checkout needs **nothing** installed up front — not even the
+CLI.
 
-```sh
-zuke setup          # scaffold zuke.ts, zuke.json and the ./zuke launcher
-zuke setup --mcp    # …and register the build's MCP server for your agent
-zuke import         # or migrate package.json scripts / a Makefile instead
-zuke                # run the default target; any other command runs the build, like zuke ci
-zuke add docker     # add @zuke/docker to the project (also: remove, cache, relock)
-```
-
-Zuke runs on Deno and is imported straight from [JSR](https://jsr.io/@zuke) —
-there is nothing else to install. The scaffolded `./zuke` launcher (and
-`zuke.ps1` on Windows) bootstraps a pinned, checksum-verified Deno on first use,
-so a checkout needs **nothing** installed up front — not even the CLI. It is the
-same script this repository runs on, [`zuke`](./zuke) /
-[`zuke.ps1`](./zuke.ps1). `zuke setup` asks; `--no-bootstrap-deno` scaffolds a
-launcher that uses the Deno on your `PATH` and fails closed without one, for a
-project that must never download a tool from its build entry point.
+A project on Deno is scaffolded with `zuke setup --runtime deno`, imports
+`@zuke/*` from [JSR](https://jsr.io/@zuke), and its launchers bootstrap a pinned
+Deno instead — the same scripts this repository runs on, [`zuke`](./zuke) /
+[`zuke.ps1`](./zuke.ps1). `--no-bootstrap-deno` scaffolds a launcher that uses
+the Deno on your `PATH` and fails closed without one. Builds on Deno are
+supported until **October 2027**, and every run of one says so;
+[Moving to Node](./docs/moving-to-node.md) converts a project in place.
 
 > [!NOTE]
-> **Maturity.** Every one of the 72 packages is at `1.0` or past it and follows
+> **Maturity.** Every one of the 73 packages is at `1.0` or past it and follows
 > full semver — `@zuke/core`, the `@zuke/cli` command, and all the tool
 > wrappers. A minor or patch release never breaks a public symbol; a breaking
 > change bumps the major. See
 > [Versioning & compatibility](./docs/versioning.md). The npm scope `@zuke` is
-> not controlled by this project — install from JSR, not npm.
+> not controlled by this project: on npm every package is `@zuke-build/<name>`,
+> installed under the alias `@zuke/<name>`, and the `zuke` command is
+> `@zuke-build/cli`. Never install an `@zuke/*` package from npm directly.
 
 > [!NOTE]
 > **Built with AI.** Much of Zuke — code, tests, and docs — was written with AI
@@ -252,7 +276,10 @@ refused on contributor-controlled events:
 
 ## Packages
 
-Zuke ships as a JSR workspace of 72 packages:
+Zuke is a workspace of 73 packages, each published to
+[JSR](https://jsr.io/@zuke) as `@zuke/<name>` and to
+[npm](https://www.npmjs.com/org/zuke-build) as `@zuke-build/<name>`, which a
+Node project imports under the alias `@zuke/<name>`. The links below go to JSR:
 [`@zuke/core`](https://jsr.io/@zuke/core) (the engine, the `$` shell, and the
 tooling base classes), the [`@zuke/cli`](https://jsr.io/@zuke/cli) command, a
 generic [`@zuke/cmd`](https://jsr.io/@zuke/cmd) fallback, plugins such as
@@ -272,15 +299,16 @@ a typed wrapper per tool — [`@zuke/deno`](https://jsr.io/@zuke/deno),
 [`@zuke/kubectl`](https://jsr.io/@zuke/kubectl),
 [`@zuke/terraform`](https://jsr.io/@zuke/terraform),
 [`@zuke/vite`](https://jsr.io/@zuke/vite),
+[`@zuke/astro`](https://jsr.io/@zuke/astro),
 [`@zuke/flutter`](https://jsr.io/@zuke/flutter),
 [`@zuke/dart`](https://jsr.io/@zuke/dart),
 [`@zuke/playwright`](https://jsr.io/@zuke/playwright), and more.
 
-The full matrix with live JSR badges is in **[Packages](./docs/packages.md)**.
-The complete typed surface of every package is in
-[`llms-full.txt`](./llms-full.txt) (one file), summarised in
-[`llms.txt`](./llms.txt); for a single package run
-`deno doc jsr:@zuke/<package>`.
+The full matrix with live version badges is in
+**[Packages](./docs/packages.md)**. The complete typed surface of every package
+is in [`llms-full.txt`](./llms-full.txt) (one file), summarised in
+[`llms.txt`](./llms.txt); for a single package, read the `## API` section of its
+README on npm or JSR, or run `deno doc jsr:@zuke/<package>`.
 
 ## AI in your pipeline
 
@@ -316,9 +344,9 @@ test = target()
 
 ## Agent skills
 
-Two skills — `zuke-setup` and `zuke-write-build` — teach an AI coding assistant
-to scaffold Zuke and write a `zuke.ts` using the typed wrappers instead of
-guessing the API. Authored once as portable
+Three skills — `zuke-setup`, `zuke-write-build` and `zuke-run-build` — teach an
+AI coding assistant to scaffold Zuke, write a `build.ts`, and run and debug it
+using the typed wrappers instead of guessing the API. Authored once as portable
 [Agent Skills](https://agentskills.io) under [`skills/`](./skills), and
 installable into every harness:
 
@@ -347,8 +375,8 @@ Start here, then browse the full index in [`docs/`](./docs/README.md):
   execution.
 - [Packages](./docs/packages.md) and [Tools](./docs/tools.md) — the package
   matrix, and every wrapper's tasks.
-- [Using Zuke in a Node/npm project](./docs/node-projects.md) — drive a Node
-  build with Deno.
+- [Using Zuke in a Node/npm project](./docs/node-projects.md) — a Node build in
+  the project, or a separate Deno build folder beside it.
 - [MCP server](./docs/mcp.md) and [Agent skills](./docs/agent-skills.md) — the
   build as typed tools for an agent, and the skills that teach one to write it.
 - [Caching](./docs/caching.md), [Service targets](./docs/services.md),
@@ -363,18 +391,17 @@ Start here, then browse the full index in [`docs/`](./docs/README.md):
 ## Development
 
 ```sh
-deno task test        # run the suite
-deno task cov         # run with coverage + enforce the 95% gate
-deno task check       # type-check
-deno task fmt         # format (fmt:check to verify only)
-deno task lint        # lint
-deno task spell       # spell-check (cspell)
-deno task ci          # the full gate — deno run -A --frozen zuke.ts ci
+npm ci                # install the workspace and the pinned tools
+node build.ts ci      # the full gate, as CI runs it on Node
 ```
 
-`deno task ci` **is** `./zuke ci`, the same gate the `ci` job in
+That is the gate the `ci` job in
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and
-pull request — see [`AGENTS.md`](./AGENTS.md#commands) for the full check list.
+pull request, on all three OSes. The Deno lane is still there: `deno task test`,
+`deno task cov` (the suite with Deno's 95% coverage gate), `deno task check`,
+and `deno task ci` or `./zuke ci` for the same gate on Deno. See
+[`MAINTAINING.md`](./MAINTAINING.md#toolchain-and-the-gate) for the full check
+list.
 
 ## Contributing
 
@@ -414,8 +441,8 @@ Zuke stands on the shoulders of giants:
   library whose markup, themes, and rich widgets (rules, panels, tables)
   inspired the output model of `@zuke/console`.
 - **[Deno](https://deno.com/)** — the runtime and toolchain (test runner,
-  formatter, linter, type-checker, coverage) that makes a zero-dependency,
-  hermetic build tool possible.
+  linter, type-checker, coverage) that makes a zero-dependency, hermetic build
+  tool possible.
 - **[JSR](https://jsr.io/)** — modern, TypeScript-native package distribution.
 - Every author of the tools Zuke wraps — Docker, Kubernetes, Terraform, Vite,
   Playwright, and the rest of the matrix.
@@ -465,7 +492,10 @@ the project. ⭐
 ### Contributors
 
 <a href="https://github.com/zuke-build/zuke/graphs/contributors">
-  <img alt="Contributors" src="https://contrib.rocks/image?repo=zuke-build/zuke" />
+  <img
+    alt="Contributors"
+    src="https://contrib.rocks/image?repo=zuke-build/zuke"
+  />
 </a>
 
 </details>

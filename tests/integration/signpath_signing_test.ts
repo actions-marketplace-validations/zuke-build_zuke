@@ -12,11 +12,14 @@
  * plain string the build's own redactor knows nothing about.
  */
 
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
-import { Build, parameter, target } from "../../packages/core/mod.ts";
+  Build,
+  FileTasks,
+  parameter,
+  target,
+} from "../../packages/core/mod.ts";
 import {
   type SignPathConnectionSettings,
   SignPathTasks,
@@ -30,7 +33,7 @@ import {
   STATUS_URL,
   TOKEN,
   WEB_URL,
-} from "../../packages/signpath/tests/_fetch.ts";
+} from "../support/signpath/_fetch.ts";
 import { runCli, withoutMaskDirectives } from "./_harness.ts";
 
 /** SignPath's hosted GitHub connector endpoint for {@link ORG}. */
@@ -68,7 +71,7 @@ function server() {
 }
 
 /** Where the signed binary lands. */
-const dir = await Deno.makeTempDir();
+const dir = await FileTasks.makeTempDirectory();
 const output = `${dir}/signed/zuke.exe`;
 
 /** The seams every call shares. */
@@ -98,7 +101,7 @@ class Release extends Build {
   });
 }
 
-Deno.test("a build signs through SignPath with GitHub origin verification", async () => {
+test("a build signs through SignPath with GitHub origin verification", async () => {
   finalStatus = "Completed";
   net = server();
   seen.length = 0;
@@ -108,7 +111,7 @@ Deno.test("a build signs through SignPath with GitHub origin verification", asyn
     TOKEN,
   ]);
   assertEquals(code, 0, err);
-  assertEquals(await Deno.readTextFile(output), "MZ signed by SignPath");
+  assertEquals(await FileTasks.readText(output), "MZ signed by SignPath");
   assertEquals(seen, ["Completed"]);
   assertStringIncludes(
     out,
@@ -127,7 +130,7 @@ Deno.test("a build signs through SignPath with GitHub origin verification", asyn
   assertEquals(withoutMaskDirectives(out + err).includes(TOKEN), false);
 });
 
-Deno.test("a denied signing request fails the build, naming it and its page", async () => {
+test("a denied signing request fails the build, naming it and its page", async () => {
   finalStatus = "Denied";
   net = server();
   const { code, out, err } = await runCli(Release, [
@@ -142,15 +145,16 @@ Deno.test("a denied signing request fails the build, naming it and its page", as
   );
 });
 
-Deno.test("a SignPath answer echoing the token never gets it printed", async () => {
+test("a SignPath answer echoing the token never gets it printed", async () => {
   class Leaky extends Build {
     sign = target().executes(async () => {
       await SignPathTasks.status((s) =>
         s.fetch(() =>
           Promise.resolve(
-            Response.json({ error: `token ${TOKEN} has expired` }, {
-              status: 401,
-            }),
+            Response.json(
+              { error: `token ${TOKEN} has expired` },
+              { status: 401 },
+            ),
           )
         ).organizationId(ORG).apiToken(TOKEN).signingRequestId(REQUEST)
       );

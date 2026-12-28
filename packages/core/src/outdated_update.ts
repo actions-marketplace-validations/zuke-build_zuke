@@ -22,12 +22,15 @@
  * @module
  */
 
+import { mainModule } from "./runtime.ts";
+import { runProcess } from "./process.ts";
 import { denoExecutable } from "./host.ts";
 import { resolveDir } from "./path.ts";
 import { messageOf, readTextOrNull, writeTextEnsuringDir } from "./internal.ts";
 import {
   DEFAULT_LOCK_PATH,
   findOutdated,
+  jsrSource,
   lockedJsrSpecifiers,
   type OutdatedOptions,
 } from "./outdated.ts";
@@ -226,11 +229,11 @@ const denoResolve: ResolveLock = async (
 ) => {
   const slash = lockPath.lastIndexOf("/");
   const cwd = slash > 0 ? lockPath.slice(0, slash) : ".";
-  const command = new Deno.Command(denoExecutable(), {
+  const { code, stderr } = await runProcess(denoExecutable(), {
     args: [
       "install",
       "--entrypoint",
-      Deno.mainModule,
+      mainModule(),
       ...entrypoints,
       "--reload=jsr:",
       "--frozen=false",
@@ -240,7 +243,6 @@ const denoResolve: ResolveLock = async (
     stdout: "null",
     stderr: "piped",
   });
-  const { code, stderr } = await command.output();
   if (code !== 0) {
     throw new Error(
       `re-resolving the lock failed (deno install exited ${code}): ` +
@@ -327,7 +329,7 @@ export async function updateOutdated(
   const lockPath = options.lockPath ?? DEFAULT_LOCK_PATH;
   // Before anything is read or written, so a bad value changes nothing.
   const entrypoints = (options.entrypoints ?? []).map(entrypointPath);
-  const report = await findOutdated(options);
+  const report = await findOutdated(jsrSource(options));
   const before = await readTextOrNull(lockPath);
   if (before === null) {
     throw new Error(`outdated: no lock file at "${lockPath}".`);

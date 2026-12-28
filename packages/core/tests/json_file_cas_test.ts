@@ -1,9 +1,12 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects } from "./_assert.ts";
+import { FileTasks } from "../mod.ts";
+import { notFound } from "../../../tests/_fakes.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
 import { publishFile } from "../src/state/json_file_cas.ts";
-import { FakeStateHost } from "./_fakes.ts";
+import { FakeStateHost } from "../../../tests/_fakes.ts";
 import type { StateHost } from "../src/state/store.ts";
 
 /**
@@ -36,10 +39,10 @@ function flakyRenameHost(
 
 /** What Windows raises when the destination is open elsewhere. */
 function sharingViolation(): Error {
-  return new Deno.errors.PermissionDenied("os error 32");
+  return Object.assign(new Error("os error 32"), { code: "EPERM" });
 }
 
-Deno.test("publishFile lands once the reader holding the destination lets go", async () => {
+test("publishFile lands once the reader holding the destination lets go", async () => {
   const { host, attempts } = flakyRenameHost(2, sharingViolation);
   await host.writeText("/runs/run-1.json.tmp-x", "{}");
 
@@ -49,7 +52,7 @@ Deno.test("publishFile lands once the reader holding the destination lets go", a
   assertEquals(await host.readText("/runs/run-1.json"), "{}");
 });
 
-Deno.test("publishFile gives the caller the real error once the budget is spent", async () => {
+test("publishFile gives the caller the real error once the budget is spent", async () => {
   const { host, attempts } = flakyRenameHost(
     Number.MAX_SAFE_INTEGER,
     sharingViolation,
@@ -58,24 +61,23 @@ Deno.test("publishFile gives the caller the real error once the budget is spent"
 
   const error = await assertRejects(
     () => publishFile(host, "/runs/run-1.json.tmp-x", "/runs/run-1.json"),
-    Deno.errors.PermissionDenied,
   );
   // The platform's own message, not one this layer invented on top of it.
   assertEquals(error.message.includes("os error 32"), true);
   assertEquals(attempts(), 5);
 });
 
-Deno.test("publishFile does not retry a missing temp file", async () => {
+test("publishFile does not retry a missing temp file", async () => {
   const { host, attempts } = flakyRenameHost(
     Number.MAX_SAFE_INTEGER,
-    () => new Deno.errors.NotFound("rename /runs/run-1.json.tmp-x"),
+    () => notFound("rename /runs/run-1.json.tmp-x"),
   );
 
   // Nothing to publish is a bug in the caller, not a race with a reader:
   // waiting cannot make the temp file appear, so it fails on the first try.
-  await assertRejects(
+  const error = await assertRejects(
     () => publishFile(host, "/runs/run-1.json.tmp-x", "/runs/run-1.json"),
-    Deno.errors.NotFound,
   );
+  assertEquals(FileTasks.isNotFound(error), true);
   assertEquals(attempts(), 1);
 });

@@ -1,7 +1,9 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects } from "../../core/tests/_assert.ts";
+import { EnvTasks, FileTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
 import { AppStoreConnectError, AppStoreConnectSettings } from "../mod.ts";
 import {
   AppStoreConnectClient,
@@ -9,8 +11,8 @@ import {
   stringAt,
 } from "../src/app_store_connect_client.ts";
 import { signToken } from "../src/app_store_connect_token.ts";
-import { apiKey, fakeAsc } from "./_asc.ts";
-import { rejection } from "./_fake_tool.ts";
+import { apiKey, fakeAsc } from "../../../tests/support/apple/_asc.ts";
+import { rejection } from "../../../tests/support/apple/_fake_tool.ts";
 
 const NOW = Date.parse("2026-06-01T00:00:00Z");
 
@@ -27,7 +29,7 @@ function bytesOf(part: string): Uint8Array<ArrayBuffer> {
   );
 }
 
-Deno.test("token: ES256, the claims the API wants, a verifiable signature", async () => {
+test("token: ES256, the claims the API wants, a verifiable signature", async () => {
   const key = await apiKey();
   const token = await signToken({
     issuerId: "issuer-uuid",
@@ -54,7 +56,7 @@ Deno.test("token: ES256, the claims the API wants, a verifiable signature", asyn
   );
 });
 
-Deno.test("token: a key that is not a P-256 PKCS #8 PEM is refused unquoted", async () => {
+test("token: a key that is not a P-256 PKCS #8 PEM is refused unquoted", async () => {
   // Assembled at run time: a literal PEM block, even a broken one, is what
   // secret scanners look for.
   const armor = (body: string) =>
@@ -89,7 +91,7 @@ async function settings(fetcher: typeof fetch): Promise<
   };
 }
 
-Deno.test("client: JSON:API requests carry the token; reads retry, writes do not", async () => {
+test("client: JSON:API requests carry the token; reads retry, writes do not", async () => {
   let gets = 0;
   const asc = fakeAsc((call) => {
     if (call.method === "GET") {
@@ -112,7 +114,7 @@ Deno.test("client: JSON:API requests carry the token; reads retry, writes do not
   assertEquals(asc.calls.at(-1)?.body, { data: {} });
 });
 
-Deno.test("client: a read gives up after three retries", async () => {
+test("client: a read gives up after three retries", async () => {
   const asc = fakeAsc(() => ({ status: 429 }));
   const { settings: s } = await settings(asc.fetch);
   await assertRejects(
@@ -123,7 +125,7 @@ Deno.test("client: a read gives up after three retries", async () => {
   assertEquals(asc.calls.length, 4);
 });
 
-Deno.test("client: a network error is retried on a read, thrown on a write", async () => {
+test("client: a network error is retried on a read, thrown on a write", async () => {
   let n = 0;
   const flaky: typeof fetch = () => {
     n++;
@@ -144,7 +146,7 @@ Deno.test("client: a network error is retried on a read, thrown on a write", asy
   );
 });
 
-Deno.test("client: the API's errors are listed in the message", async () => {
+test("client: the API's errors are listed in the message", async () => {
   const asc = fakeAsc(() => ({
     status: 409,
     body: {
@@ -176,7 +178,7 @@ Deno.test("client: the API's errors are listed in the message", async () => {
   assertEquals(plain.errors, []);
 });
 
-Deno.test("client: credentials and the URL are checked", async () => {
+test("client: credentials and the URL are checked", async () => {
   const ok = fakeAsc(() => ({ body: {} }));
   const key = await apiKey();
   const base = () => new AppStoreConnectSettings().fetch(ok.fetch);
@@ -195,18 +197,18 @@ Deno.test("client: credentials and the URL are checked", async () => {
     Error,
     "set exactly one of .privateKey() and .privateKeyFile()",
   );
-  const dir = await Deno.makeTempDir({ prefix: "zuke-asc-" });
+  const dir = await FileTasks.makeTempDirectory((s) => s.prefix("zuke-asc-"));
   try {
-    await Deno.writeTextFile(`${dir}/AuthKey_k.p8`, key.pem);
+    await FileTasks.writeText(`${dir}/AuthKey_k.p8`, key.pem);
     const client = new AppStoreConnectClient(
       base().issuerId("i").keyId("k").privateKeyFile(`${dir}/AuthKey_k.p8`),
     );
     await client.request("GET", "/v1/a");
-    await Deno.remove(`${dir}/AuthKey_k.p8`);
+    await FileTasks.remove(`${dir}/AuthKey_k.p8`);
     // Read once: the second request does not need the file any more.
     await client.request("GET", "/v1/b");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
   let threw = false;
   try {
@@ -221,7 +223,7 @@ Deno.test("client: credentials and the URL are checked", async () => {
   new AppStoreConnectClient(base().apiUrl("http://127.0.0.1:9/").log(() => {}));
 });
 
-Deno.test("client: the JSON:API readers take whatever shape comes back", () => {
+test("client: the JSON:API readers take whatever shape comes back", () => {
   assertEquals(resources({ data: { id: "one", attributes: { a: 1 } } }), [
     { id: "one", attributes: { a: 1 } },
   ]);
@@ -234,14 +236,14 @@ Deno.test("client: the JSON:API readers take whatever shape comes back", () => {
   assertEquals(stringAt({ id: 1 }, "id"), undefined);
 });
 
-Deno.test("client: the default environment reader is Deno.env", () => {
-  Deno.env.set("ZUKE_ALLOW_INSECURE_URL", "1");
+test("client: the default environment reader is Deno.env", () => {
+  EnvTasks.set("ZUKE_ALLOW_INSECURE_URL", "1");
   try {
     // Plaintext is accepted only because the opt-out is set in the environment.
     new AppStoreConnectClient(
       new AppStoreConnectSettings().apiUrl("http://asc.example.com"),
     );
   } finally {
-    Deno.env.delete("ZUKE_ALLOW_INSECURE_URL");
+    EnvTasks.delete("ZUKE_ALLOW_INSECURE_URL");
   }
 });

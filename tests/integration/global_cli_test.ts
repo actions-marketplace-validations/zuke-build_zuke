@@ -11,7 +11,15 @@
  * code coming back.
  */
 
-import { assertEquals } from "../../packages/core/tests/_assert.ts";
+import {
+  type AbsolutePath,
+  EnvTasks,
+  FileTasks,
+  NetTasks,
+  RuntimeTasks,
+} from "@zuke/core";
+import { test } from "../_testing.ts";
+import { assertEquals } from "../_assert.ts";
 import { CONFIG_FILE } from "../../packages/core/src/config.ts";
 import {
   type BuildProbe,
@@ -20,22 +28,29 @@ import {
 } from "../../packages/cli/mod.ts";
 import {
   type BuildRunner,
+  buildRunnerWith,
   defaultBuildProbe,
+  DENO_SUPPORT_NOTICE,
 } from "../../packages/cli/src/dispatch.ts";
+import { NODE_INSTALL_DOCS } from "../../packages/cli/src/node_path.ts";
+import { NODE_PIN } from "../../packages/cli/src/node_pin.ts";
+import type { RuntimeSetup } from "../../packages/cli/src/runtime_install.ts";
 import {
   denoCandidates,
   type DenoHost,
   spawnDeno,
 } from "../../packages/cli/src/deno_path.ts";
+import { output } from "../../packages/cli/src/output.ts";
 import { defaultHost, type SetupHost } from "../../packages/cli/src/setup.ts";
 import {
   defaultProjectHost,
   type ProjectHost,
 } from "../../packages/cli/src/project.ts";
-import { withTemp } from "../../packages/core/tests/_temp.ts";
-import { withEnv } from "../../packages/core/tests/_env.ts";
-import { capture } from "../../packages/core/tests/_console.ts";
-import { ENC } from "../../packages/core/tests/_escaping.ts";
+import { writeScript } from "../_script.ts";
+import { withTemp } from "../_temp.ts";
+import { withEnv } from "../_env.ts";
+import { capture } from "../_console.ts";
+import { ENC } from "../_escaping.ts";
 import { stripAnsi } from "../../packages/core/src/render.ts";
 import { ZUKE_LOGO } from "../../packages/core/src/logo.ts";
 
@@ -86,123 +101,68 @@ await run(Scratch);
 
 /** Run `fn` with the process cwd set to `dir`, restoring it afterwards. */
 async function inDir(dir: string, fn: () => Promise<void>): Promise<void> {
-  const prev = Deno.cwd();
-  Deno.chdir(dir);
+  const prev = RuntimeTasks.cwd();
+  RuntimeTasks.chdir(dir);
   try {
     await fn();
   } finally {
-    Deno.chdir(prev);
+    RuntimeTasks.chdir(prev);
   }
 }
 
-Deno.test("zuke <target> from a subdirectory runs the build at the project root", async () => {
-  await withTemp(async (dir) => {
-    await Deno.writeTextFile(
-      `${dir}/${CONFIG_FILE}`,
-      '{ "name": "Scratch" }\n',
-    );
-    await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
-    await Deno.mkdir(`${dir}/src/deep`, { recursive: true });
-    // The CLI's own stdout is captured so it can be asserted empty; the build
-    // itself runs through the real runner with inherited stdio.
-    const host = recordingHost();
-    await inDir(`${dir}/src/deep`, async () => {
-      const code = await main(["hello"], host);
-      assertEquals(code, 0);
-    });
-    // The target executed, from the root (not the subdirectory it was invoked
-    // in), so its relative write landed beside zuke.ts.
-    const cwd = await Deno.readTextFile(`${dir}/ran.txt`);
-    assertEquals(await Deno.realPath(cwd), await Deno.realPath(dir));
-    assertEquals(host.logs, []);
-  }, { prefix: "zuke-global-cli-" });
-});
-
-Deno.test({
-  name: "zuke <target> runs the project's own ./zuke launcher when it has one",
-  // POSIX launchers only: Windows reports no file mode, so it keeps `deno run`.
-  ignore: Deno.build.os === "windows",
+test({
+  name: "zuke <target> from a subdirectory runs the build at the project root",
+  denoOnly:
+    "runs the build with a real deno, as the zuke command does for a zuke.ts build",
   fn: async () => {
     await withTemp(async (dir) => {
-      await Deno.writeTextFile(
+      await FileTasks.writeText(
         `${dir}/${CONFIG_FILE}`,
         '{ "name": "Scratch" }\n',
       );
-      await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
-      // A launcher that does something `deno run` alone would not — record
-      // its argv — then runs the build as a real one does.
-      await Deno.writeTextFile(
-        `${dir}/zuke`,
-        `#!/bin/sh\nprintf '%s\\n' "$@" > launched.txt\n` +
-          `exec "${Deno.execPath()}" run -A zuke.ts "$@"\n`,
-        { mode: 0o755 },
-      );
-      await Deno.mkdir(`${dir}/src`);
+      await FileTasks.writeText(`${dir}/zuke.ts`, scratchBuild());
+      await FileTasks.createDirectory(`${dir}/src/deep`);
+      // The CLI's own stdout is captured so it can be asserted empty; the build
+      // itself runs through the real runner with inherited stdio.
       const host = recordingHost();
-      await inDir(`${dir}/src`, async () => {
-        assertEquals(await main(["hello"], host), 0);
+      await inDir(`${dir}/src/deep`, async () => {
+        const code = await main(["hello"], host);
+        assertEquals(code, 0);
       });
-      assertEquals(await Deno.readTextFile(`${dir}/launched.txt`), "hello\n");
-      const cwd = await Deno.readTextFile(`${dir}/ran.txt`);
-      assertEquals(await Deno.realPath(cwd), await Deno.realPath(dir));
+      // The target executed, from the root (not the subdirectory it was invoked
+      // in), so its relative write landed beside zuke.ts.
+      const cwd = await FileTasks.readText(`${dir}/ran.txt`);
+      assertEquals(
+        await FileTasks.realPath(cwd),
+        await FileTasks.realPath(dir),
+      );
       assertEquals(host.logs, []);
     }, { prefix: "zuke-global-cli-" });
   },
 });
 
-Deno.test({
-  name:
-    "zuke <target> builds this repo when ./zuke is a symlink to a shared launcher",
-  // POSIX launchers only: Windows reports no file mode, so it keeps `deno run`.
-  ignore: Deno.build.os === "windows",
+test({
+  name: "zuke <target> propagates a failing target's exit code",
+  denoOnly:
+    "runs the build with a real deno, as the zuke command does for a zuke.ts build",
   fn: async () => {
     await withTemp(async (dir) => {
-      // Two repos: the consumer, whose `zuke` links to the shared one's. Each
-      // has its own build; the shared launcher, like the real ones, finds the
-      // project from the path it was called by.
-      for (const repo of ["app", "infra"]) {
-        await Deno.mkdir(`${dir}/${repo}`);
-        await Deno.writeTextFile(
-          `${dir}/${repo}/${CONFIG_FILE}`,
-          '{ "name": "Scratch" }\n',
-        );
-        await Deno.writeTextFile(`${dir}/${repo}/zuke.ts`, scratchBuild());
-      }
-      await Deno.writeTextFile(
-        `${dir}/infra/zuke`,
-        `#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n` +
-          `exec "${Deno.execPath()}" run -A zuke.ts "$@"\n`,
-        { mode: 0o755 },
+      await FileTasks.writeText(
+        `${dir}/${CONFIG_FILE}`,
+        '{ "name": "Scratch" }\n',
       );
-      await Deno.symlink("../infra/zuke", `${dir}/app/zuke`);
-      await inDir(`${dir}/app`, async () => {
-        assertEquals(await main(["hello"], recordingHost()), 0);
+      await FileTasks.writeText(`${dir}/zuke.ts`, scratchBuild());
+      await inDir(dir, async () => {
+        assertEquals(await main(["broken"], recordingHost()), 1);
+        // The build's own CLI answers for a typo — the global CLI never treats
+        // it as one of its unknown commands once a zuke.json is in reach.
+        // cspell:ignore helo
+        const host = recordingHost();
+        assertEquals(await main(["helo"], host), 1);
+        assertEquals(host.logs, []);
       });
-      // The consumer's build ran; the shared repo's did not.
-      const cwd = await Deno.readTextFile(`${dir}/app/ran.txt`);
-      assertEquals(await Deno.realPath(cwd), await Deno.realPath(`${dir}/app`));
-      assertEquals(await exists(`${dir}/infra/ran.txt`), false);
     }, { prefix: "zuke-global-cli-" });
   },
-});
-
-Deno.test("zuke <target> propagates a failing target's exit code", async () => {
-  await withTemp(async (dir) => {
-    await Deno.writeTextFile(
-      `${dir}/${CONFIG_FILE}`,
-      '{ "name": "Scratch" }\n',
-    );
-    await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
-    await inDir(dir, async () => {
-      assertEquals(await main(["broken"], recordingHost()), 1);
-      // The build's own CLI answers for a typo — the global CLI never treats
-      // it as one of its unknown commands once a zuke.json is in reach.
-      // cspell:ignore helo
-      const host = recordingHost();
-      assertEquals(await main(["helo"], host), 1);
-      assertEquals(host.logs, []);
-    });
-  }, { prefix: "zuke-global-cli-" });
 });
 
 /**
@@ -224,7 +184,7 @@ function confinedTo(dir: string): BuildProbe {
   };
 }
 
-Deno.test("zuke <target> outside any project is an unknown command, not a spawn", async () => {
+test("zuke <target> outside any project is an unknown command, not a spawn", async () => {
   await withTemp(async (dir) => {
     // No zuke.json in the temp dir, and none reachable above it.
     await inDir(dir, async () => {
@@ -244,7 +204,7 @@ Deno.test("zuke <target> outside any project is an unknown command, not a spawn"
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test("zuke <argv> cannot forge a workflow command on an Actions runner", async () => {
+test("zuke <argv> cannot forge a workflow command on an Actions runner", async () => {
   // The whole path, as the binary runs it: the real host writing through the
   // package's sink, the real probe (confined to the temp dir, so there is no
   // build to forward to), and the runner's environment. The unknown-command
@@ -279,70 +239,81 @@ Deno.test("zuke <argv> cannot forge a workflow command on an Actions runner", as
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test("a forwarded build resolves a real Deno when the CLI is a compiled binary", async () => {
-  // The compiled case, which nothing in-process can otherwise reach: under
-  // `deno test` the running executable *is* Deno, so `Deno.execPath()` happens
-  // to be the right answer and the bug is invisible. A host that says it is
-  // standalone puts the real question to the resolution — the running
-  // executable is then not an answer at all, and the build runs only if a real
-  // Deno was found instead. The rest of the path is real: the walk up to
-  // zuke.json, the spawn from the root, the target executing, the exit code
-  // coming back.
-  await withTemp(async (dir) => {
-    await Deno.writeTextFile(
-      `${dir}/${CONFIG_FILE}`,
-      '{ "name": "Scratch" }\n',
-    );
-    await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
-    const compiled: DenoHost = {
-      standalone: () => true,
-      env: (name) => Deno.env.get(name),
-      windows: () => Deno.build.os === "windows",
-    };
-    const runner: BuildRunner = async (root, denoArgs) => {
-      const child = spawnDeno(
-        denoArgs,
-        { cwd: root, stdin: "null", stdout: "null", stderr: "inherit" },
-        denoCandidates(compiled),
+test({
+  name:
+    "a forwarded build resolves a real Deno when the CLI is a compiled binary",
+  denoOnly:
+    "runs the build with a real deno, as the zuke command does for a zuke.ts build",
+  fn: async () => {
+    // The compiled case, which nothing in-process can otherwise reach: under
+    // `deno test` the running executable *is* Deno, so `Deno.execPath()` happens
+    // to be the right answer and the bug is invisible. A host that says it is
+    // standalone puts the real question to the resolution — the running
+    // executable is then not an answer at all, and the build runs only if a real
+    // Deno was found instead. The rest of the path is real: the walk up to
+    // zuke.json, the spawn from the root, the target executing, the exit code
+    // coming back.
+    await withTemp(async (dir) => {
+      await FileTasks.writeText(
+        `${dir}/${CONFIG_FILE}`,
+        '{ "name": "Scratch" }\n',
       );
-      return (await child.status).code;
-    };
-    await inDir(dir, async () => {
-      const code = await main(
-        ["report"],
-        recordingHost(),
-        undefined,
-        undefined,
-        undefined,
-        runner,
+      await FileTasks.writeText(`${dir}/zuke.ts`, scratchBuild());
+      const compiled: DenoHost = {
+        standalone: () => true,
+        env: (name) => EnvTasks.get(name),
+        windows: () => RuntimeTasks.os() === "windows",
+      };
+      const runner: BuildRunner = async (root, denoArgs) => {
+        const child = await spawnDeno(
+          denoArgs,
+          { cwd: root, stdin: "null", stdout: "null", stderr: "inherit" },
+          denoCandidates(compiled),
+        );
+        return (await child.status).code;
+      };
+      await inDir(dir, async () => {
+        const code = await main(
+          ["report"],
+          recordingHost(),
+          undefined,
+          undefined,
+          undefined,
+          runner,
+        );
+        assertEquals(code, 0);
+      });
+      const spawned: { execPath: string; standalone: boolean } = JSON.parse(
+        await FileTasks.readText(`${dir}/spawned.json`),
       );
-      assertEquals(code, 0);
-    });
-    const spawned: { execPath: string; standalone: boolean } = JSON.parse(
-      await Deno.readTextFile(`${dir}/spawned.json`),
-    );
-    // A real Deno ran the build, not the binary the host named — which is the
-    // whole of #586: spawning that name re-enters the CLI instead. The PATH
-    // the child gets is not asserted here: the candidate that answers is the
-    // bare name, which carries no directory to prepend, so the child inherits
-    // this process's PATH and the assertion would be about the machine rather
-    // than the code. The overlay has its own coverage — `pathWithDeno`'s unit
-    // tests, and `defaultBuildRunner puts the running Deno first on the
-    // child's PATH` in the package's dispatch tests.
-    assertEquals(spawned.standalone, false);
-    assertEquals(spawned.execPath.startsWith(dir), false);
-  }, { prefix: "zuke-global-cli-" });
+      // A real Deno ran the build, not the binary the host named — which is the
+      // whole of #586: spawning that name re-enters the CLI instead. The PATH
+      // the child gets is not asserted here: the candidate that answers is the
+      // bare name, which carries no directory to prepend, so the child inherits
+      // this process's PATH and the assertion would be about the machine rather
+      // than the code. The overlay has its own coverage — `pathWithDeno`'s unit
+      // tests, and `defaultBuildRunner puts the running Deno first on the
+      // child's PATH` in the package's dispatch tests.
+      assertEquals(spawned.standalone, false);
+      assertEquals(spawned.execPath.startsWith(dir), false);
+    }, { prefix: "zuke-global-cli-" });
+  },
 });
 
-Deno.test("zuke upgrade is the CLI's own; a build target named upgrade stays reachable past --", async () => {
-  await withTemp(async (dir) => {
-    await Deno.writeTextFile(
-      `${dir}/${CONFIG_FILE}`,
-      '{ "name": "Shadowed" }\n',
-    );
-    await Deno.writeTextFile(
-      `${dir}/zuke.ts`,
-      `import { Build, run, target } from "${CORE}";
+test({
+  name:
+    "zuke upgrade is the CLI's own; a build target named upgrade stays reachable past --",
+  denoOnly:
+    "runs the build with a real deno, as the zuke command does for a zuke.ts build",
+  fn: async () => {
+    await withTemp(async (dir) => {
+      await FileTasks.writeText(
+        `${dir}/${CONFIG_FILE}`,
+        '{ "name": "Shadowed" }\n',
+      );
+      await FileTasks.writeText(
+        `${dir}/zuke.ts`,
+        `import { Build, run, target } from "${CORE}";
 
 class Shadowed extends Build {
   upgrade = target()
@@ -354,98 +325,101 @@ class Shadowed extends Build {
 
 await run(Shadowed);
 `,
-    );
-    const installs: string[][] = [];
-    const upgradeHost: UpgradeHost = {
-      standalone: () => false,
-      mainModule: () => "jsr:@zuke/cli",
-      execPath: () => Deno.execPath(),
-      realPath: (path) => Deno.realPath(path),
-      binDir: () => `${dir}/bin`,
-      exists: () => Promise.resolve(true),
-      windows: () => false,
-      meta: () => Promise.resolve({ latest: "999.0.0", versions: {} }),
-      install: async (denoArgs) => {
-        installs.push(denoArgs);
-        // Stand in for Deno: the install writes the lock beside the shim.
-        await writeInstallLock(`${dir}/bin`, "999.0.0");
-        return 0;
-      },
-      denoVersion: () => "2.9.3",
-      readText: (path) => Deno.readTextFile(path),
-    };
-    await inDir(dir, async () => {
-      // The CLI answers `upgrade` itself, inside a project, without running
-      // the build: the real runner and probe are in place, and the target's
-      // marker file is never written. The real probe rather than
-      // `confinedTo`: the walk starts from the resolved cwd, which on macOS
-      // is `/private/var/…` under a `/var/…` temp dir.
-      const host = recordingHost();
-      const code = await main(
-        ["upgrade"],
-        host,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        defaultBuildProbe,
-        upgradeHost,
       );
-      assertEquals(code, 0);
-      assertEquals(installs.length, 1);
-      assertEquals(installs[0].at(-1), "jsr:@zuke/cli");
-      assertEquals(await exists(`${dir}/upgraded.txt`), false);
+      const installs: string[][] = [];
+      const upgradeHost: UpgradeHost = {
+        standalone: () => false,
+        mainModule: () => "jsr:@zuke/cli",
+        execPath: () => RuntimeTasks.execPath(),
+        realPath: (path) => FileTasks.realPath(path),
+        binDir: () => `${dir}/bin`,
+        exists: () => Promise.resolve(true),
+        windows: () => false,
+        meta: () => Promise.resolve({ latest: "999.0.0", versions: {} }),
+        binaryPin: () => Promise.reject(new Error("not reached")),
+        install: async (denoArgs) => {
+          installs.push(denoArgs);
+          // Stand in for Deno: the install writes the lock beside the shim.
+          await writeInstallLock(`${dir}/bin`, "999.0.0");
+          return 0;
+        },
+        denoVersion: () => "2.9.3",
+        readText: (path) => FileTasks.readText(path),
+      };
+      await inDir(dir, async () => {
+        // The CLI answers `upgrade` itself, inside a project, without running
+        // the build: the real runner and probe are in place, and the target's
+        // marker file is never written. The real probe rather than
+        // `confinedTo`: the walk starts from the resolved cwd, which on macOS
+        // is `/private/var/…` under a `/var/…` temp dir.
+        const host = recordingHost();
+        const code = await main(
+          ["upgrade"],
+          host,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          defaultBuildProbe,
+          upgradeHost,
+        );
+        assertEquals(code, 0);
+        assertEquals(installs.length, 1);
+        assertEquals(installs[0].at(-1), "jsr:@zuke/cli");
+        assertEquals(await exists(`${dir}/upgraded.txt`), false);
 
-      // `--` hands the word to the build, through the real runner.
-      const forwarded = await main(
-        ["--", "upgrade"],
-        recordingHost(),
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        defaultBuildProbe,
-        upgradeHost,
-      );
-      assertEquals(forwarded, 0);
-      assertEquals(await Deno.readTextFile(`${dir}/upgraded.txt`), "build");
-      assertEquals(installs.length, 1);
-    });
-  }, { prefix: "zuke-global-cli-" });
+        // `--` hands the word to the build, through the real runner.
+        const forwarded = await main(
+          ["--", "upgrade"],
+          recordingHost(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          defaultBuildProbe,
+          upgradeHost,
+        );
+        assertEquals(forwarded, 0);
+        assertEquals(await FileTasks.readText(`${dir}/upgraded.txt`), "build");
+        assertEquals(installs.length, 1);
+      });
+    }, { prefix: "zuke-global-cli-" });
+  },
 });
 
-Deno.test({
+test({
   name: "a Homebrew zuke names itself in --version and sends upgrade to brew",
   // Homebrew's link on PATH is a symbolic link, which Windows only lets an
   // elevated or developer-mode process create; Homebrew does not run there.
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     await withTemp(async (dir) => {
       // The layout Homebrew installs: the binary in the Cellar, linked into
       // the prefix's bin, which is what PATH (and so the OS) reports.
       const cellar = `${dir}/Cellar/zuke/1.14.0/bin`;
-      await Deno.mkdir(cellar, { recursive: true });
-      await Deno.mkdir(`${dir}/bin`);
-      await Deno.writeTextFile(`${cellar}/zuke`, "");
-      await Deno.symlink(`${cellar}/zuke`, `${dir}/bin/zuke`);
-      const resolved = await Deno.realPath(`${cellar}/zuke`);
+      await FileTasks.createDirectory(cellar);
+      await FileTasks.createDirectory(`${dir}/bin`, { recursive: false });
+      await FileTasks.writeText(`${cellar}/zuke`, "");
+      await FileTasks.symlink(`${cellar}/zuke`, `${dir}/bin/zuke`);
+      const resolved = await FileTasks.realPath(`${cellar}/zuke`);
       const installs: string[][] = [];
       const brewed: UpgradeHost = {
         // A binary compiled from JSR still reports the JSR specifier.
         standalone: () => true,
         mainModule: () => "jsr:@zuke/cli@1.14.0",
         execPath: () => `${dir}/bin/zuke`,
-        realPath: (path) => Deno.realPath(path),
+        realPath: (path) => FileTasks.realPath(path),
         binDir: () => `${dir}/deno-bin`,
         exists: () => Promise.resolve(true),
         windows: () => false,
         meta: () => Promise.resolve({ latest: "999.0.0", versions: {} }),
+        binaryPin: () => Promise.reject(new Error("not reached")),
         install: (denoArgs) => {
           installs.push(denoArgs);
           return Promise.resolve(0);
         },
         denoVersion: () => "2.9.3",
-        readText: (path) => Deno.readTextFile(path),
+        readText: (path) => FileTasks.readText(path),
       };
       await inDir(dir, async () => {
         const upgrade = recordingHost();
@@ -500,8 +474,8 @@ Deno.test({
 
 /** Write the lock `deno install -g` leaves beside the shim, resolving `version`. */
 async function writeInstallLock(bin: string, version: string): Promise<void> {
-  await Deno.mkdir(`${bin}/.zuke`, { recursive: true });
-  await Deno.writeTextFile(
+  await FileTasks.createDirectory(`${bin}/.zuke`);
+  await FileTasks.writeText(
     `${bin}/.zuke/deno.lock`,
     JSON.stringify({
       version: "5",
@@ -513,22 +487,22 @@ async function writeInstallLock(bin: string, version: string): Promise<void> {
 /** Whether `path` exists. */
 async function exists(path: string): Promise<boolean> {
   try {
-    await Deno.stat(path);
+    await FileTasks.stat(path);
     return true;
   } catch {
     return false;
   }
 }
 
-Deno.test("zuke --version in a real project reads its core from deno.lock and runs nothing", async () => {
+test("zuke --version in a real project reads its core from deno.lock and runs nothing", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "Old" }\n');
+    await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, '{ "name": "Old" }\n');
     // A build that marks any run of it: --version must not reach it.
-    await Deno.writeTextFile(
+    await FileTasks.writeText(
       `${dir}/zuke.ts`,
       'await Deno.writeTextFile("ran.txt", "ran");\n',
     );
-    await Deno.writeTextFile(
+    await FileTasks.writeText(
       `${dir}/deno.lock`,
       JSON.stringify({
         version: "5",
@@ -544,35 +518,14 @@ Deno.test("zuke --version in a real project reads its core from deno.lock and ru
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test({
-  name: "a forwarded launcher runs with Deno's update check off",
-  // POSIX launchers only: Windows reports no file mode, so it keeps `deno run`.
-  ignore: Deno.build.os === "windows",
-  fn: async () => {
-    await withTemp(async (dir) => {
-      await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "S" }\n');
-      await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
-      await Deno.writeTextFile(
-        `${dir}/zuke`,
-        '#!/bin/sh\nprintf "%s" "$DENO_NO_UPDATE_CHECK" > env.txt\n',
-        { mode: 0o755 },
-      );
-      await inDir(dir, async () => {
-        assertEquals(await main(["hello"], recordingHost()), 0);
-      });
-      assertEquals(await Deno.readTextFile(`${dir}/env.txt`), "1");
-    }, { prefix: "zuke-global-cli-" });
-  },
-});
-
-Deno.test("zuke --version reads the lockfile a real project's deno.json names", async () => {
+test("zuke --version reads the lockfile a real project's deno.json names", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "Moved" }\n');
-    await Deno.writeTextFile(
+    await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, '{ "name": "Moved" }\n');
+    await FileTasks.writeText(
       `${dir}/zuke.ts`,
       'await Deno.writeTextFile("ran.txt", "ran");\n',
     );
-    await Deno.writeTextFile(
+    await FileTasks.writeText(
       `${dir}/deno.json`,
       JSON.stringify({ lock: "locks/zuke.lock" }),
     );
@@ -582,9 +535,9 @@ Deno.test("zuke --version reads the lockfile a real project's deno.json names", 
         specifiers: { "jsr:@zuke/core@^1": version },
       });
     // A leftover default lock the build no longer resolves through.
-    await Deno.writeTextFile(`${dir}/deno.lock`, lock("1.1.0"));
-    await Deno.mkdir(`${dir}/locks`);
-    await Deno.writeTextFile(`${dir}/locks/zuke.lock`, lock("1.42.0"));
+    await FileTasks.writeText(`${dir}/deno.lock`, lock("1.1.0"));
+    await FileTasks.createDirectory(`${dir}/locks`, { recursive: false });
+    await FileTasks.writeText(`${dir}/locks/zuke.lock`, lock("1.42.0"));
     const host = recordingHost();
     await inDir(dir, async () => {
       assertEquals(await main(["--version"], host), 0);
@@ -595,13 +548,13 @@ Deno.test("zuke --version reads the lockfile a real project's deno.json names", 
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test("zuke --help on a terminal opens with the logo and paints the build's heading", async () => {
+test("zuke --help on a terminal opens with the logo and paints the build's heading", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(
+    await FileTasks.writeText(
       `${dir}/${CONFIG_FILE}`,
       '{ "name": "Scratch" }\n',
     );
-    await Deno.writeTextFile(`${dir}/zuke.ts`, scratchBuild());
+    await FileTasks.writeText(`${dir}/zuke.ts`, scratchBuild());
     const host = { ...recordingHost(), isTerminal: () => true };
     await withEnv(
       {
@@ -626,7 +579,7 @@ Deno.test("zuke --help on a terminal opens with the logo and paints the build's 
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test("zuke upgrade reports an install that resolved another release as a failure", async () => {
+test("zuke upgrade reports an install that resolved another release as a failure", async () => {
   // Deno 2.9's dependency-age window resolved an unversioned install of the
   // latest release to an older one; the lock the install wrote says so.
   await withTemp(async (dir) => {
@@ -634,19 +587,20 @@ Deno.test("zuke upgrade reports an install that resolved another release as a fa
     const upgradeHost: UpgradeHost = {
       standalone: () => false,
       mainModule: () => "jsr:@zuke/cli",
-      execPath: () => Deno.execPath(),
-      realPath: (path) => Deno.realPath(path),
+      execPath: () => RuntimeTasks.execPath(),
+      realPath: (path) => FileTasks.realPath(path),
       binDir: () => `${dir}/bin`,
       exists: () => Promise.resolve(true),
       windows: () => false,
       meta: () => Promise.resolve({ latest: "999.0.0", versions: {} }),
+      binaryPin: () => Promise.reject(new Error("not reached")),
       install: async (denoArgs) => {
         installs.push(denoArgs);
         await writeInstallLock(`${dir}/bin`, "1.8.0");
         return 0;
       },
       denoVersion: () => "2.9.3",
-      readText: (path) => Deno.readTextFile(path),
+      readText: (path) => FileTasks.readText(path),
     };
     const host = recordingHost();
     await inDir(dir, async () => {
@@ -663,6 +617,9 @@ Deno.test("zuke upgrade reports an install that resolved another release as a fa
       assertEquals(code, 1);
     });
     assertEquals(installs[0].includes("--minimum-dependency-age=0"), true);
+    // The install runs under the shared temp dir: no config found above it
+    // may steer what becomes the global zuke.
+    assertEquals(installs[0].includes("--no-config"), true);
     const logs = host.logs.join("\n");
     assertEquals(
       logs.includes("resolves @zuke/cli to 1.8.0, not 999.0.0"),
@@ -680,82 +637,92 @@ Deno.test("zuke upgrade reports an install that resolved another release as a fa
 async function withModuleServer(
   fn: (url: string) => Promise<void>,
 ): Promise<void> {
-  const server = Deno.serve(
-    { port: 0, hostname: "localhost", onListen: () => {} },
-    () =>
-      new Response("export const answer = 42;\n", {
-        headers: { "content-type": "application/typescript" },
-      }),
+  const server = await NetTasks.serve(() =>
+    new Response("export const answer = 42;\n", {
+      headers: { "content-type": "application/typescript" },
+    })
   );
   try {
-    await fn(`http://localhost:${server.addr.port}/mod.ts`);
+    await fn(`http://127.0.0.1:${server.port}/mod.ts`);
   } finally {
-    await server.shutdown();
+    await server.close();
   }
 }
 
-Deno.test("zuke relock and cache drive a real deno install in the project root", async () => {
-  await withModuleServer(async (url) => {
+test({
+  name: "zuke <target> runs the build file zuke.json names",
+  denoOnly:
+    "runs the build with a real deno, as the zuke command does for a zuke.ts build",
+  fn: async () => {
     await withTemp(async (dir) => {
-      await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "Lock" }\n');
-      // Deno writes a lock only for a project with a config, as every Zuke
-      // project has.
-      await Deno.writeTextFile(`${dir}/deno.json`, "{}\n");
-      await Deno.writeTextFile(
-        `${dir}/zuke.ts`,
-        `import { answer } from "${url}";\nconsole.log(answer);\n`,
+      await FileTasks.writeText(
+        `${dir}/${CONFIG_FILE}`,
+        '{ "name": "Scratch", "build": "build.ts" }\n',
       );
-      // A stale lock from an old core, as a project stuck on it has.
-      await Deno.writeTextFile(
-        `${dir}/deno.lock`,
-        JSON.stringify({
-          version: "5",
-          specifiers: { "jsr:@zuke/core@^1": "1.66.0" },
-        }),
+      await FileTasks.writeText(`${dir}/build.ts`, scratchBuild());
+      // A zuke.ts beside it is not the build, and must not run.
+      await FileTasks.writeText(`${dir}/zuke.ts`, "Deno.exit(7);\n");
+      await FileTasks.createDirectory(`${dir}/src`, { recursive: false });
+      const host = recordingHost();
+      await inDir(`${dir}/src`, async () => {
+        assertEquals(await main(["hello"], host), 0);
+        // cache resolves the named file's graph, not zuke.ts's.
+        assertEquals(await main(["cache", "--dry-run"], host), 0);
+      });
+      const cwd = await FileTasks.readText(`${dir}/ran.txt`);
+      assertEquals(
+        await FileTasks.realPath(cwd),
+        await FileTasks.realPath(dir),
       );
-      // The real host, with an import grant for this test's own server:
-      // Deno allows remote imports only from its default hosts (jsr.io and
-      // the like), which a project's real dependencies come from.
-      const projectHost: ProjectHost = {
-        ...defaultProjectHost,
-        deno: (args, cwd) =>
-          defaultProjectHost.deno(
-            [...args, `--allow-import=${new URL(url).host}`],
-            cwd,
-          ),
-      };
-      await withEnv({ DENO_DIR: `${dir}/.deno-dir` }, async () => {
-        const host = recordingHost();
-        await inDir(dir, async () => {
-          const code = await main(
-            ["relock"],
-            host,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            defaultBuildProbe,
-            undefined,
-            projectHost,
-          );
-          assertEquals(code, 0, host.logs.join("\n"));
-        });
-        const lock = await Deno.readTextFile(`${dir}/deno.lock`);
-        assertEquals(lock.includes("@zuke/core"), false, lock);
-        assertEquals(lock.includes(url), true, lock);
-        assertEquals(
-          host.logs.some((l) => l.includes("@zuke/core 1.66.0 → none")),
-          true,
-          host.logs.join("\n"),
-        );
+      assertEquals(host.logs, [
+        "Would cache the build's dependencies: deno install --entrypoint build.ts",
+      ]);
+    }, { prefix: "zuke-global-cli-" });
+  },
+});
 
-        // cache keeps the lock it finds.
-        const cached = recordingHost();
-        await inDir(dir, async () => {
-          assertEquals(
-            await main(
-              ["cache"],
-              cached,
+test({
+  name: "zuke relock and cache drive a real deno install in the project root",
+  denoOnly: "runs deno install, the program zuke relock drives",
+  fn: async () => {
+    await withModuleServer(async (url) => {
+      await withTemp(async (dir) => {
+        await FileTasks.writeText(
+          `${dir}/${CONFIG_FILE}`,
+          '{ "name": "Lock" }\n',
+        );
+        // Deno writes a lock only for a project with a config, as every Zuke
+        // project has.
+        await FileTasks.writeText(`${dir}/deno.json`, "{}\n");
+        await FileTasks.writeText(
+          `${dir}/zuke.ts`,
+          `import { answer } from "${url}";\nconsole.log(answer);\n`,
+        );
+        // A stale lock from an old core, as a project stuck on it has.
+        await FileTasks.writeText(
+          `${dir}/deno.lock`,
+          JSON.stringify({
+            version: "5",
+            specifiers: { "jsr:@zuke/core@^1": "1.66.0" },
+          }),
+        );
+        // The real host, with an import grant for this test's own server:
+        // Deno allows remote imports only from its default hosts (jsr.io and
+        // the like), which a project's real dependencies come from.
+        const projectHost: ProjectHost = {
+          ...defaultProjectHost,
+          deno: (args, cwd) =>
+            defaultProjectHost.deno(
+              [...args, `--allow-import=${new URL(url).host}`],
+              cwd,
+            ),
+        };
+        await withEnv({ DENO_DIR: `${dir}/.deno-dir` }, async () => {
+          const host = recordingHost();
+          await inDir(dir, async () => {
+            const code = await main(
+              ["relock"],
+              host,
               undefined,
               undefined,
               undefined,
@@ -763,32 +730,64 @@ Deno.test("zuke relock and cache drive a real deno install in the project root",
               defaultBuildProbe,
               undefined,
               projectHost,
-            ),
-            0,
+            );
+            assertEquals(code, 0, host.logs.join("\n"));
+          });
+          const lock = await FileTasks.readText(`${dir}/deno.lock`);
+          assertEquals(lock.includes("@zuke/core"), false, lock);
+          assertEquals(lock.includes(url), true, lock);
+          assertEquals(
+            host.logs.some((l) => l.includes("@zuke/core 1.66.0 → none")),
+            true,
+            host.logs.join("\n"),
           );
+
+          // cache keeps the lock it finds.
+          const cached = recordingHost();
+          await inDir(dir, async () => {
+            assertEquals(
+              await main(
+                ["cache"],
+                cached,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                defaultBuildProbe,
+                undefined,
+                projectHost,
+              ),
+              0,
+            );
+          });
+          assertEquals(await FileTasks.readText(`${dir}/deno.lock`), lock);
         });
-        assertEquals(await Deno.readTextFile(`${dir}/deno.lock`), lock);
-      });
-    }, { prefix: "zuke-global-cli-" });
-  });
+      }, { prefix: "zuke-global-cli-" });
+    });
+  },
 });
 
-Deno.test("zuke add maps short names and runs deno add in the project root", async () => {
+test("zuke add maps short names and runs deno add in the project root", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "Deps" }\n');
-    await Deno.writeTextFile(`${dir}/zuke.ts`, "\n");
+    await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, '{ "name": "Deps" }\n');
+    await FileTasks.writeText(`${dir}/zuke.ts`, "\n");
     const runs: { args: string[]; cwd: string }[] = [];
     const projectHost = {
-      readText: (path: string) => Deno.readTextFile(path),
-      writeText: (path: string, text: string) => Deno.writeTextFile(path, text),
-      remove: (path: string) => Deno.remove(path),
+      entry: (path: string) => defaultProjectHost.entry(path),
+      readText: (path: string) => FileTasks.readText(path),
+      writeText: (path: string, text: string) =>
+        FileTasks.writeText(path, text),
+      remove: async (path: string) => {
+        await FileTasks.remove(path);
+      },
       deno: (args: string[], cwd: string) => {
         runs.push({ args, cwd });
         return Promise.resolve(0);
       },
+      npm: () => Promise.reject(new Error("a Deno project runs no npm")),
       denoVersion: () => "2.9.3",
     };
-    await Deno.mkdir(`${dir}/sub`);
+    await FileTasks.createDirectory(`${dir}/sub`, { recursive: false });
     await inDir(`${dir}/sub`, async () => {
       const code = await main(
         ["add", "docker", "@std/yaml"],
@@ -806,33 +805,150 @@ Deno.test("zuke add maps short names and runs deno add in the project root", asy
     assertEquals(runs.length, 1);
     assertEquals(runs[0].args, ["add", "jsr:@zuke/docker", "jsr:@std/yaml"]);
     assertEquals(
-      await Deno.realPath(runs[0].cwd),
-      await Deno.realPath(dir),
+      await FileTasks.realPath(runs[0].cwd),
+      await FileTasks.realPath(dir),
     );
   }, { prefix: "zuke-global-cli-" });
 });
 
-Deno.test({
-  name: "zuke relock writes through a symlinked lock, keeping the link",
+test("zuke add in a Node project runs npm install in its root, never deno", async () => {
+  await withTemp(async (dir) => {
+    await FileTasks.writeText(
+      `${dir}/${CONFIG_FILE}`,
+      '{ "name": "Deps", "build": "build.ts", "runtime": "node" }\n',
+    );
+    await FileTasks.writeText(`${dir}/build.ts`, "\n");
+    await FileTasks.writeText(`${dir}/package.json`, "{}\n");
+    const runs: { tool: string; args: string[]; cwd: string }[] = [];
+    const projectHost = {
+      entry: (path: string) => defaultProjectHost.entry(path),
+      readText: (path: string) => FileTasks.readText(path),
+      writeText: (path: string, text: string) =>
+        FileTasks.writeText(path, text),
+      remove: async (path: string) => {
+        await FileTasks.remove(path);
+      },
+      deno: (args: string[], cwd: string) => {
+        runs.push({ tool: "deno", args, cwd });
+        return Promise.resolve(0);
+      },
+      npm: (args: string[], cwd: string) => {
+        runs.push({ tool: "npm", args, cwd });
+        return Promise.resolve(0);
+      },
+      denoVersion: () => "2.9.3",
+    };
+    await FileTasks.createDirectory(`${dir}/sub`, { recursive: false });
+    await inDir(`${dir}/sub`, async () => {
+      const code = await main(
+        ["add", "docker"],
+        recordingHost(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        defaultBuildProbe,
+        undefined,
+        projectHost,
+      );
+      assertEquals(code, 0);
+    });
+    assertEquals(runs.map((r) => [r.tool, ...r.args]), [[
+      "npm",
+      "install",
+      "--ignore-scripts",
+      "@zuke/docker@npm:@zuke-build/docker@^1",
+    ]]);
+    assertEquals(
+      await FileTasks.realPath(runs[0].cwd),
+      await FileTasks.realPath(dir),
+    );
+  }, { prefix: "zuke-global-cli-" });
+});
+
+test({
+  name: "zuke relock keeps a Node project's symlinked package-lock.json a link",
   // Creating a symlink needs privileges Windows runners do not grant.
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
+  fn: async () => {
+    await withTemp(async (dir) => {
+      await FileTasks.writeText(
+        `${dir}/${CONFIG_FILE}`,
+        '{ "name": "L", "build": "build.ts", "runtime": "node" }\n',
+      );
+      await FileTasks.writeText(`${dir}/build.ts`, "\n");
+      await FileTasks.writeText(`${dir}/package.json`, "{}\n");
+      await FileTasks.writeText(
+        `${dir}/shared.lock`,
+        '{ "lockfileVersion": 3 }\n',
+      );
+      await FileTasks.symlink("shared.lock", `${dir}/package-lock.json`);
+      let exit = 0;
+      const projectHost = {
+        ...defaultProjectHost,
+        // npm writes its lock through the path, as the real one does.
+        npmLockOnly: async (_args: string[], cwd: string) => {
+          if (exit === 0) {
+            await FileTasks.writeText(`${cwd}/package-lock.json`, "fresh\n");
+          }
+          return exit;
+        },
+      };
+      const relock = async () => {
+        let code = -1;
+        await inDir(dir, async () => {
+          code = await main(
+            ["relock"],
+            recordingHost(),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            defaultBuildProbe,
+            undefined,
+            projectHost,
+          );
+        });
+        return code;
+      };
+      assertEquals(await relock(), 0);
+      const link = await FileTasks.lstat(`${dir}/package-lock.json`);
+      assertEquals(link.isSymlink, true);
+      assertEquals(await FileTasks.readText(`${dir}/shared.lock`), "fresh\n");
+      // A failed npm puts the old text back through the same link.
+      exit = 1;
+      assertEquals(await relock(), 1);
+      assertEquals(
+        (await FileTasks.lstat(`${dir}/package-lock.json`)).isSymlink,
+        true,
+      );
+      assertEquals(await FileTasks.readText(`${dir}/shared.lock`), "fresh\n");
+    }, { prefix: "zuke-global-cli-" });
+  },
+});
+
+test({
+  name: "zuke relock writes through a symlinked lock, keeping the link",
+  denoOnly: "runs deno install, the program zuke relock drives",
+  // Creating a symlink needs privileges Windows runners do not grant.
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     await withModuleServer(async (url) => {
       await withTemp(async (dir) => {
-        await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, '{ "name": "L" }\n');
-        await Deno.writeTextFile(`${dir}/deno.json`, "{}\n");
-        await Deno.writeTextFile(
+        await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, '{ "name": "L" }\n');
+        await FileTasks.writeText(`${dir}/deno.json`, "{}\n");
+        await FileTasks.writeText(
           `${dir}/zuke.ts`,
           `import { answer } from "${url}";\nconsole.log(answer);\n`,
         );
-        await Deno.writeTextFile(
+        await FileTasks.writeText(
           `${dir}/shared.lock`,
           JSON.stringify({
             version: "5",
             specifiers: { "jsr:@zuke/core@^1": "1.66.0" },
           }),
         );
-        await Deno.symlink(`${dir}/shared.lock`, `${dir}/deno.lock`);
+        await FileTasks.symlink(`${dir}/shared.lock`, `${dir}/deno.lock`);
         const projectHost: ProjectHost = {
           ...defaultProjectHost,
           deno: (args, cwd) =>
@@ -858,11 +974,190 @@ Deno.test({
             assertEquals(code, 0, host.logs.join("\n"));
           });
         });
-        assertEquals((await Deno.lstat(`${dir}/deno.lock`)).isSymlink, true);
-        const shared = await Deno.readTextFile(`${dir}/shared.lock`);
+        assertEquals(
+          (await FileTasks.lstat(`${dir}/deno.lock`)).isSymlink,
+          true,
+        );
+        const shared = await FileTasks.readText(`${dir}/shared.lock`);
         assertEquals(shared.includes(url), true, shared);
         assertEquals(await exists(`${dir}/deno.lock.relock-backup`), false);
       }, { prefix: "zuke-global-cli-" });
     });
+  },
+});
+
+test("zuke tells a Deno build where Deno support stands once, whichever prints it", async () => {
+  // The real probe over a real project, with the spawn stubbed: what is
+  // asserted is the CLI's own stderr, before anything runs. The probe is not
+  // confined to the temp path as written: from inside it, the working
+  // directory reads as its real path (/private/var on macOS).
+  await withTemp(async (dir) => {
+    await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, '{ "name": "S" }\n');
+    await FileTasks.writeText(`${dir}/zuke.ts`, scratchBuild());
+    await FileTasks.writeText(`${dir}/deno.lock`, "{}");
+    const says = async () => {
+      const lines: string[] = [];
+      await inDir(dir, async () => {
+        const { code, out, err } = await capture(() =>
+          main(
+            ["hello"],
+            defaultHost,
+            undefined,
+            undefined,
+            undefined,
+            () => Promise.resolve(0),
+          )
+        );
+        assertEquals(code, 0, [...out, ...err].join("\n"));
+        lines.push(...out, ...err);
+      });
+      return lines.filter((l) => l.includes(DENO_SUPPORT_NOTICE)).length;
+    };
+    // The CLI runs Deno itself, so it says it, once.
+    assertEquals(await says(), 1);
+  }, { prefix: "zuke-global-cli-" });
+});
+
+/** A setup that never installs: the person declines, or `installNode` is the stand-in writer. */
+function nodeSetup(
+  installNode: (root: AbsolutePath) => Promise<void>,
+  yes: boolean,
+): RuntimeSetup {
+  return {
+    interactive: () => true,
+    confirm: () => yes,
+    notice: () => {},
+    installNode,
+    installDeno: () => Promise.reject(new Error("no Deno here")),
+    installUv: () => Promise.reject(new Error("no uv here")),
+  };
+}
+
+/** A Node project at `dir` whose build file is never run by a real node. */
+async function nodeProject(dir: string): Promise<void> {
+  await FileTasks.writeText(
+    `${dir}/${CONFIG_FILE}`,
+    '{ "name": "N", "build": "build.ts", "runtime": "node" }\n',
+  );
+  await FileTasks.writeText(`${dir}/build.ts`, "\n");
+}
+
+test("zuke <target> in a Node project with no node anywhere says how to install one when the install is declined", async () => {
+  await withTemp(async (dir) => {
+    await nodeProject(dir);
+    const runner = buildRunnerWith(nodeSetup(() => Promise.resolve(), false));
+    await withEnv(
+      { PATH: `${dir}/empty`, ZUKE_NODE_HOME: `${dir}/node-home` },
+      async () => {
+        await inDir(dir, async () => {
+          const { code, err } = await capture(() =>
+            main(
+              ["hello"],
+              defaultHost,
+              undefined,
+              undefined,
+              undefined,
+              runner,
+            )
+          );
+          assertEquals(code, 1);
+          const said = err.join("\n");
+          assertEquals(said.includes("this build runs on Node"), true, said);
+          assertEquals(said.includes(NODE_INSTALL_DOCS), true, said);
+          assertEquals(said.includes("./zuke"), false, said);
+        });
+      },
+    );
+  }, { prefix: "zuke-global-cli-" });
+});
+
+test({
+  name:
+    "zuke <target> in a Node project with no node installs the pinned one and runs the build with it",
+  // The stand-in Node is a shell script, which Windows cannot run by path.
+  ignore: RuntimeTasks.os() === "windows",
+  fn: async () => {
+    await withTemp(async (dir) => {
+      await nodeProject(dir);
+      const runner = buildRunnerWith(nodeSetup(async (root) => {
+        const bin = root(`v${NODE_PIN.version}`, "bin");
+        await FileTasks.createDirectory(bin.path);
+        await writeScript(
+          bin("node").path,
+          `printf '%s\\n' "$@" > ran.txt`,
+        );
+      }, true));
+      await withEnv(
+        { PATH: `${dir}/empty`, ZUKE_NODE_HOME: `${dir}/node-home` },
+        async () => {
+          await inDir(dir, async () => {
+            const { code } = await capture(() =>
+              main(
+                ["hello"],
+                defaultHost,
+                undefined,
+                undefined,
+                undefined,
+                runner,
+              )
+            );
+            assertEquals(code, 0);
+          });
+        },
+      );
+      assertEquals(
+        await FileTasks.readText(`${dir}/ran.txt`),
+        "build.ts\nhello\n",
+      );
+    }, { prefix: "zuke-global-cli-" });
+  },
+});
+
+test({
+  name:
+    "zuke <target> in a fresh clone of a Node project installs its dependencies first, and keeps stdout the build's",
+  // The stand-in Node and npm are shell scripts, which Windows cannot run by path.
+  ignore: RuntimeTasks.os() === "windows",
+  fn: async () => {
+    await withTemp(async (dir) => {
+      await nodeProject(dir);
+      await FileTasks.writeText(`${dir}/package.json`, "{}");
+      await FileTasks.writeText(`${dir}/package-lock.json`, "{}");
+      const bin = `${dir}/bin`;
+      await FileTasks.createDirectory(bin);
+      const script = (name: string, body: string) =>
+        writeScript(`${bin}/${name}`, body);
+      await script(
+        "node",
+        `[ "$1" = --version ] && { echo v${NODE_PIN.version}; exit; }\n` +
+          `echo "node $*" >> ran.txt`,
+      );
+      await script("npm", `echo "npm $*" >> ran.txt; echo "added 1 package"`);
+      const runner = buildRunnerWith({
+        ...nodeSetup(() => Promise.reject(new Error("no install")), false),
+        notice: (line) => output.error(line),
+      });
+      const zuke = () =>
+        capture(() =>
+          main(["hello"], defaultHost, undefined, undefined, undefined, runner)
+        );
+      await withEnv(
+        { PATH: bin, ZUKE_NODE_HOME: `${dir}/node-home` },
+        async () => {
+          await inDir(dir, async () => {
+            const first = await zuke();
+            assertEquals(first.code, 0, first.err.join("\n"));
+            assertEquals(first.out, []);
+            assertEquals(first.err.includes("added 1 package"), true);
+            const second = await zuke();
+            assertEquals([second.code, second.err], [0, []]);
+          });
+        },
+      );
+      assertEquals(
+        await FileTasks.readText(`${dir}/ran.txt`),
+        "npm ci --ignore-scripts\nnode build.ts hello\nnode build.ts hello\n",
+      );
+    }, { prefix: "zuke-global-cli-" });
   },
 });

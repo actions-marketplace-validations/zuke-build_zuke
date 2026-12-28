@@ -158,9 +158,9 @@ group field above the targets that join it.
 
 A **component** is just a function that returns a bundle of related targets.
 Assign it to a build field; discovery recurses into the bundle and names each
-target with a dotted path (`release.publish`), runnable as
-`zuke release.publish` and shown in the graph. Components compose, nest, and
-take options.
+target with a dotted path (`release.publish`), runnable as `zuke
+release.publish` and shown in the graph. Components compose, nest, and take
+options.
 
 ```ts
 // A shared, configurable component.
@@ -195,17 +195,17 @@ exists. Otherwise it runs and refreshes the fingerprint.
 
 ```ts
 compile = target()
-  .inputs("src", "deno.json") // re-run only when these change…
+  .inputs("src", "package.json") // re-run only when these change…
   .outputs("dist") // …or when dist is missing
   .executes(async () => {
-    await DenoTasks.run((s) => s.script("build.ts"));
+    await NpmTasks.run((s) => s.script("build"));
   });
 ```
 
 Fingerprints live in `<repo root>/.zuke/cache.json` (git-ignored). A target with
-no inputs (and no cache keys) always runs. Pass `--no-cache` (or
-`execute(..., { cache: false })`) to ignore the cache and rebuild everything. A
-skipped/cached target counts as satisfied, so its dependents still run.
+no inputs (and no cache keys) always runs. Pass `--no-cache` (or `execute(..., {
+cache: false })`) to ignore the cache and rebuild everything. A skipped/cached
+target counts as satisfied, so its dependents still run.
 
 See the dedicated **[Caching](./caching.md)** page for the full picture — the
 fingerprint algorithm, how adding or removing a file invalidates a target, the
@@ -343,9 +343,9 @@ async `assertFileExists(path)` / `assertDirectoryExists(path)` check the
 filesystem. All throw an `AssertionError`.
 
 ```ts
-import { assert, assertExists, assertFileExists } from "@zuke/core";
+import { assert, assertExists, assertFileExists, EnvTasks } from "@zuke/core";
 
-const token = assertExists(Deno.env.get("TOKEN"), "TOKEN is required");
+const token = assertExists(EnvTasks.get("TOKEN"), "TOKEN is required");
 assert(this.environment.value !== "", "environment must be set");
 await assertFileExists("dist/app.js");
 ```
@@ -369,20 +369,27 @@ await FileTasks.createDirectory("dist/assets"); // mkdir -p
 await FileTasks.copy("static", "dist/static"); // recursive
 ```
 
-| Method                                     | Purpose                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `exists(path)`                             | Whether `path` exists.                                                                                                                                                                                                                                                                                                                                                          |
-| `createDirectory(path, { recursive? })`    | Create a directory; parents by default (`recursive: true`). A recursive create over an existing directory is a no-op.                                                                                                                                                                                                                                                           |
-| `cleanDirectory(path)`                     | Empty a directory, leaving it in place. A no-op if `path` is missing (it is _not_ created).                                                                                                                                                                                                                                                                                     |
-| `remove(path, { recursive? })`             | Delete `path`, tolerating a missing target like `rm -f`. Returns `true` if something was removed, `false` if it was already absent. Pass `recursive: true` to remove a non-empty directory.                                                                                                                                                                                     |
-| `copy(source, dest, { overwrite? })`       | Copy a file or directory tree (recursive). `overwrite` defaults to `true`.                                                                                                                                                                                                                                                                                                      |
-| `move(source, dest)`                       | Move (rename) a path.                                                                                                                                                                                                                                                                                                                                                           |
-| `readText(path)`                           | Read a file's UTF-8 content.                                                                                                                                                                                                                                                                                                                                                    |
-| `writeText(path, content)`                 | Write a file, creating or truncating it.                                                                                                                                                                                                                                                                                                                                        |
-| `readJson<T>(path)`                        | Read and `JSON.parse` a file, typed as `T`.                                                                                                                                                                                                                                                                                                                                     |
-| `symlink(target, path, { force?, type? })` | Create a symbolic link at `path` pointing to `target`, which is stored verbatim (a relative target resolves against the link's own directory). `force: true` replaces an entry already there atomically (link at a temp name, rename over the path), the `ln -sfn` case — a directory at the path is never replaced; `type: "dir"` is required for a directory link on Windows. |
-| `readLink(path)`                           | The target stored in the symbolic link at `path`. Throws if `path` is not a link.                                                                                                                                                                                                                                                                                               |
-| `homeDirectory()`                          | The current user's home directory (`$HOME`, or `$USERPROFILE` on Windows); throws a clear error if neither is set.                                                                                                                                                                                                                                                              |
+| Method                                                                         | Purpose                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `exists(path)`                                                                 | Whether `path` exists.                                                                                                                                                                                                                                                                                                                                                          |
+| `createDirectory(path, { recursive? })`                                        | Create a directory; parents by default (`recursive: true`). A recursive create over an existing directory is a no-op.                                                                                                                                                                                                                                                           |
+| `cleanDirectory(path)`                                                         | Empty a directory, leaving it in place. A no-op if `path` is missing (it is _not_ created).                                                                                                                                                                                                                                                                                     |
+| `remove(path, { recursive? })`                                                 | Delete `path`, tolerating a missing target like `rm -f`. Returns `true` if something was removed, `false` if it was already absent. Pass `recursive: true` to remove a non-empty directory.                                                                                                                                                                                     |
+| `copy(source, dest, { overwrite? })`                                           | Copy a file or directory tree (recursive). `overwrite` defaults to `true`.                                                                                                                                                                                                                                                                                                      |
+| `move(source, dest)`                                                           | Move (rename) a path.                                                                                                                                                                                                                                                                                                                                                           |
+| `readText(path)`                                                               | Read a file's UTF-8 content.                                                                                                                                                                                                                                                                                                                                                    |
+| `writeText(path, content)`                                                     | Write a file, creating or truncating it.                                                                                                                                                                                                                                                                                                                                        |
+| `readJson<T>(path)`                                                            | Read and `JSON.parse` a file, typed as `T`.                                                                                                                                                                                                                                                                                                                                     |
+| `symlink(target, path, { force?, type? })`                                     | Create a symbolic link at `path` pointing to `target`, which is stored verbatim (a relative target resolves against the link's own directory). `force: true` replaces an entry already there atomically (link at a temp name, rename over the path), the `ln -sfn` case — a directory at the path is never replaced; `type: "dir"` is required for a directory link on Windows. |
+| `readLink(path)`                                                               | The target stored in the symbolic link at `path`. Throws if `path` is not a link.                                                                                                                                                                                                                                                                                               |
+| `homeDirectory()`                                                              | The current user's home directory (`$HOME`, or `$USERPROFILE` on Windows); throws a clear error if neither is set.                                                                                                                                                                                                                                                              |
+| `readBytes(path)` / `writeBytes(path, data, (s) => s.mode(0o600).createNew())` | Read or write a file's bytes. `writeText` takes the same settings lambda: `mode` sets the permission bits, `createNew` refuses a path that is already taken.                                                                                                                                                                                                                    |
+| `stat(path)` / `statSync(path)` / `lstat(path)`                                | What is at a path: file, directory or link, its size, mode and owner (`mode` and `uid` are `null` on Windows). `lstat` describes a link itself.                                                                                                                                                                                                                                 |
+| `realPath(path)`                                                               | The path with every link resolved.                                                                                                                                                                                                                                                                                                                                              |
+| `readDirectory(path)`                                                          | The entries of a directory, each with its name and whether it is a file or a directory.                                                                                                                                                                                                                                                                                         |
+| `makeTempDirectory((s) => s.prefix("zuke-pack-"))`                             | Create a fresh directory under the system's temporary one; removing it is yours to do.                                                                                                                                                                                                                                                                                          |
+| `chmod(path, mode)`                                                            | Set the permission bits (not on Windows).                                                                                                                                                                                                                                                                                                                                       |
+| `isNotFound(error)`                                                            | Whether an error means the path was not there, on any runtime.                                                                                                                                                                                                                                                                                                                  |
 
 The mutating operations are deliberately **missing-target-tolerant**, so the
 common `clean`/`package` sequence stays idempotent: `cleanDirectory` and
@@ -397,6 +404,37 @@ clean = target().executes(async () => {
   await FileTasks.remove("dist", { recursive: true }); // gone or already gone
   await FileTasks.createDirectory("dist");
 });
+```
+
+### Runtime — `EnvTasks`, `ProcessTasks`, `RuntimeTasks`, `StreamTasks`, `NetTasks`
+
+Core is the only part of Zuke that talks to the runtime it runs on. Next to
+`FileTasks`, these task objects cover the rest of what a build or a package
+needs, so nothing above core calls `Deno.*` or imports a `node:` module:
+
+| Task object    | Methods                                                                                         |
+| -------------- | ----------------------------------------------------------------------------------------------- |
+| `EnvTasks`     | `get(name)`: a variable, or `undefined` when unset or denied.                                   |
+| `ProcessTasks` | `spawn`, `run`, `addSignalListener`, `removeSignalListener`.                                    |
+| `RuntimeTasks` | `facts`, `os`, `arch`, `execPath`, `mainModule`, `args`, `userId`, `cwd`, `isTerminal`, `exit`. |
+| `StreamTasks`  | `toFile(path, stream, (s) => s.createNew())`: a stream to disk.                                 |
+| `NetTasks`     | `listen((s) => s.port(8080))`: accept TCP connections as streams.                               |
+
+Each is configured through a settings lambda, as the tool wrappers are, and each
+works the same on Deno and on Node. For a command a target runs, prefer the
+shell `$` or a tool wrapper: they echo, redact and honour a dry run.
+`ProcessTasks` is for a child a build or package manages itself.
+
+<!-- check -->
+
+```ts
+import { EnvTasks, ProcessTasks, RuntimeTasks } from "@zuke/core";
+
+const output = await ProcessTasks.run(
+  RuntimeTasks.execPath(),
+  (s) => s.args("--version").stdout("piped"),
+);
+console.log(EnvTasks.get("CI") ?? "local", output.code);
 ```
 
 ### HTTP — `httpDownload()` / `httpText()` / `httpJson()` / `redactUrl()` / `redactUrls()`
@@ -442,11 +480,9 @@ follows the same **settings-lambda** shape as the tool wrappers, but runs no
 subprocess: each task takes `(s) => s.…` and configures a fluent settings
 object. Set the destination with `.webhook(url)` and the message with `.text()`,
 `.title()`, a level (`.success()` / `.failure()` / `.warning()` / `.info()`, or
-`.level(...)`), repeatable `.field(name, value)` details, and a
-`.link(text,
-url)` action. Each task POSTs the platform-native payload over
-`fetch` (override it with `.fetch()` in tests) and throws an `HttpError` on a
-non-2xx response.
+`.level(...)`), repeatable `.field(name, value)` details, and a `.link(text,
+url)` action. Each task POSTs the platform-native payload over `fetch` (override
+it with `.fetch()` in tests) and throws an `HttpError` on a non-2xx response.
 
 A webhook URL embeds the secret that authorises posting, so source it from a
 `parameter().secret()` build input rather than hard-coding it — Zuke redacts the
@@ -530,11 +566,11 @@ override async onFinish(result) {
 
 Pack build artifacts without any dependency. `gzip(bytes)`/`gunzip(bytes)` wrap
 the platform `CompressionStream`; `tar(entries)`/`untar(archive)` read and write
-the POSIX `ustar` format in memory; and the file helpers
-`createTarGzip(files, dest, { cwd })` / `extractTarGzip(src, destDir)` produce
-and unpack `.tar.gz` archives, and `extractTarXz(src, destDir)` unpacks a
-`.tar.xz` with a built-in LZMA2 decoder. Entry names are limited to 100 bytes
-and archives use a fixed mtime, so output is reproducible.
+the POSIX `ustar` format in memory; and the file helpers `createTarGzip(files,
+dest, { cwd })` / `extractTarGzip(src, destDir)` produce and unpack `.tar.gz`
+archives, and `extractTarXz(src, destDir)` unpacks a `.tar.xz` with a built-in
+LZMA2 decoder. Entry names are limited to 100 bytes and archives use a fixed
+mtime, so output is reproducible.
 
 <!-- check -->
 
@@ -580,14 +616,14 @@ wrappers that drive them.
 Generate your CI configuration **from the build** instead of hand-maintaining
 YAML. Declare a pipeline as a build field with `cicd()`, binding a
 provider-agnostic `CiPipeline` to an output path. The file is then kept in sync
-with the definition: it is regenerated whenever you run the build, and
-`zuke generate-ci` writes it on demand.
+with the definition: it is regenerated whenever you run the build, and `zuke
+generate-ci` writes it on demand.
 
 The provider is the only required field. `cicd({ provider: "github" })` declares
 a workflow at `.github/workflows/ci.yml` that, on push/PR to `main`, runs a
 single `build` job whose one step invokes the build through the `./zuke`
-launcher (which bootstraps Deno itself — no separate setup step). Override only
-what else you need:
+launcher (which bootstraps the project's pinned runtime, Node or Deno, itself —
+no separate setup step). Override only what else you need:
 
 <!-- check -->
 
@@ -647,17 +683,17 @@ class CI extends Build {
 }
 ```
 
-This emits a `lint` job and `test`/`build` jobs that each declare
-`needs: [lint]`, so they wait for `lint` and then run concurrently. Each job
-runs only its own target (`./zuke <target>`); its dependencies run in their own
-jobs, so pair fan-out with the [remote cache](./cli.md#remote-cache) (configured
-here via `env`) to restore their outputs instead of rebuilding them. Pass
-`fanOut: true` for the defaults, or `FanOutOptions` to set the per-job
-`command`, `setupSteps` (default: none — the prelude action already checks out),
-`runsOn`, `env`, or `includeUnlisted`. The `pipeline` field still supplies the
-workflow-level `name`, `triggers`, `permissions`, and `concurrency`. Targets
-with no body, and `unlisted` ones, are omitted.
-`fanOutPipeline(targets, base, options)` exposes the same expansion directly.
+This emits a `lint` job and `test`/`build` jobs that each declare `needs:
+[lint]`, so they wait for `lint` and then run concurrently. Each job runs only
+its own target (`./zuke <target>`); its dependencies run in their own jobs, so
+pair fan-out with the [remote cache](./cli.md#remote-cache) (configured here via
+`env`) to restore their outputs instead of rebuilding them. Pass `fanOut: true`
+for the defaults, or `FanOutOptions` to set the per-job `command`, `setupSteps`
+(default: none — the prelude action already checks out), `runsOn`, `env`, or
+`includeUnlisted`. The `pipeline` field still supplies the workflow-level
+`name`, `triggers`, `permissions`, and `concurrency`. Targets with no body, and
+`unlisted` ones, are omitted. `fanOutPipeline(targets, base, options)` exposes
+the same expansion directly.
 
 The model is a portable subset: a `run` step (a shell command) maps to every
 provider; a `uses` step (a GitHub Action) renders only for GitHub and is skipped
@@ -714,8 +750,8 @@ ci = cicd({
   the job runs in: what protection rules, required reviewers and
   environment-scoped secrets attach to (not `env`, which is variables). It
   grants nothing by itself; the provider still enforces the environment's rules.
-- **`outputs`** hands values to the jobs that `need` this one, read as
-  `${{ needs.<job>.outputs.<name> }}`. Expressions render verbatim.
+- **`outputs`** hands values to the jobs that `need` this one, read as `${{
+  needs.<job>.outputs.<name> }}`. Expressions render verbatim.
 - **`matrixInclude` / `matrixExclude`** make a matrix sparse, with GitHub's
   semantics: `exclude` rows (partial matches over the `matrix` axes) are removed
   first, then each `include` row extends every combination it agrees with on the
@@ -747,10 +783,10 @@ combinations GitHub would run, so one declaration means the same jobs on every
 provider. Path patterns pass through in each provider's own glob syntax.
 
 For one-off rendering without the build wiring, `generateCi(pipeline, provider)`
-returns the YAML string directly (pass an empty pipeline,
-`generateCi({}, "github")`, to accept every default). Either way the emitted
-YAML quotes any scalar that would otherwise be misread (a bare `on`, a
-numeric-looking version), so the output is paste-ready.
+returns the YAML string directly (pass an empty pipeline, `generateCi({},
+"github")`, to accept every default). Either way the emitted YAML quotes any
+scalar that would otherwise be misread (a bare `on`, a numeric-looking version),
+so the output is paste-ready.
 
 #### Scheduled runs — timezone-aware cron
 
@@ -866,11 +902,11 @@ for a skipped or cached target — and `onTargetEnd` fires after each target
 settles, with its final status. For exporting rather than observing, prefer a
 [plugin](./extending.md), whose hooks mirror these.
 
-`BuildResult` is
-`{ ok: boolean; executed: string[]; error?: unknown; suspended?: boolean; cancelled?: boolean; runId?: string }`.
-`runId` is what you point a follow-up `zuke runs show` or `zuke cancel` at, and
-`suspended` distinguishes a run parked at a [gate](./orchestration.md) from one
-that finished.
+`BuildResult` is `{ ok: boolean; executed: string[]; error?: unknown;
+suspended?: boolean; cancelled?: boolean; runId?: string }`. `runId` is what you
+point a follow-up `zuke runs show` or `zuke cancel` at, and `suspended`
+distinguishes a run parked at a [gate](./orchestration.md) from one that
+finished.
 
 **The other overridable methods.** Beyond the hooks and the ordering seams
 below, `Build` exposes one override per subsystem, each documented on its own
@@ -943,11 +979,11 @@ run(
 ```
 
 Instantiates the build, discovers targets, validates the graph, parses CLI
-arguments (`options.args`, defaulting to `Deno.args`), dispatches to the
-executor with any registered `options.plugins` and `options.renderer` (see
-[Console output](./console.md)), and calls `Deno.exit` with `0` on success or
-`1` on failure. This is the standard entry point at the bottom of `zuke.ts`. See
-[Extending Zuke](./extending.md) for the plugin contract.
+arguments (`options.args`, defaulting to the process arguments), dispatches to
+the executor with any registered `options.plugins` and `options.renderer` (see
+[Console output](./console.md)), and exits the process with `0` on success or
+`1` on failure. This is the standard entry point at the bottom of `build.ts`.
+See [Extending Zuke](./extending.md) for the plugin contract.
 
 ## Gotchas
 

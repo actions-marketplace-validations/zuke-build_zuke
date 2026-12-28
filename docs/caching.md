@@ -26,10 +26,10 @@ reported `cached`. Otherwise it runs and its fingerprint is refreshed.
 
 ```ts
 compile = target()
-  .inputs("src", "deno.json") // re-run only when these change…
+  .inputs("src", "package.json") // re-run only when these change…
   .outputs("dist") // …or when dist is missing
   .executes(async () => {
-    await DenoTasks.run((s) => s.script("build.ts"));
+    await NpmTasks.run((s) => s.script("build"));
   });
 ```
 
@@ -67,7 +67,7 @@ when that value changes. The function may be async and is repeatable.
 compile = target()
   .inputs("src")
   .cacheKey(() => this.configuration.value) // rebuild when the config flips
-  .cacheKey(() => Deno.version.deno) // …or the toolchain moves
+  .cacheKey(() => RuntimeTasks.facts().version) // …or the toolchain moves
   .executes(/* … */);
 ```
 
@@ -158,7 +158,19 @@ dependency-free `tar`/`gzip` helpers; each file carries its permission bits, so
 a restored binary is still executable. Entry names use the POSIX `ustar`
 format's 100-byte path limit, so an extremely deep output path is rejected with
 a clear error rather than silently truncated. You can implement
-`RemoteCacheStore` yourself for any other backend.
+`RemoteCacheStore` yourself for any other backend. It may also implement the
+optional `getStream(key)` and `putStream(key, artifact)`. The executor then
+streams the artifact to and from a temporary file instead of holding it in
+memory. Every built-in store streams downloads. For uploads,
+`FileSystemCacheStore` writes the stream as it comes, and the network stores
+send it in 8 MiB parts, so memory stays at a few parts: `S3CacheStore` as a
+multipart upload (aborted if any request fails, so no parts are left billed;
+allow `s3:AbortMultipartUpload`, and add a lifecycle rule that aborts incomplete
+multipart uploads as a backstop), `GitHubActionsCacheStore` and an
+`HttpCacheStore` on an Azure Blob SAS URL as blocks committed by one block list
+(uncommitted blocks are discarded by Azure). An archive of one part or less is a
+single request. An `HttpCacheStore` on any other server buffers the archive and
+`PUT`s it whole, since such a server may refuse a body of unknown length.
 
 ### Configuring it
 
@@ -205,6 +217,9 @@ ZUKE_REMOTE_CACHE_DIR=/mnt/zuke-cache ./zuke ci
 
 `ZUKE_REMOTE_CACHE_MAX_INFLATED_BYTES` raises the 2 GiB bound on what a fetched
 artifact may decompress to, for whichever store the variables select.
+`ZUKE_REMOTE_CACHE_SIGNING_KEY` signs and authenticates every artifact, for any
+store, the env-selected ones and a `remoteCache()` override alike — see
+[Security](#security).
 
 That is also the precedence: a plain URL, then an S3 URL, then a directory, then
 the Actions credentials. **`--no-remote-cache`** uses the local cache only for a
@@ -285,8 +300,8 @@ that already speak `GET`/`PUT <url>/<key>` but authenticate differently:
 
 - **Azure Blob Storage with a SAS URL** — the practical remote cache for Azure
   Pipelines. A container SAS as `ZUKE_REMOTE_CACHE_URL` needs nothing else: the
-  key lands before the `?sv=…`, and every `PUT` carries the
-  `x-ms-blob-type: BlockBlob` header Azure requires (other servers ignore it).
+  key lands before the `?sv=…`, and every `PUT` carries the `x-ms-blob-type:
+  BlockBlob` header Azure requires (other servers ignore it).
 - **A Gradle-protocol build cache, WebDAV, or an nginx/Caddy directory with
   `PUT` enabled** — `headers: { Authorization: "Basic …" }` in a `remoteCache()`
   override.
@@ -309,7 +324,36 @@ re-uploads.
 
 The store `url` and `token` are **trusted configuration** — outputs are uploaded
 to that host and archives are extracted from it — so treat them like a deploy
-target:
+target. **Without a signing key the store is a code-execution boundary:**
+whoever can write to it chooses the files a restore puts in the declared outputs
+(a `node_modules`, a `dist`, a provisioned SDK), which later targets run with
+the job's credentials. The key a target's artifact is stored under is derived
+from public inputs, so it is no secret.
+
+- **Set `ZUKE_REMOTE_CACHE_SIGNING_KEY`** to a secret only your builds hold.
+  Each upload is then stored with an HMAC-SHA256 over its store key and archive,
+  appended to the archive as a 32-byte trailer — one entry, written by one put,
+  so a store that keeps its first write (the GitHub Actions cache) can never
+  pair an archive with another upload's MAC. An artifact whose MAC is missing,
+  short, or does not verify is refused — a warned rebuild — so write access to
+  the store alone no longer chooses what is restored. Every producer and
+  consumer must hold the same key. Signed artifacts live under their own key
+  (`<key>.signed`), so turning the key on starts from a cold cache: what was
+  uploaded before is never read, and cannot block the signed upload either. A
+  job without the key (a fork's pull request, say) reads and writes only the
+  unsigned entries, unauthenticated as before, and never sees a signed one.
+- **Without a signing key, a writable store can roll you back.** The
+  `FileSystemCacheStore` check below refuses an entry another user _created_,
+  but another user who can write the store directory can still rename one of
+  your own older artifacts onto a newer key, and it passes as yours: an outdated
+  build output restored as current. Only a signing key prevents that, because
+  its MAC binds the store key the artifact was uploaded under.
+- **A `FileSystemCacheStore` entry is refused unless the current user owns it
+  and neither its group nor others may write it** (POSIX; Windows has no such
+  bits). Another local user who can write the shared directory cannot plant an
+  archive — and so the directory store is for one user (a CI runner's account, a
+  mount only it writes). Several users sharing one should each use their own, or
+  an HTTP/S3 store with a signing key.
 
 - Point them only at a cache **you control**, and prefer a
   [secret parameter](./parameters.md) or an environment variable over a
@@ -324,24 +368,45 @@ target:
 - **Restore is confined to the target's declared outputs.** Every archive entry
   is validated before anything is written, so a rejected archive leaves no
   half-written tree. An entry is refused when it is an **absolute path** or
-  contains a **`..`** segment; when it is a **symlink or directory entry**
-  (which archiving never produces, so its presence means something else built
-  the archive); when it lands under **`.git` or `.zuke`** — a restored git hook
-  runs on the next ordinary git command — with `.zuke/tools` the one exception,
-  since a provisioned toolchain is what a remote cache is for and the toolchain
-  re-verifies a restored binary against its recorded checksum before reusing it.
-  A `.git` _inside_ `.zuke/tools` is allowed too, because an SDK such as
-  Flutter's is a git checkout that runs `git` on itself; a store that could
-  write there could already replace the SDK's binaries; and when it falls
-  **outside the paths the target declared with `.outputs(...)`**. That last one
-  is what stops an innocuous-looking `deno.json` or lockfile riding along in an
-  otherwise valid artifact.
+  contains a **`..`** segment; when it is a **directory entry** (which archiving
+  never produces, so its presence means something else built the archive); when
+  it lands under **`.git` or `.zuke`** — a restored git hook runs on the next
+  ordinary git command — with `.zuke/tools` the one exception, since a
+  provisioned toolchain is what a remote cache is for. A restored binary is
+  **not** re-verified against its pinned checksum: the provisioning target is
+  skipped as a cache hit, so only a signing key authenticates it. What restore
+  does refuse is an install marker (`<name>.install.json`, `<name>.tree.json`,
+  `.zuke-npm-tool.json`) — archiving skips them too — so a later
+  `installRelease`/`installTree`/`installNpmTool` finds no marker vouching for a
+  restored binary and downloads and verifies it afresh. A `.git` _inside_
+  `.zuke/tools` is allowed too, because an SDK such as Flutter's is a git
+  checkout that runs `git` on itself; a store that could write there could
+  already replace the SDK's binaries; and when it falls **outside the paths the
+  target declared with `.outputs(...)`**. That last one is what stops an
+  innocuous-looking `deno.json` or lockfile riding along in an otherwise valid
+  artifact.
+- **Relative links inside an output stay links.** A symlink whose target is
+  relative and, resolved from the link's own directory, stays inside the
+  declared output it was found under is archived as a link — so
+  `node_modules/.bin/vitest -> ../vitest/vitest.mjs` still resolves its relative
+  imports after a restore, and a `deps` target can declare
+  `.outputs("node_modules")`. Any other link (absolute, or leaving the output)
+  is archived as a copy of what it points at, as before. A copied directory link
+  that leads back to a directory the archive is already inside is skipped, so a
+  loop cannot copy the tree once per level. A restore accepts a link entry only
+  when its target is relative, stays inside a declared output root that holds
+  it, may use `..` only before its first name, and does not resolve into `.git`
+  or `.zuke`; when no other entry shares its name or sits under it; and it
+  creates every link only after every file is written. A link that cannot be
+  created (Windows without the privilege) fails the restore, and the target
+  rebuilds. The archive format is part of the store key, so an older Zuke never
+  fetches an archive holding links: upgrading misses the cache once.
 - **A restore never writes through a symbolic link.** The checks above are
-  lexical — they reason about the entry's _name_. An archive cannot carry a
-  link, but a workspace can already hold one at a declared output, and writing a
-  file follows it. So before anything is written, each destination and every
-  directory above it is checked against what is actually on disk, and a link
-  anywhere on that path refuses the restore.
+  lexical — they reason about the entry's _name_. A link the archive carries is
+  created only after every file, but a workspace can already hold one at a
+  declared output, and writing a file follows it. So before anything is written,
+  each destination and every directory above it is checked against what is
+  actually on disk, and a link anywhere on that path refuses the restore.
 
   The link is **left alone** rather than replaced: the workspace's layout
   belongs to whoever set it up, and silently unlinking it would be its own
@@ -359,10 +424,16 @@ target:
   is `maxArtifactBytes` on `HttpCacheStore`; the inflated bound defaults to 2
   GiB and is `maxInflatedBytes` on every built-in store, or
   `ZUKE_REMOTE_CACHE_MAX_INFLATED_BYTES` (a byte count) for an env-selected one.
-  Raise it to cache a larger output such as a whole SDK; the restore holds the
-  inflated archive in memory, so it is also the memory ceiling. Because a tar
-  entry costs at least its 512-byte header, bounding bytes bounds entry count
-  too.
+  Raise it to cache a larger output such as a whole SDK. Raising it costs no
+  memory. Archiving reads each file only as it is compressed. A download is
+  streamed to a temporary file, bounded as it arrives, and the restore reads
+  that file twice — once to validate every entry, once to write — holding one
+  file at a time; the temporary file is deleted afterwards. The filesystem store
+  streams uploads too; the S3, GitHub Actions and Azure Blob SAS stores upload
+  in 8 MiB parts. Only an `HttpCacheStore` talking to another server holds the
+  whole compressed archive, since such a server may refuse a body of unknown
+  length. Because a tar entry costs at least its 512-byte header, bounding bytes
+  bounds entry count too.
 - **A refused archive is a cache miss, not a build failure.** The target
   rebuilds and the refusal is reported as a warning — so whoever can write the
   store cannot halt every build that reads it. That covers every refusal above,

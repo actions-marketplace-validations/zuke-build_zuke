@@ -1,9 +1,11 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals } from "./_assert.ts";
+import { EnvTasks, FileTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals } from "../../../tests/_assert.ts";
 import { appendJobSummary } from "../src/job_summary.ts";
-import { withTemp } from "./_temp.ts";
+import { withTemp } from "../../../tests/_temp.ts";
 import { withAmbientRedactor } from "../src/ambient_redactor.ts";
 import { REDACTED, Redactor } from "../src/redact.ts";
 
@@ -12,19 +14,19 @@ async function withSummaryPath(
   value: string | undefined,
   fn: () => Promise<void> | void,
 ): Promise<void> {
-  const saved = Deno.env.get("GITHUB_STEP_SUMMARY");
-  if (value === undefined) Deno.env.delete("GITHUB_STEP_SUMMARY");
-  else Deno.env.set("GITHUB_STEP_SUMMARY", value);
+  const saved = EnvTasks.get("GITHUB_STEP_SUMMARY");
+  if (value === undefined) EnvTasks.delete("GITHUB_STEP_SUMMARY");
+  else EnvTasks.set("GITHUB_STEP_SUMMARY", value);
   try {
     await fn();
   } finally {
-    if (saved === undefined) Deno.env.delete("GITHUB_STEP_SUMMARY");
-    else Deno.env.set("GITHUB_STEP_SUMMARY", saved);
+    if (saved === undefined) EnvTasks.delete("GITHUB_STEP_SUMMARY");
+    else EnvTasks.set("GITHUB_STEP_SUMMARY", saved);
   }
 }
 
-Deno.test("appendJobSummary appends, so sections from one run accumulate", async () => {
-  const dir = await Deno.makeTempDir();
+test("appendJobSummary appends, so sections from one run accumulate", async () => {
+  const dir = await FileTasks.makeTempDirectory();
   const path = `${dir}/summary.md`;
   try {
     await withSummaryPath(path, () => {
@@ -33,14 +35,14 @@ Deno.test("appendJobSummary appends, so sections from one run accumulate", async
       assertEquals(appendJobSummary("## first\n"), true);
       assertEquals(appendJobSummary("## second\n"), true);
     });
-    assertEquals(await Deno.readTextFile(path), "## first\n## second\n");
+    assertEquals(await FileTasks.readText(path), "## first\n## second\n");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("appendJobSummary ends the section with a newline", async () => {
-  const dir = await Deno.makeTempDir();
+test("appendJobSummary ends the section with a newline", async () => {
+  const dir = await FileTasks.makeTempDirectory();
   const path = `${dir}/summary.md`;
   try {
     await withSummaryPath(path, () => {
@@ -48,13 +50,13 @@ Deno.test("appendJobSummary ends the section with a newline", async () => {
       appendJobSummary("no trailing newline");
       appendJobSummary("next");
     });
-    assertEquals(await Deno.readTextFile(path), "no trailing newline\nnext\n");
+    assertEquals(await FileTasks.readText(path), "no trailing newline\nnext\n");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("appendJobSummary is a no-op outside Actions", async () => {
+test("appendJobSummary is a no-op outside Actions", async () => {
   await withSummaryPath(undefined, () => {
     assertEquals(appendJobSummary("## ignored"), false);
   });
@@ -64,7 +66,7 @@ Deno.test("appendJobSummary is a no-op outside Actions", async () => {
   });
 });
 
-Deno.test("an unwritable summary reports false instead of failing the build", async () => {
+test("an unwritable summary reports false instead of failing the build", async () => {
   await withTemp(async (dir) => {
     // A directory where a file is expected: writing throws, and a report that
     // cannot be displayed must never fail the build that produced it.
@@ -74,13 +76,13 @@ Deno.test("an unwritable summary reports false instead of failing the build", as
   });
 });
 
-Deno.test("appendJobSummary masks the run's secrets", async () => {
+test("appendJobSummary masks the run's secrets", async () => {
   // The job summary is visible to everyone who can view the run, and the
   // `::add-mask::` directives do not cover it — they mask the runner's log
   // stream, not a file the build writes. Redacting at this one exported writer
   // is what stops a caller publishing a secret by forgetting to: a validation
   // or a remediation has no redactor on its context to forget with.
-  const dir = await Deno.makeTempDir();
+  const dir = await FileTasks.makeTempDirectory();
   const path = `${dir}/summary.md`;
   try {
     await withSummaryPath(path, async () => {
@@ -90,27 +92,27 @@ Deno.test("appendJobSummary masks the run's secrets", async () => {
         appendJobSummary("deploy --token s3cr3t-value-xyz failed");
         return Promise.resolve();
       });
-      const written = await Deno.readTextFile(path);
+      const written = await FileTasks.readText(path);
       assertEquals(written.includes("s3cr3t-value-xyz"), false);
       assertEquals(written.includes(REDACTED), true);
     });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("appendJobSummary writes verbatim when no run is in scope", async () => {
+test("appendJobSummary writes verbatim when no run is in scope", async () => {
   // Outside a run there is no redactor and nothing to mask, so the text is
   // written exactly as given rather than routed through a no-op that could
   // change it.
-  const dir = await Deno.makeTempDir();
+  const dir = await FileTasks.makeTempDirectory();
   const path = `${dir}/summary.md`;
   try {
     await withSummaryPath(path, async () => {
       appendJobSummary("## plain 100% report");
-      assertEquals(await Deno.readTextFile(path), "## plain 100% report\n");
+      assertEquals(await FileTasks.readText(path), "## plain 100% report\n");
     });
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });

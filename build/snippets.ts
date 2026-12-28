@@ -22,8 +22,9 @@
  * @module
  */
 
-import { FileTasks } from "@zuke/core";
+import { FileTasks, RuntimeTasks } from "@zuke/core";
 import { DenoTasks } from "@zuke/deno";
+import { provisionedDeno } from "./deno_tool.ts";
 
 /** The marker line that opts the following ```ts fence into type-checking. */
 export const CHECK_MARKER = "<!-- check -->";
@@ -70,9 +71,9 @@ export function extractCheckedSnippets(
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].trim() !== CHECK_MARKER) continue;
     // The opening fence is the next non-blank line — tolerating the blank line
-    // `deno fmt` keeps between an HTML comment and a following code block. Only
-    // blank lines may sit between the marker and its fence; anything else means
-    // the marker is not attached to a ```ts block and is ignored.
+    // the formatter keeps between an HTML comment and a following code block.
+    // Only blank lines may sit between the marker and its fence; anything else
+    // means the marker is not attached to a ```ts block and is ignored.
     let fence = i + 1;
     while (fence < lines.length && lines[fence].trim() === "") fence++;
     if (fence >= lines.length || !TS_FENCE.test(lines[fence].trim())) continue;
@@ -121,8 +122,9 @@ export const denoCheck: SnippetChecker = async (...paths) => {
   // otherwise leak the random temp-dir name into failure output as a relative
   // path (a form {@link reduceTempPath} can't match); the `file://` error
   // locations deno still prints are reduced there.
+  const deno = await provisionedDeno();
   const out = await DenoTasks.check((s) =>
-    s.paths(...paths).args("--quiet").quiet().noThrow()
+    s.toolPath(deno).paths(...paths).args("--quiet").quiet().noThrow()
   );
   return { ok: out.code === 0, detail: `${out.stderr}${out.stdout}`.trim() };
 };
@@ -162,7 +164,9 @@ export async function checkSnippets(
 ): Promise<SnippetFailure[]> {
   const snippets = await collectCheckedSnippets(files);
   if (snippets.length === 0) return [];
-  const dir = await Deno.makeTempDir({ dir: Deno.cwd(), prefix: ".snippets-" });
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.dir(RuntimeTasks.cwd()).prefix(".snippets-")
+  );
   const failures: SnippetFailure[] = [];
   try {
     const paths = snippets.map((_, i) => `${dir}/snippet_${i}.ts`);

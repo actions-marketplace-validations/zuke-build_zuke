@@ -25,7 +25,10 @@
  * @module
  */
 
+// Synchronous, since the pins are read while the build's fields initialise.
+import { readdirSync, readFileSync } from "node:fs";
 import type { CiActionRef } from "@zuke/core";
+import { isNotFound } from "../packages/core/src/internal.ts";
 import { ACTION_PIN, ACTION_SLUG } from "./action_release.ts";
 import { usesPins } from "./action_uses.ts";
 
@@ -63,6 +66,11 @@ export const SEED_PINS: Readonly<Record<string, CiActionRef>> = {
   "denoland/setup-deno": {
     ref: "denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed",
     version: "v2.0.5",
+  },
+  // The npm publish job needs a Node whose npm can do trusted publishing.
+  "actions/setup-node": {
+    ref: "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+    version: "v7.1.0",
   },
   "ossf/scorecard-action": {
     ref: "ossf/scorecard-action@2d1146689b8cda280b9bc96326124645441f03bc",
@@ -120,9 +128,9 @@ function pinsIn(text: string, source: string): Map<string, FoundPin> {
 /** A file's text, or `""` when it does not exist. */
 function readFileOrEmpty(path: string): string {
   try {
-    return Deno.readTextFileSync(path);
+    return readFileSync(path, "utf8");
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return "";
+    if (isNotFound(error)) return "";
     throw error;
   }
 }
@@ -132,17 +140,17 @@ function readWorkflows(dir: string): Map<string, string> {
   const files = new Map<string, string>();
   let entries: string[];
   try {
-    entries = [...Deno.readDirSync(dir)]
-      .filter((e) => e.isFile && /\.ya?ml$/.test(e.name))
+    entries = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && /\.ya?ml$/.test(e.name))
       .map((e) => e.name)
       .sort();
   } catch (error) {
     // No workflow directory yet: every pin comes from the seed.
-    if (error instanceof Deno.errors.NotFound) return files;
+    if (isNotFound(error)) return files;
     throw error;
   }
   for (const name of entries) {
-    files.set(`${dir}/${name}`, Deno.readTextFileSync(`${dir}/${name}`));
+    files.set(`${dir}/${name}`, readFileSync(`${dir}/${name}`, "utf8"));
   }
   return files;
 }

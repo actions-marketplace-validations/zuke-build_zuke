@@ -4,20 +4,27 @@
 /**
  * Integration: the graph-page generate-then-verify flow, driven through the
  * real CLI `main()` — a fixture build whose targets call `writeGraphDoc` /
- * `checkGraphDoc` exactly the way `zuke.ts`'s `graphDoc` / `graphDocCheck`
+ * `checkGraphDoc` exactly the way `build.ts`'s `graphDoc` / `graphDocCheck`
  * targets do, proving the pattern works end-to-end (target execution, the
  * discovered graph feeding the generator, and the failing-check exit code).
  */
 
-import { Build, discoverTargets, target } from "../../packages/core/mod.ts";
+import { test } from "../_testing.ts";
 import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
+  Build,
+  discoverTargets,
+  FileTasks,
+  target,
+} from "../../packages/core/mod.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import { checkGraphDoc, writeGraphDoc } from "../../build/graph_doc.ts";
+import type { Formatter } from "../../build/fmt_text.ts";
 import { runCli } from "./_harness.ts";
 
-/** A fixture mirroring zuke.ts's graphDoc/graphDocCheck wiring. */
+/** A formatter that changes nothing; the gate runs the real one. */
+const unchanged: Formatter = (source) => Promise.resolve(source);
+
+/** A fixture mirroring build.ts's graphDoc/graphDocCheck wiring. */
 function fixture(path: string): new () => Build {
   return class GraphDocDemo extends Build {
     lint = target().description("Lint").executes(() => {});
@@ -27,12 +34,16 @@ function fixture(path: string): new () => Build {
     graphDoc = target()
       .description("Regenerate the graph page")
       .executes(async () => {
-        await writeGraphDoc(discoverTargets(this), path);
+        await writeGraphDoc(discoverTargets(this), path, unchanged);
       });
     graphDocCheck = target()
       .description("Verify the graph page is current")
       .executes(async () => {
-        const stale = await checkGraphDoc(discoverTargets(this), path);
+        const stale = await checkGraphDoc(
+          discoverTargets(this),
+          path,
+          unchanged,
+        );
         if (stale.length > 0) {
           throw new Error(
             `The build-graph page is out of date:\n  ${stale.join("\n  ")}`,
@@ -42,8 +53,10 @@ function fixture(path: string): new () => Build {
   };
 }
 
-Deno.test("graphDoc target writes the page and graphDocCheck then passes", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-it-graph-doc-" });
+test("graphDoc target writes the page and graphDocCheck then passes", async () => {
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-it-graph-doc-")
+  );
   const path = `${dir}/graph.md`;
   try {
     const Demo = fixture(path);
@@ -57,13 +70,13 @@ Deno.test("graphDoc target writes the page and graphDocCheck then passes", async
     // …the generator target writes it…
     const generate = await runCli(Demo, ["graphDoc"]);
     assertEquals(generate.code, 0);
-    const page = await Deno.readTextFile(path);
+    const page = await FileTasks.readText(path);
     assertStringIncludes(page, "```mermaid");
     assertStringIncludes(page, '"graphDocCheck"');
-    // The page is written through `deno fmt`, which pads the table's columns
-    // into alignment. That is layout, not content, and it shifts whenever a
-    // fixture target's name changes length — so collapse runs of spaces and
-    // assert the row is present, rather than how wide its neighbours made it.
+    // The formatter pads the table's columns into alignment. That is layout,
+    // not content, and it shifts whenever a target's name changes length — so
+    // collapse runs of spaces and assert the row is present, rather than how
+    // wide its neighbours made it.
     assertStringIncludes(
       page.replaceAll(/ +/g, " "),
       "| `test` | Test | `lint` |",
@@ -73,12 +86,14 @@ Deno.test("graphDoc target writes the page and graphDocCheck then passes", async
     const after = await runCli(Demo, ["graphDocCheck"]);
     assertEquals(after.code, 0);
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("graphDocCheck fails when the build gains a target after generation", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-it-graph-drift-" });
+test("graphDocCheck fails when the build gains a target after generation", async () => {
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-it-graph-drift-")
+  );
   const path = `${dir}/graph.md`;
   try {
     const generate = await runCli(fixture(path), ["graphDoc"]);
@@ -93,6 +108,6 @@ Deno.test("graphDocCheck fails when the build gains a target after generation", 
     assertEquals(check.code, 1);
     assertStringIncludes(check.err, "(stale)");
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });

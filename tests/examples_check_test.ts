@@ -1,11 +1,14 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals } from "../packages/core/tests/_assert.ts";
+import { FileTasks, RuntimeTasks } from "@zuke/core";
+import { test } from "./_testing.ts";
+import { assertEquals } from "./_assert.ts";
 import {
   checkExamples,
   discoverExamples,
   type Example,
+  exampleCommand,
   type ExampleRunner,
   formatExampleFailures,
 } from "../build/examples.ts";
@@ -37,60 +40,59 @@ function fakeRunner(
 }
 
 const EXAMPLES: Example[] = [
-  { dir: "examples/a", file: "examples/a/zuke.ts" },
-  { dir: "examples/b", file: "examples/b/zuke.ts" },
+  { dir: "examples/a", file: "examples/a/build.ts" },
+  { dir: "examples/b", file: "examples/b/build.ts" },
 ];
 
-Deno.test("discoverExamples finds every build file, sorted, with its directory", async () => {
-  const root = await Deno.makeTempDir({
-    dir: Deno.cwd(),
-    prefix: ".examples-",
-  });
+test("discoverExamples finds every build file, sorted, with its directory", async () => {
+  const root = await FileTasks.makeTempDirectory((s) =>
+    s.prefix(".examples-").dir(RuntimeTasks.cwd())
+  );
   try {
     for (const name of ["zeta", "alpha"]) {
-      await Deno.mkdir(`${root}/${name}`);
-      await Deno.writeTextFile(`${root}/${name}/zuke.ts`, "");
+      await FileTasks.createDirectory(`${root}/${name}`, { recursive: false });
+      await FileTasks.writeText(`${root}/${name}/build.ts`, "");
     }
     // A directory without a build file is not an example.
-    await Deno.mkdir(`${root}/notes`);
-    await Deno.writeTextFile(`${root}/notes/README.md`, "");
-    const found = await discoverExamples(`${root}/*/zuke.ts`);
+    await FileTasks.createDirectory(`${root}/notes`, { recursive: false });
+    await FileTasks.writeText(`${root}/notes/README.md`, "");
+    const found = await discoverExamples(`${root}/*/build.ts`);
     assertEquals(found.map((e) => e.dir), [`${root}/alpha`, `${root}/zeta`]);
     assertEquals(found.map((e) => e.file), [
-      `${root}/alpha/zuke.ts`,
-      `${root}/zeta/zuke.ts`,
+      `${root}/alpha/build.ts`,
+      `${root}/zeta/build.ts`,
     ]);
   } finally {
-    await Deno.remove(root, { recursive: true });
+    await FileTasks.remove(root, { recursive: true });
   }
 });
 
-Deno.test("discoverExamples refuses an empty match rather than passing vacuously", async () => {
+test("discoverExamples refuses an empty match rather than passing vacuously", async () => {
   let message = "";
   try {
-    await discoverExamples("examples/no-such-dir-*/zuke.ts");
+    await discoverExamples("examples/no-such-dir-*/build.ts");
   } catch (error) {
     message = error instanceof Error ? error.message : String(error);
   }
   assertEquals(message.includes("No example builds match"), true);
 });
 
-Deno.test("checkExamples runs all three steps per example, in order", async () => {
+test("checkExamples runs all three steps per example, in order", async () => {
   const runner = fakeRunner({});
   assertEquals(await checkExamples(EXAMPLES, runner), []);
   assertEquals(runner.calls, [
-    "check examples/a/zuke.ts",
+    "check examples/a/build.ts",
     "list examples/a",
     "pipeline examples/a",
-    "check examples/b/zuke.ts",
+    "check examples/b/build.ts",
     "list examples/b",
     "pipeline examples/b",
   ]);
 });
 
-Deno.test("a build that fails to type-check is reported once and not listed", async () => {
+test("a build that fails to type-check is reported once and not listed", async () => {
   const runner = fakeRunner({
-    check: { "examples/a/zuke.ts": "TS2339: no such method" },
+    check: { "examples/a/build.ts": "TS2339: no such method" },
   });
   const failures = await checkExamples(EXAMPLES, runner);
   assertEquals(failures, [
@@ -101,7 +103,7 @@ Deno.test("a build that fails to type-check is reported once and not listed", as
   assertEquals(runner.calls.includes("list examples/b"), true);
 });
 
-Deno.test("a build whose --list fails is reported with the list output", async () => {
+test("a build whose --list fails is reported with the list output", async () => {
   const runner = fakeRunner({
     list: { "examples/b": "forward reference to this.test" },
   });
@@ -116,7 +118,7 @@ Deno.test("a build whose --list fails is reported with the list output", async (
   assertEquals(runner.calls.includes("pipeline examples/b"), false);
 });
 
-Deno.test("an example whose committed pipeline drifted is reported", async () => {
+test("an example whose committed pipeline drifted is reported", async () => {
   // The step this covers: an example commits the workflow files `cicd()`
   // renders, and a change to the renderer leaves them stale. Type-checking and
   // `--list` both still pass, so without this the gate is blind to it.
@@ -134,7 +136,7 @@ Deno.test("an example whose committed pipeline drifted is reported", async () =>
   ]);
 });
 
-Deno.test("formatExampleFailures names the example, the step, and the output", () => {
+test("formatExampleFailures names the example, the step, and the output", () => {
   const text = formatExampleFailures([
     { dir: "examples/a", step: "check", detail: "line one\nline two" },
     { dir: "examples/b", step: "list", detail: "boom" },
@@ -157,23 +159,39 @@ Deno.test("formatExampleFailures names the example, the step, and the output", (
   assertEquals(text.includes("it is what readers copy"), true);
 });
 
-Deno.test("the shipped examples are discovered and pass the real gate", async () => {
-  // Integration: the default runner spawns the real `deno check` and
-  // `deno run … --list` (Deno.execPath() via the wrapper) over every shipped
-  // example, resolving their jsr:@zuke/* imports to this workspace — the same
-  // work `./zuke examplesCheck` does in the gate, so the normal test lane
-  // proves the runner and the examples end to end on every OS the suite runs.
-  const all = await discoverExamples();
+test("an example's build runs as deno run on Deno and as itself on Node", () => {
+  const facts = { version: "1", typescript: undefined, standalone: false };
   assertEquals(
-    all.map((e) => e.dir.replace(/^.*[\\/]/, "")),
-    [
-      "canary-release",
-      "ci-only",
-      "deno-library",
-      "node-app",
-      "release-library",
-      "scripts-to-zuke",
-    ],
+    exampleCommand({ ...facts, name: "deno" }, "/bin/deno", ["--list"]),
+    ["/bin/deno", "run", "-A", "--frozen", "build.ts", "--list"],
   );
-  assertEquals(await checkExamples(all), []);
+  assertEquals(
+    exampleCommand({ ...facts, name: "node" }, "/bin/node", ["--list"]),
+    ["/bin/node", "build.ts", "--list"],
+  );
+});
+
+test({
+  name: "the shipped examples are discovered and pass the real gate",
+  denoOnly: "runs deno check and deno run over the examples",
+  fn: async () => {
+    // Integration: the default runner spawns the real `deno check` and
+    // `deno run … --list` over every shipped example, resolving their bare
+    // @zuke/* imports to this workspace — the same
+    // work `./zuke examplesCheck` does in the gate, so the normal test lane
+    // proves the runner and the examples end to end on every OS the suite runs.
+    const all = await discoverExamples();
+    assertEquals(
+      all.map((e) => e.dir.replace(/^.*[\\/]/, "")),
+      [
+        "canary-release",
+        "ci-only",
+        "deno-library",
+        "node-app",
+        "release-library",
+        "scripts-to-zuke",
+      ],
+    );
+    assertEquals(await checkExamples(all), []);
+  },
 });

@@ -12,7 +12,8 @@
  * anywhere inside the project with `zuke <target>`: every command that is not
  * the CLI's own (`setup`, `import`, `doc`, `upgrade`, and the project
  * commands `add`, `remove`, `cache` and `relock`) is forwarded to the
- * nearest `zuke.ts`, exactly as the `./zuke` launcher would run it. Update the
+ * nearest `zuke.ts`, which it runs on Node or Deno, installing either when
+ * the machine has none. Update the
  * installed CLI itself with `zuke upgrade`, and manage a project's
  * dependencies and lock with `zuke add`, `remove`, `cache` and `relock`.
  *
@@ -20,12 +21,17 @@
  */
 
 import { ConsoleTasks } from "@zuke/console";
+import { assertBuildFileName, NEW_BUILD_FILE } from "./src/build_file.ts";
 import {
   defaultHost,
+  existingBuildFile,
+  existingRuntime,
   type McpSetupOptions,
   runSetup,
+  type SdkSetupOptions,
   type SetupHost,
   type SetupResult,
+  unrelatedBuildFile,
 } from "./src/setup.ts";
 import { type ImportSource, runImport } from "./src/import.ts";
 import {
@@ -33,24 +39,45 @@ import {
   promptStar,
   type StarActions,
 } from "./src/star.ts";
+import type { ProjectRuntime } from "./src/runtime_field.ts";
 import { VERSION } from "./src/version.ts";
+import {
+  asksForHelp,
+  commandUsage,
+  HELP,
+  isOwnCommand,
+  paintHelp,
+  TAGLINE,
+} from "./src/help.ts";
 import {
   type InstallHost,
   installLabel,
   installSource,
 } from "./src/install_source.ts";
 import { DENO_PIN } from "./src/deno_pin.ts";
+import type { BinaryPin } from "./src/binary_pin.ts";
 import {
+  buildLabel,
+  type BuildLocation,
   type BuildProbe,
   type BuildRunner,
   defaultBuildProbe,
   defaultBuildRunner,
+  DENO_SUPPORT_NOTICE,
   locateBuild,
   NO_LOCK_NOTICE,
+  owesDenoSupportNotice,
   runBuild,
   runningNotice,
+  servingEngine,
 } from "./src/dispatch.ts";
-import { absolutePath, logoLines, resolveDocSpec } from "@zuke/core";
+import type { EmbeddedEngine } from "./src/embedded_engine.ts";
+import {
+  absolutePath,
+  logoLines,
+  resolveDocSpec,
+  RuntimeTasks,
+} from "@zuke/core";
 import { runDenoIsolated } from "./src/deno_isolated.ts";
 import { defaultDenoHost, firstSet } from "./src/deno_path.ts";
 import {
@@ -58,6 +85,7 @@ import {
   runUpgrade,
   type UpgradeHost,
 } from "./src/upgrade.ts";
+import { runEnginePin } from "./src/engine_pin.ts";
 import { neutralise, output } from "./src/output.ts";
 import { runRelock } from "./src/relock.ts";
 import { runCache } from "./src/cache.ts";
@@ -70,20 +98,36 @@ import {
   lockedCoreVersions,
   projectConfigText,
   projectLockPath,
+  VERSION_PATTERN,
 } from "./src/version_report.ts";
 
 export type { SetupHost } from "./src/setup.ts";
+export {
+  EMBEDDED_ENGINE_ENV,
+  type EmbeddedEngine,
+} from "./src/embedded_engine.ts";
 export type { ImportSource } from "./src/import.ts";
 export type { StarActions } from "./src/star.ts";
 export type { InstallHost } from "./src/install_source.ts";
 export type { UpgradeHost } from "./src/upgrade.ts";
+export type { EnginePinHost } from "./src/engine_pin.ts";
+export type { SdkSetupOptions } from "./src/setup.ts";
+export type { BinaryPin, BinaryTarget } from "./src/binary_pin.ts";
 export type { ProjectHost } from "./src/project.ts";
+export type { ProjectRuntime } from "./src/runtime_field.ts";
 export type {
   BuildLocation,
   BuildProbe,
   BuildRunner,
+  BuildRunOptions,
   Ownership,
 } from "./src/dispatch.ts";
+export { FORWARDED_ENV } from "./src/dispatch.ts";
+export {
+  UvNotFoundError,
+  WorkerTasks,
+  type WorkerTasksApi,
+} from "./src/uv_path.ts";
 
 /**
  * The interactive surface, injectable so the wizard is testable without a TTY.
@@ -97,22 +141,30 @@ export interface Prompter {
   confirm(question: string): boolean;
 }
 
-/** The real {@link Prompter}, backed by Deno's `prompt`/`confirm`. */
+/**
+ * The real {@link Prompter}, backed by core's `RuntimeTasks.prompt` and
+ * `RuntimeTasks.confirm`, which read the terminal on Node as well as Deno.
+ */
 export const defaultPrompter: Prompter = {
   interactive(): boolean {
-    return Deno.stdin.isTerminal();
+    return RuntimeTasks.isTerminal("stdin");
   },
   ask(question: string, fallback: string): string {
-    // The default is shown in the question rather than prefilled: `prompt`
-    // writes its text to the terminal itself, past the package's sink, and the
-    // default is what the user typed on the command line (`--name`). Shown
-    // neutralised, so the line cannot open a workflow command on a runner;
-    // the value itself stays what was typed.
-    const answer = prompt(neutralise(`${question} [${fallback}]`));
+    // Core's prompt, which works on Node as well as Deno; not a terminal
+    // means no answer, so the default. The default is shown in the question
+    // rather than prefilled: the prompt writes its text to the terminal
+    // itself, past the package's sink, and the default is what the user typed
+    // on the command line (`--name`). Shown neutralised, so the line cannot
+    // open a workflow command on a runner; the value itself stays what was
+    // typed.
+    const answer = RuntimeTasks.prompt(
+      neutralise(`${question} [${fallback}]`),
+    );
     return answer === null || answer === "" ? fallback : answer;
   },
   confirm(question: string): boolean {
-    return confirm(question);
+    // Core's prompt, which reads the terminal on Node as well as Deno.
+    return RuntimeTasks.confirm(question);
   },
 };
 
@@ -122,8 +174,10 @@ export interface SetupFlags {
   force: boolean;
   /** Skip prompts and accept defaults. */
   yes: boolean;
-  /** Build class name for the starter `zuke.ts`. */
+  /** Build class name for the starter build file. */
   name?: string;
+  /** The TypeScript build file's name (`--build-file`). Unset: ask, else `build.ts`. */
+  buildFile?: string;
   /** Directory to scaffold into (defaults to the current directory). */
   dir?: string;
   /** Base name for the launcher scripts, when `zuke` is taken by a directory. */
@@ -133,25 +187,114 @@ export interface SetupFlags {
   /** Register that server with `--allow-run`, so the agent may execute targets. Implies `mcp`. */
   allowRun: boolean;
   /**
-   * Which launchers to scaffold: `true` (`--bootstrap-deno`) for ones that
-   * install a pinned, checksum-verified Deno when none is on `PATH`, `false`
-   * (`--no-bootstrap-deno`) for ones that require it and fail closed. Unset:
-   * ask when interactive, else take the default (bootstrap).
+   * Which launchers to scaffold: `true` (`--bootstrap`) for ones that
+   * download their pinned, checksum-verified runtime when it is missing —
+   * Deno for a `zuke.ts` build, the `zuke` binary for a hosted one — `false`
+   * (`--no-bootstrap`) for ones that require it on `PATH` and fail closed.
+   * Unset: ask when interactive, else take the default (bootstrap).
    */
   bootstrapDeno?: boolean;
+  /**
+   * The SDK whose build to scaffold (`--sdk python`): a `build.py` the engine
+   * runs, in place of a `zuke.ts`. Unset: a TypeScript build.
+   */
+  sdk?: string;
+  /** The runtime of a TypeScript build (`--runtime deno|node`). Unset: the project's own, else Node; asked when interactive. */
+  runtime?: string;
+  /**
+   * The `zuke` release an SDK build's launchers run (`--zuke`), whose engine
+   * `zuke.json` pins. Unset: this zuke's own release.
+   */
+  zuke?: string;
 }
 
-/** Parse the argument list following `zuke setup`. */
-export function parseSetupFlags(args: string[]): SetupFlags {
-  const flags: SetupFlags = {
+/** A {@link SetupFlags} field set from a flag's value. */
+type ValueField =
+  | "name"
+  | "buildFile"
+  | "dir"
+  | "launcherName"
+  | "sdk"
+  | "runtime"
+  | "zuke";
+
+/** The flags that take a value, with the field each sets. */
+const VALUE_FLAGS: ReadonlyMap<string, ValueField> = new Map([
+  ["--name", "name"],
+  ["--build-file", "buildFile"],
+  ["--dir", "dir"],
+  ["--launcher-name", "launcherName"],
+  ["--sdk", "sdk"],
+  ["--runtime", "runtime"],
+  ["--zuke", "zuke"],
+]);
+
+/** The value flags `zuke import` does not take: they shape `setup` only. */
+const SETUP_ONLY_FLAGS: ReadonlySet<string> = new Set([
+  "--launcher-name",
+  "--sdk",
+]);
+
+/**
+ * Parse the arguments following `zuke setup` or `zuke import`.
+ *
+ * Strict, as `upgrade`'s parser is: both commands write into a directory, so
+ * an argument they do not take — a misspelt flag, a stray word, a flag with no
+ * value — must stop them rather than be skipped on the way to a scaffold. A
+ * value may not start with `-`, so `--name --force` is a missing name, not a
+ * class called `--force`; `--name=-x` still says it outright.
+ *
+ * @throws {Error} naming the argument the command does not take.
+ */
+function parseScaffoldFlags(
+  command: "setup" | "import",
+  args: readonly string[],
+): ImportFlags {
+  const flags: ImportFlags = {
     force: false,
     yes: false,
     mcp: false,
     allowRun: false,
   };
+  const refuse = (what: string) =>
+    new Error(
+      `zuke ${command}: ${what}. See \`zuke ${command} --help\` for the ` +
+        "options it takes.",
+    );
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--force" || arg === "-f") {
+    const equals = arg.indexOf("=");
+    const flag = arg.startsWith("--") && equals > 0
+      ? arg.slice(0, equals)
+      : arg;
+    const inline = flag === arg ? undefined : arg.slice(equals + 1);
+    const field = VALUE_FLAGS.get(flag);
+    const takes = command === "setup" || !SETUP_ONLY_FLAGS.has(flag);
+    const isFrom = flag === "--from" && command === "import";
+    if ((field !== undefined && takes) || isFrom) {
+      const value = inline ?? args[i + 1];
+      if (
+        value === undefined || value === "" ||
+        (inline === undefined && value.startsWith("-"))
+      ) {
+        throw refuse(`${flag} needs a value`);
+      }
+      if (inline === undefined) i++;
+      if (field !== undefined) {
+        flags[field] = value;
+        continue;
+      }
+      const source = parseSource(value);
+      if (source === undefined) {
+        throw refuse(
+          `unknown --from "${value}" — name package.json, makefile or ` +
+            "pyproject",
+        );
+      }
+      flags.from = source;
+    } else if (inline !== undefined) {
+      throw refuse(`unknown option ${arg}`);
+    } else if (arg === "--force" || arg === "-f") {
       flags.force = true;
     } else if (arg === "--yes" || arg === "-y") {
       flags.yes = true;
@@ -162,34 +305,106 @@ export function parseSetupFlags(args: string[]): SetupFlags {
       // implies --mcp rather than being silently ignored without it.
       flags.mcp = true;
       flags.allowRun = true;
-    } else if (arg === "--bootstrap-deno") {
+    } else if (arg === "--bootstrap" || arg === "--bootstrap-deno") {
+      // `--bootstrap-deno` is the older spelling, from before a launcher
+      // could bootstrap anything but Deno.
       flags.bootstrapDeno = true;
-    } else if (arg === "--no-bootstrap-deno") {
+    } else if (arg === "--no-bootstrap" || arg === "--no-bootstrap-deno") {
       flags.bootstrapDeno = false;
-    } else if (arg === "--name") {
-      if (i + 1 < args.length) {
-        i++;
-        flags.name = args[i];
-      }
-    } else if (arg.startsWith("--name=")) {
-      flags.name = arg.slice("--name=".length);
-    } else if (arg === "--dir") {
-      if (i + 1 < args.length) {
-        i++;
-        flags.dir = args[i];
-      }
-    } else if (arg.startsWith("--dir=")) {
-      flags.dir = arg.slice("--dir=".length);
-    } else if (arg === "--launcher-name") {
-      if (i + 1 < args.length) {
-        i++;
-        flags.launcherName = args[i];
-      }
-    } else if (arg.startsWith("--launcher-name=")) {
-      flags.launcherName = arg.slice("--launcher-name=".length);
+    } else if (arg.startsWith("-")) {
+      throw refuse(`unknown option ${arg}`);
+    } else {
+      throw refuse(`unexpected argument "${arg}"`);
     }
   }
   return flags;
+}
+
+/**
+ * Parse the argument list following `zuke setup`.
+ *
+ * @throws {Error} on an argument `setup` does not take, or a flag missing its
+ * value.
+ */
+export function parseSetupFlags(args: string[]): SetupFlags {
+  return parseScaffoldFlags("setup", args);
+}
+
+/** Whether `value` names a runtime `--runtime` accepts. */
+function isRuntime(value: string): value is ProjectRuntime {
+  return value === "deno" || value === "node";
+}
+
+/**
+ * The runtime `--runtime` asks for, `undefined` without it.
+ *
+ * @throws {Error} naming a value that is not a runtime.
+ */
+function runtimeOption(
+  runtime: string | undefined,
+): ProjectRuntime | undefined {
+  if (runtime === undefined) return undefined;
+  if (!isRuntime(runtime)) {
+    throw new Error(
+      `zuke setup: unknown --runtime "${runtime}" — a TypeScript ` +
+        "build runs on deno or node.",
+    );
+  }
+  return runtime;
+}
+
+/** The SDKs `--sdk` accepts: the ones whose build `@zuke/engine` can host. */
+const SDKS = new Set(["python"]);
+
+/**
+ * What `--sdk` asks `setup` to scaffold against: the pin of the `zuke`
+ * release the launchers run. `undefined` without `--sdk`, for a TypeScript
+ * build.
+ *
+ * @throws {Error} naming an SDK the engine cannot host, or a release whose
+ * pin cannot be read.
+ */
+async function sdkOption(
+  flags: SetupFlags,
+  upgradeHost: UpgradeHost,
+): Promise<SdkSetupOptions | undefined> {
+  if (flags.sdk === undefined) return undefined;
+  if (!SDKS.has(flags.sdk)) {
+    throw new Error(
+      `zuke setup: unknown --sdk "${flags.sdk}" — the engine hosts a build ` +
+        `in: ${[...SDKS].join(", ")}.`,
+    );
+  }
+  return { pin: await binaryPin(flags, upgradeHost, "zuke setup") };
+}
+
+/**
+ * The pin of the `zuke` release an SDK build's launchers run: `--zuke`, or
+ * this zuke's own release. `command` names the caller in its errors.
+ *
+ * @throws {Error} naming a `--zuke` that is not an exact version, or a
+ * release whose binaries or engine cannot be read.
+ */
+async function binaryPin(
+  flags: SetupFlags,
+  upgradeHost: UpgradeHost,
+  command: string,
+): Promise<BinaryPin> {
+  const version = flags.zuke ?? VERSION;
+  if (!VERSION_PATTERN.test(version)) {
+    throw new Error(
+      `${command}: --zuke "${version}" is not an exact version — name a ` +
+        "zuke release such as 2.4.0.",
+    );
+  }
+  try {
+    return await upgradeHost.binaryPin(version);
+  } catch (error) {
+    throw new Error(
+      `${command}: ${error instanceof Error ? error.message : String(error)}` +
+        ". Name a published release with --zuke <version>.",
+    );
+  }
 }
 
 /** The `.mcp.json` request the flags make, or `undefined` for none. */
@@ -197,35 +412,68 @@ function mcpOption(flags: SetupFlags): McpSetupOptions | undefined {
   return flags.mcp ? { allowRun: flags.allowRun } : undefined;
 }
 
-/** The launcher question, naming the release a yes will pin. */
+/** The launcher question for a TypeScript build, naming the Deno a yes pins. */
 const BOOTSTRAP_QUESTION =
   `Launchers: bootstrap a pinned, checksum-verified Deno v${DENO_PIN.version} ` +
   "when none is on PATH? [y/n]";
 
+/** The launcher question for a build another SDK hosts, which needs no Deno. */
+const SDK_BOOTSTRAP_QUESTION =
+  "Launchers: download the pinned, checksum-verified zuke release on first " +
+  "use, rather than require zuke on PATH? [y/n]";
+
+/** The launcher question when the build's kind is not known yet (`import`). */
+const ANY_BOOTSTRAP_QUESTION =
+  "Launchers: download their pinned, checksum-verified runtime (Deno for a " +
+  "TypeScript build on Deno, zuke for a Python one; a Node build's always " +
+  "do) when it is missing? [y/n]";
+
 /**
  * Which launchers to scaffold. A flag decides outright; otherwise the wizard
- * asks when it is interactive, and the default — bootstrap — stands under
- * `--yes` or a non-TTY. Only an explicit "n…" opts out, so Enter keeps the
- * default the question shows.
+ * asks `question` when it is interactive, and the default — bootstrap —
+ * stands under `--yes` or a non-TTY. Only an explicit "n…" opts out, so
+ * Enter keeps the default the question shows.
  */
 function resolveBootstrapDeno(
   flags: SetupFlags,
   prompter: Prompter,
   interactive: boolean,
+  question: string,
 ): boolean {
   if (flags.bootstrapDeno !== undefined) return flags.bootstrapDeno;
   if (!interactive) return true;
-  return !/^n/i.test(prompter.ask(BOOTSTRAP_QUESTION, "y").trim());
+  return !/^n/i.test(prompter.ask(question, "y").trim());
 }
 
 /** The flag that asks for plain output, read here for the CLI's own commands. */
 const PLAIN_FLAG = "--plain";
 
+/** The `upgrade` flag that moves a project's engine pin instead of the CLI. */
+const ENGINE_FLAG = "--engine";
+
+/**
+ * The arguments `zuke upgrade --engine` parses when `args` carries the flag,
+ * as a bare `--engine` or as `--engine=<version>`, with the flag taken out
+ * and an inline version left as its own argument; `null` when the command is
+ * the CLI's own reinstall. An exact token match: nothing else is read as the
+ * flag.
+ */
+function enginePinArgs(args: readonly string[]): string[] | null {
+  const inline = `${ENGINE_FLAG}=`;
+  if (!args.some((arg) => arg === ENGINE_FLAG || arg.startsWith(inline))) {
+    return null;
+  }
+  return args.flatMap((arg) =>
+    arg === ENGINE_FLAG
+      ? []
+      : arg.startsWith(inline)
+      ? [arg.slice(inline.length)]
+      : [arg]
+  );
+}
+
 /** The environment that asks a spawned build for plain output. */
 const PLAIN_ENV: Readonly<Record<string, string>> = { ZUKE_PLAIN: "1" };
-
-/** The one-line identity printed under the logo and atop `--help`. */
-const TAGLINE = `zuke ${VERSION} — code-first build automation for Deno`;
 
 /**
  * Print the Zuke logo through `host`, so scaffolding opens with the brand.
@@ -245,93 +493,17 @@ function printBanner(host: SetupHost): void {
 }
 
 /**
- * The CLI's own half of the help: the commands that work anywhere, with no
- * project needed.
- *
- * Headed so a reader can tell it apart from the build's half, which is printed
- * after it when there is a project here. The two are different surfaces — this
- * one is the installed `zuke`, that one is whatever `zuke.ts` declares — and
- * showing them unlabelled under one heading was what made them look like one
- * inconsistent command.
- */
-const HELP = `${TAGLINE}
-
-Usage:
-  zuke <command> [options]   A zuke command, anywhere (below)
-  zuke <target>              A target of the build in this directory
-  zuke -- <args>             Pass args straight to the build, unread
-
-Zuke commands (available anywhere):
-  setup [options]         Scaffold Zuke into a directory
-  import [options]        Generate a build from package.json scripts or a Makefile
-  doc <package>           Show a @zuke/* package's API docs (isolated resolution)
-  upgrade [<version>]     Reinstall this CLI at the latest (or given) JSR release
-                          (Homebrew installs: brew upgrade zuke)
-  add <package...>        Add packages to this project's deno.json (docker = @zuke/docker)
-  remove <package...>     Remove packages from this project's deno.json
-  cache [<entry>...]      Fetch everything the build imports, keeping the lock
-  relock [<entry>...]     Regenerate this project's lock from scratch
-  --help                  Show this help
-  --version               Show the CLI's version, and this project's build's
-
-Setup options:
-  --dir <path>            Directory to scaffold into (default: .)
-  --name <Class>          Build class name for zuke.ts (default: MyBuild)
-  --launcher-name <name>  Launcher base name when a zuke/ directory is in the way
-  --mcp                   Also write .mcp.json registering the build's MCP server
-  --allow-run             …with --allow-run, so an agent may execute targets (implies --mcp)
-  --bootstrap-deno        Launchers install a pinned, checksum-verified Deno when none is on PATH (default)
-  --no-bootstrap-deno     Launchers require Deno on PATH and fail closed without it
-  --force, -f             Overwrite existing files
-  --yes, -y               Accept defaults without prompting
-
-Import options:
-  --dir <path>            Directory to read from and scaffold into (default: .)
-  --name <Class>          Build class name for zuke.ts (default: MyBuild)
-  --from <source>         Force a source: package.json or makefile (default: auto-detect)
-  --mcp                   Also write .mcp.json registering the build's MCP server
-  --allow-run             …with --allow-run, so an agent may execute targets (implies --mcp)
-  --bootstrap-deno        Launchers install a pinned, checksum-verified Deno when none is on PATH (default)
-  --no-bootstrap-deno     Launchers require Deno on PATH and fail closed without it
-  --force, -f             Overwrite existing files
-  --yes, -y               Accept defaults without prompting
-
-Upgrade options:
-  --dry-run               Say what would be installed, and install nothing
-  --force, -f             Reinstall even when already on that version
-
-Cache and relock options:
-  --min-dep-age <age>     Only resolve releases at least this old (0 for the newest)
-  --dry-run               Say what would run, and change nothing
-
-Doc:
-  zuke doc core           API of @zuke/core
-  zuke doc @scope/pkg     API of a scoped package (or pass jsr:/npm:/https: as-is)`;
-
-/**
- * {@link HELP} as `paint` renders it: headings marked, each row's command or
- * flag painted, every word in place. Plain paint returns it unchanged.
- */
-function helpText(paint: CliPaint): string {
-  if (!paint.rich) return HELP;
-  return HELP.split("\n").map((line) => {
-    if (line === TAGLINE) return paint.target(line);
-    if (/^\S.*:$/.test(line)) return paint.heading(line);
-    const row = /^( {2})(\S.*?)( {2,})(.*)$/.exec(line);
-    if (row === null) return line;
-    const [, indent, label, gap, description] = row;
-    return `${indent}${paint.command(label)}${gap}${description}`;
-  }).join("\n");
-}
-
-/**
  * The heading that introduces the build's own half of the merged help: a rule,
  * then a line naming the build. Painted as a section heading when output is
  * rich; plain output is the text it always was.
  */
-function buildHelpHeading(root: string, paint: CliPaint): string {
-  const title = `This project's build (${root}/zuke.ts) — ` +
-    `run as \`zuke <target>\` or \`./zuke <target>\`:`;
+function buildHelpHeading(
+  location: BuildLocation,
+  paint: CliPaint,
+  engine: EmbeddedEngine | undefined,
+): string {
+  const title = `This project's build (${buildLabel(location, engine)}) — ` +
+    `run as \`zuke <target>\`:`;
   return `\n${paint.muted("─".repeat(72))}\n${paint.heading(title)}\n`;
 }
 
@@ -340,7 +512,7 @@ function buildHelpHeading(root: string, paint: CliPaint): string {
  * found but did not describe itself — it failed to spawn, or its own `--help`
  * exited non-zero. The heading is already printed by then (the build inherits
  * stdio, so there is nothing to buffer and inspect first), which would
- * otherwise leave a heading over an empty section with only Deno's own error
+ * otherwise leave a heading over an empty section with only the runtime's own error
  * to explain it. Named on stderr so stdout stays the help.
  */
 const BUILD_HELP_FAILED =
@@ -349,16 +521,61 @@ const BUILD_HELP_FAILED =
 
 /** What to say when the build was found but could not report its version. */
 const BUILD_VERSION_FAILED =
-  "The build was found but could not report its version: a build on " +
-  "@zuke/core older than 1.60.0 cannot answer --version, and this project " +
-  "has no deno.lock naming its core to read instead. The CLI's own version " +
-  "above is unaffected.";
+  "The build was found but could not report its version, and this project " +
+  "has no lockfile naming its core to read instead. A build on @zuke/core " +
+  "older than 1.60.0 cannot answer --version. The CLI's own version above is " +
+  "unaffected.";
 
 /** What to say where the build's half would be, when there is no project. */
 const NO_BUILD_NOTICE =
   `\n${"─".repeat(72)}\nNo zuke.json in this directory or any parent, so ` +
   `there is no build to describe here.\nRun \`zuke setup\` to scaffold one, ` +
   `then \`zuke --help\` also lists its targets.`;
+
+/** How many answers the build file question takes before setup gives up. */
+const BUILD_FILE_ATTEMPTS = 3;
+
+/**
+ * Ask a new project's build file name until the answer is a valid name that
+ * no unrelated file in `dir` already has. `suggested` is what `--build-file`
+ * gave, shown as the default in place of `build.ts`.
+ *
+ * @throws {Error} after {@link BUILD_FILE_ATTEMPTS} refused answers, saying
+ * why the last one was refused: a closed stdin answers the default forever.
+ */
+async function askBuildFile(
+  dir: string,
+  suggested: string | undefined,
+  host: SetupHost,
+  prompter: Prompter,
+): Promise<string> {
+  let refusal = "";
+  for (let attempt = 0; attempt < BUILD_FILE_ATTEMPTS; attempt++) {
+    const answer = prompter.ask("Build file", suggested ?? NEW_BUILD_FILE)
+      .trim();
+    try {
+      assertBuildFileName(answer);
+      if (!(await unrelatedBuildFile(dir, answer, host))) return answer;
+      refusal = `zuke setup: ${answer} already exists here and is not a ` +
+        "Zuke build. Choose another name.";
+    } catch (error) {
+      refusal = error instanceof Error ? error.message : String(error);
+    }
+    host.log(refusal);
+  }
+  throw new Error(refusal);
+}
+
+/**
+ * The runtime `zuke setup` picks when `--runtime` does not: the project's
+ * own, so a re-run never converts it, and Node for a new project.
+ */
+async function defaultRuntime(
+  dir: string,
+  host: SetupHost,
+): Promise<ProjectRuntime> {
+  return await existingRuntime(dir, host) ?? "node";
+}
 
 /** Run the `setup` subcommand. */
 async function commandSetup(
@@ -367,27 +584,67 @@ async function commandSetup(
   prompter: Prompter,
   starActions: StarActions,
   paint: CliPaint,
+  upgradeHost: UpgradeHost,
 ): Promise<number> {
   const flags = parseSetupFlags(args);
+  // Resolved before any question is asked, so an unknown SDK or an
+  // unreachable registry stops the run before the wizard starts.
+  let runtime = runtimeOption(flags.runtime);
+  const sdk = await sdkOption(flags, upgradeHost);
   let name = flags.name ?? "MyBuild";
   let force = flags.force;
   const dir = flags.dir ?? ".";
 
   if (paint.banner) printBanner(host);
   const interactive = !flags.yes && prompter.interactive();
+  let buildFile = flags.buildFile;
   if (interactive) {
+    // Only a new TypeScript project is asked: an existing one has its name,
+    // and a Python build is always build.py.
+    if (sdk === undefined && await existingBuildFile(dir, host) === undefined) {
+      buildFile = await askBuildFile(dir, buildFile, host, prompter);
+    }
     name = prompter.ask("Build class name", name);
     if (!force) {
       force = prompter.confirm("Overwrite existing files if present?");
     }
+    if (sdk === undefined && runtime === undefined) {
+      const answer = prompter.ask(
+        "Runtime (deno or node)",
+        await defaultRuntime(dir, host),
+      ).trim();
+      if (!isRuntime(answer)) {
+        throw new Error(
+          `zuke setup: unknown runtime "${answer}" — answer deno or node.`,
+        );
+      }
+      runtime = answer;
+    }
   }
-  const bootstrapDeno = resolveBootstrapDeno(flags, prompter, interactive);
+  if (sdk === undefined) runtime ??= await defaultRuntime(dir, host);
+  // A Node launcher always bootstraps and names no Deno, so it is not asked.
+  const bootstrapDeno = runtime === "node" ? undefined : resolveBootstrapDeno(
+    flags,
+    prompter,
+    interactive,
+    sdk === undefined ? BOOTSTRAP_QUESTION : SDK_BOOTSTRAP_QUESTION,
+  );
 
   const where = dir === "." ? "the current directory" : dir;
   host.log(`Scaffolding Zuke into ${where}:`);
   const launcherName = flags.launcherName;
   const result = await runSetup(
-    { dir, force, name, launcherName, mcp: mcpOption(flags), bootstrapDeno },
+    {
+      dir,
+      force,
+      name,
+      buildFile,
+      launcherName,
+      mcp: mcpOption(flags),
+      bootstrapDeno,
+      sdk,
+      runtime,
+    },
     host,
   );
   const written = result.files.filter((f) => f.status !== "skipped").length;
@@ -433,7 +690,10 @@ function reportManualSteps(
 
 /** Flags accepted by `zuke import` — the setup flags plus `--from`. */
 export interface ImportFlags extends SetupFlags {
-  /** Force a source (`package.json` or `makefile`); auto-detected when unset. */
+  /**
+   * Force a source (`package.json`, `makefile` or `pyproject`); auto-detected
+   * when unset.
+   */
   from?: ImportSource;
 }
 
@@ -442,21 +702,21 @@ function parseSource(value: string): ImportSource | undefined {
   const lower = value.toLowerCase();
   if (lower === "package.json" || lower === "package") return "package.json";
   if (lower === "makefile") return "Makefile";
+  if (lower === "pyproject.toml" || lower === "pyproject") {
+    return "pyproject.toml";
+  }
   return undefined;
 }
 
-/** Parse the argument list following `zuke import`. */
+/**
+ * Parse the argument list following `zuke import`.
+ *
+ * @throws {Error} on an argument `import` does not take — `setup`'s
+ * `--launcher-name` and `--sdk` among them — a flag missing its value, or a
+ * `--from` naming no source.
+ */
 export function parseImportFlags(args: string[]): ImportFlags {
-  const flags: ImportFlags = parseSetupFlags(args);
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--from" && i + 1 < args.length) {
-      flags.from = parseSource(args[++i]);
-    } else if (arg.startsWith("--from=")) {
-      flags.from = parseSource(arg.slice("--from=".length));
-    }
-  }
-  return flags;
+  return parseScaffoldFlags("import", args);
 }
 
 /** Run the `import` subcommand. */
@@ -465,6 +725,7 @@ async function commandImport(
   host: SetupHost,
   prompter: Prompter,
   paint: CliPaint,
+  upgradeHost: UpgradeHost,
 ): Promise<number> {
   const flags = parseImportFlags(args);
   let name = flags.name ?? "MyBuild";
@@ -479,22 +740,33 @@ async function commandImport(
       force = prompter.confirm("Overwrite existing files if present?");
     }
   }
-  const bootstrapDeno = resolveBootstrapDeno(flags, prompter, interactive);
+  // Like setup: the project's own runtime, else Node. A build.py ignores it.
+  const runtime = runtimeOption(flags.runtime) ??
+    await defaultRuntime(dir, host);
+  const bootstrapDeno = resolveBootstrapDeno(
+    flags,
+    prompter,
+    interactive,
+    ANY_BOOTSTRAP_QUESTION,
+  );
 
   const result = await runImport(
     {
       dir,
       force,
       name,
+      buildFile: flags.buildFile,
       from: flags.from,
       mcp: mcpOption(flags),
       bootstrapDeno,
+      runtime,
+      pin: () => binaryPin(flags, upgradeHost, "zuke import"),
     },
     host,
   );
   if (result.source === null) {
     host.log(paint.fail(
-      "Nothing to import: no package.json scripts or Makefile found" +
+      "Nothing to import: no package.json, Makefile or pyproject.toml found" +
         (flags.from ? ` for --from ${flags.from}` : "") + ".",
     ));
     return 1;
@@ -549,7 +821,11 @@ async function commandDoc(
   // A path would resolve against the runner's throwaway cwd — the resolver
   // pins it to the user's directory now, while cwd is still theirs. (Absolute
   // paths and `jsr:`/`npm:`/`https:` specifiers are location-independent.)
-  return await runner(["doc", ...extra, resolveDocSpec(pkg, Deno.cwd())]);
+  return await runner([
+    "doc",
+    ...extra,
+    resolveDocSpec(pkg, RuntimeTasks.cwd()),
+  ]);
 }
 
 /**
@@ -565,32 +841,34 @@ async function forwardToBuild(
   args: string[],
   probe: BuildProbe,
   runner: BuildRunner,
+  engine: EmbeddedEngine | undefined,
 ): Promise<number | null> {
   // The CLI's own stderr sink, not `ConsoleTasks`: `ZUKE_LOG_LEVEL` is a knob
-  // for the build's output, and neither a security refusal nor the launchers'
+  // for the build's output, and neither a security refusal nor the
   // unverified-lockfile notice may be silenced by it. The sink neutralises the
   // line on an Actions runner — the root and the error message below carry
   // text from the filesystem and from a failed spawn, not from Zuke.
   try {
-    const cwd = Deno.cwd();
+    const cwd = RuntimeTasks.cwd();
     const location = await locateBuild(cwd, probe);
     if (location === null) return null;
     // Discovery ran something the caller never named: say which, unless it
-    // is the build right here, where `./zuke` would have been the same act.
+    // is the build right here, which the caller did name by standing in it.
     if (location.root !== absolutePath(cwd).path) {
-      output.error(runningNotice(location));
+      output.error(runningNotice(location, engine));
     }
-    // A launcher has its own lockfile story to tell; only the bare `deno run`
-    // it stands in for is this notice's to report.
-    // A hosted build has no Deno config for Deno to write a lock into, so
-    // the launchers say nothing there, and neither does this.
+    if (owesDenoSupportNotice(location)) {
+      output.error(DENO_SUPPORT_NOTICE);
+    }
+    // A hosted build has no Deno config for Deno to write a lock into, and a
+    // Node build never writes a deno.lock, so neither is told.
     if (
-      location.launcher === null && !location.frozen &&
-      location.engine === null
+      !location.frozen && location.engine === null &&
+      location.runtime === "deno"
     ) {
       output.error(NO_LOCK_NOTICE);
     }
-    return await runBuild(runner, location, args);
+    return await runBuild(runner, location, args, undefined, engine);
   } catch (error) {
     output.error(error instanceof Error ? error.message : String(error));
     return 1;
@@ -623,16 +901,17 @@ async function commandHelp(
   runner: BuildRunner,
   paint: CliPaint,
   childEnv: Readonly<Record<string, string>> | undefined,
+  engine: EmbeddedEngine | undefined,
 ): Promise<number> {
   // The wordmark opens the help only where the rest of it is rich: a pipe, CI
   // or plain output reads help as text, where six lines of art are noise.
   if (paint.rich && paint.banner) {
     host.log(`${logoLines(paint.color).join("\n")}\n`);
   }
-  host.log(helpText(paint));
+  host.log(paintHelp(HELP, paint));
   let location: Awaited<ReturnType<typeof locateBuild>> = null;
   try {
-    location = await locateBuild(Deno.cwd(), probe);
+    location = await locateBuild(RuntimeTasks.cwd(), probe);
   } catch (error) {
     // A refusal is not the same as an absence, and must not be reported as
     // one: the trust gate rejecting a `zuke.json` is exactly what someone
@@ -647,13 +926,19 @@ async function commandHelp(
     host.log(NO_BUILD_NOTICE);
     return 0;
   }
-  host.log(buildHelpHeading(location.root, paint));
+  host.log(buildHelpHeading(location, paint, engine));
   try {
     // The runner *returns* the build's exit code rather than throwing on one,
     // so a build whose `--help` runs and fails is reported here too — not
     // only one that fails to spawn. Left unread, that outcome was the one
     // path this command passed over without a word of its own.
-    const code = await runBuild(runner, location, ["--help"], childEnv);
+    const code = await runBuild(
+      runner,
+      location,
+      ["--help"],
+      childEnv,
+      engine,
+    );
     if (code !== 0) output.error(BUILD_HELP_FAILED);
   } catch (error) {
     output.error(error instanceof Error ? error.message : String(error));
@@ -694,20 +979,24 @@ async function commandVersion(
   runner: BuildRunner,
   paint: CliPaint,
   installHost: InstallHost,
+  engine: EmbeddedEngine | undefined,
 ): Promise<number> {
   let location: Awaited<ReturnType<typeof locateBuild>> = null;
   let refusal: string | undefined;
   try {
-    location = await locateBuild(Deno.cwd(), probe);
+    location = await locateBuild(RuntimeTasks.cwd(), probe);
   } catch (error) {
     // A refused build is worth saying out loud even here: silence would read
     // as "no project", which is a different fact. On stderr, so the version
     // on stdout stays the one line a script reads.
     refusal = error instanceof Error ? error.message : String(error);
   }
-  const core = location === null
-    ? []
-    : await projectCoreVersions(host, location.root);
+  // A build the binary's own engine runs is on the binary's core, not the
+  // one the project's lock names: it is asked, below, like a lockless one.
+  const core =
+    location === null || servingEngine(location, engine) !== undefined
+      ? []
+      : await projectCoreVersions(host, location.root);
   if (paint.rich) {
     const home = firstSet(defaultDenoHost, "HOME", "USERPROFILE");
     // An executable path comes from the OS, with backslashes on Windows;
@@ -727,10 +1016,16 @@ async function commandVersion(
     ];
     if (location !== null) {
       if (core.length > 0) rows.push(["core", core.join(", ")]);
+      if (location.engine !== null) rows.push(["engine", location.engine]);
       rows.push(["project", display(location.root)]);
     }
-    rows.push(["deno", Deno.version.deno]);
-    rows.push(["platform", `${Deno.build.os}-${Deno.build.arch}`]);
+    if (engine !== undefined) {
+      rows.push(["built-in", `@zuke/engine ${engine.version}`]);
+    }
+    // The binary's runtime is compiled in, not a Deno its user has or needs.
+    const runtime = RuntimeTasks.facts();
+    if (!runtime.standalone) rows.push([runtime.name, runtime.version]);
+    rows.push(["platform", `${RuntimeTasks.os()}-${RuntimeTasks.arch()}`]);
     host.log(versionPanel(rows, paint));
   } else {
     host.log(VERSION);
@@ -742,18 +1037,28 @@ async function commandVersion(
     // always had, so a script reading the second line still finds it.
     if (!paint.rich) {
       host.log(
-        `\nThis project's build (${location.root}/zuke.ts) runs on Zuke:`,
+        `\nThis project's build (${
+          buildLabel(location, engine)
+        }) runs on Zuke:`,
       );
       host.log(core.join(", "));
     }
     return 0;
   }
   // No lock to read, or none naming core: ask the build itself, as before.
-  host.log(`\nThis project's build (${location.root}/zuke.ts) runs on Zuke:`);
+  host.log(
+    `\nThis project's build (${buildLabel(location, engine)}) runs on Zuke:`,
+  );
   try {
     // Asked plainly whatever this invocation is, so the answer is the bare
     // version under the heading — never a second panel under the first.
-    const code = await runBuild(runner, location, ["--version"], PLAIN_ENV);
+    const code = await runBuild(
+      runner,
+      location,
+      ["--version"],
+      PLAIN_ENV,
+      engine,
+    );
     if (code !== 0) output.error(BUILD_VERSION_FAILED);
   } catch (error) {
     output.error(error instanceof Error ? error.message : String(error));
@@ -790,7 +1095,8 @@ async function projectCoreVersions(
 /**
  * The CLI entry point. Returns a process exit code; `host`, `prompter`,
  * `docRunner`, `starActions`, `buildRunner`, `buildProbe`, `upgradeHost` and
- * `projectHost` are injectable for testing.
+ * `projectHost` are injectable for testing. `engine` is the engine the
+ * compiled binary carries, absent under `deno run`: see {@link binaryMain}.
  */
 export async function main(
   args: string[],
@@ -802,6 +1108,7 @@ export async function main(
   buildProbe: BuildProbe = defaultBuildProbe,
   upgradeHost: UpgradeHost = defaultUpgradeHost,
   projectHost: ProjectHost = defaultProjectHost,
+  engine?: EmbeddedEngine,
 ): Promise<number> {
   // `--plain` belongs to whichever CLI answers. For the commands answered
   // here it is read and set aside; a command forwarded to the build keeps it
@@ -817,7 +1124,14 @@ export async function main(
     // reaches it as ZUKE_PLAIN, which a build on any core accepts, where the
     // flag would be refused by one older than core 1.67.0.
     const childEnv = plainFlag ? PLAIN_ENV : undefined;
-    return await commandHelp(host, buildProbe, buildRunner, paint, childEnv);
+    return await commandHelp(
+      host,
+      buildProbe,
+      buildRunner,
+      paint,
+      childEnv,
+      engine,
+    );
   }
   const command = own[0];
   const rest = own.slice(1);
@@ -829,19 +1143,56 @@ export async function main(
       buildRunner,
       paint,
       upgradeHost,
+      engine,
     );
+  }
+  // A command's own help is answered before the command is: `--help` read as
+  // one of its flags is how `zuke import --help` came to run an import.
+  if (isOwnCommand(command) && asksForHelp(rest)) {
+    host.log(paintHelp(commandUsage(command), paint));
+    return 0;
   }
   try {
     if (command === "setup") {
-      return await commandSetup(rest, host, prompter, starActions, paint);
+      return await commandSetup(
+        rest,
+        host,
+        prompter,
+        starActions,
+        paint,
+        upgradeHost,
+      );
     }
     if (command === "import") {
-      return await commandImport(rest, host, prompter, paint);
+      return await commandImport(
+        rest,
+        host,
+        prompter,
+        paint,
+        upgradeHost,
+      );
     }
     if (command === "doc") {
       return await commandDoc(rest, host, docRunner);
     }
     if (command === "upgrade") {
+      const engineArgs = enginePinArgs(rest);
+      if (engineArgs !== null) {
+        return await runEnginePin(
+          engineArgs,
+          (line) => host.log(line),
+          {
+            entry: (path) => projectHost.entry(path),
+            readText: (path) => projectHost.readText(path),
+            writeText: (path, text) => projectHost.writeText(path, text),
+            cliMeta: () => upgradeHost.meta(),
+            binaryPin: (version) => upgradeHost.binaryPin(version),
+          },
+          paint,
+          RuntimeTasks.cwd(),
+          buildProbe,
+        );
+      }
       return await runUpgrade(
         rest,
         (line) => host.log(line),
@@ -856,7 +1207,7 @@ export async function main(
         log,
         projectHost,
         paint,
-        Deno.cwd(),
+        RuntimeTasks.cwd(),
         buildProbe,
       );
     }
@@ -866,7 +1217,7 @@ export async function main(
         log,
         projectHost,
         paint,
-        Deno.cwd(),
+        RuntimeTasks.cwd(),
         buildProbe,
       );
     }
@@ -877,7 +1228,7 @@ export async function main(
         log,
         projectHost,
         paint,
-        Deno.cwd(),
+        RuntimeTasks.cwd(),
         buildProbe,
       );
     }
@@ -894,20 +1245,48 @@ export async function main(
   // `./zuke` — and the build's own CLI answers for it, unknown-target message
   // included. Outside any project a bare `zuke` has no build to run: it is
   // the usage.
-  const forwarded = await forwardToBuild(args, buildProbe, buildRunner);
+  const forwarded = await forwardToBuild(
+    args,
+    buildProbe,
+    buildRunner,
+    engine,
+  );
   if (forwarded !== null) return forwarded;
   if (own.length === 0) {
-    host.log(helpText(paint));
+    host.log(paintHelp(HELP, paint));
     return 0;
   }
   host.log(
     `Unknown command: ${command} — and no zuke.json was found in the current ` +
       `directory or any parent to forward it to.\n`,
   );
-  host.log(helpText(paint));
+  host.log(paintHelp(HELP, paint));
   return 1;
 }
 
+/**
+ * The compiled `zuke` binary's entry point: {@link main} with every default
+ * and the `engine` the binary carries, so a project with no `zuke.ts` runs on
+ * it with no Deno installed.
+ */
+export function binaryMain(
+  args: string[],
+  engine: EmbeddedEngine,
+): Promise<number> {
+  return main(
+    args,
+    defaultHost,
+    defaultPrompter,
+    defaultDocRunner,
+    defaultStarActions,
+    defaultBuildRunner,
+    defaultBuildProbe,
+    defaultUpgradeHost,
+    defaultProjectHost,
+    engine,
+  );
+}
+
 if (import.meta.main) {
-  Deno.exit(await main(Deno.args));
+  RuntimeTasks.exit(await main(RuntimeTasks.args()));
 }

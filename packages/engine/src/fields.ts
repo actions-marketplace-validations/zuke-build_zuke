@@ -42,11 +42,17 @@ const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * they reject.
  */
 export class Fields {
+  private readonly object: Record<string, unknown>;
+  /** Where this object sits in the message, the prefix of every rejection. */
+  readonly where: string;
+
   constructor(
-    private readonly object: Record<string, unknown>,
-    /** Where this object sits in the message, the prefix of every rejection. */
-    readonly where: string,
-  ) {}
+    object: Record<string, unknown>,
+    where: string,
+  ) {
+    this.object = object;
+    this.where = where;
+  }
 
   /** Whether the field is present. */
   has(name: string): boolean {
@@ -209,6 +215,21 @@ export class Fields {
       entries.push([key, item]);
     }
     return Object.fromEntries(entries);
+  }
+
+  jsonList(name: string): JsonValue[] {
+    const value = this.required(name);
+    if (!Array.isArray(value)) {
+      throw new Error(`${this.where}: field "${name}" must be a list`);
+    }
+    return value.map((item, index) => {
+      if (!isJsonValue(item)) {
+        throw new Error(
+          `${this.where}: field "${name}[${index}]" must be JSON`,
+        );
+      }
+      return item;
+    });
   }
 
   summaryPairs(name: string): Record<string, string | number> {

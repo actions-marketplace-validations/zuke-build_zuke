@@ -1,7 +1,8 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects } from "../../core/tests/_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
 import { ToolNotFoundError } from "@zuke/core/tooling";
 import {
   assertWrapperConformance,
@@ -13,12 +14,19 @@ import {
   DprintTasks,
 } from "../src/dprint.ts";
 
-Deno.test("the default binary and subcommands are dprint fmt/check", () => {
+/** Exposes the text a run writes to the tool's standard input. */
+class StdinProbe extends DprintFmtSettings {
+  input(): string | undefined {
+    return this.stdinInput();
+  }
+}
+
+test("the default binary and subcommands are dprint fmt/check", () => {
   assertEquals(new DprintFmtSettings().argv(), ["dprint", "fmt"]);
   assertEquals(new DprintCheckSettings().argv(), ["dprint", "check"]);
 });
 
-Deno.test("dprint fmt: every option renders, files last", () => {
+test("dprint fmt: every option renders, files last", () => {
   const argv = new DprintFmtSettings()
     .config("dprint.json").excludes("**/*.md", "vendor/**").incremental()
     .allowNoFiles().files("src", "mod.ts").argv();
@@ -38,17 +46,32 @@ Deno.test("dprint fmt: every option renders, files last", () => {
   ]);
 });
 
-Deno.test("dprint check: minimal checks everything", () => {
+test("dprint fmt: given text goes to stdin, and only its name is in the argv", () => {
+  const settings = new StdinProbe().config("dprint.json")
+    .stdin("ts", "const  x=1\n");
+  assertEquals(settings.argv(), [
+    "dprint",
+    "fmt",
+    "-c",
+    "dprint.json",
+    "--stdin",
+    "ts",
+  ]);
+  assertEquals(settings.input(), "const  x=1\n");
+  assertEquals(new StdinProbe().input(), undefined);
+});
+
+test("dprint check: minimal checks everything", () => {
   assertEquals(new DprintCheckSettings().argv(), ["dprint", "check"]);
 });
 
-Deno.test("dprint: resolves its binary from node_modules by default", async () => {
+test("dprint: resolves its binary from node_modules by default", async () => {
   await assertWrapperConformance(() => new DprintFmtSettings(), "dprint", {
     resolution: "node_modules",
   });
 });
 
-Deno.test("DprintTasks.fmt and .check reach execution", async () => {
+test("DprintTasks.fmt and .check reach execution", async () => {
   await assertRejects(() => DprintTasks.fmt(missingTool), ToolNotFoundError);
   await assertRejects(() => DprintTasks.check(missingTool), ToolNotFoundError);
 });

@@ -19,14 +19,17 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
+          - ubuntu-24.04-arm
           - macos-latest
+          - macos-15-intel
           - windows-latest
     steps:
       - name: Harden and check out with Zuke
-        uses: zuke-build/zuke@213d5234c03e1fedc314159a77b2f680c2d6c8f5 # v1.0.7
+        uses: zuke-build/zuke@bad66f6647ef479c775073b61251981337edbfb7 # v1.0.14
         with:
           egress-policy: audit
           persist-credentials: "false"
-          deno-version: v2.8.3
+          deno-version: v2.9.8
+          node-version: 26.13.1
       - name: Run the subprocess e2e suite
-        run: deno run -A --frozen zuke.ts integration
+        run: deno run -A --frozen build.ts integration

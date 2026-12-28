@@ -1,21 +1,22 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
-// cspell:ignore notmatch
 
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertStringIncludes,
-} from "../../core/tests/_assert.ts";
+  assertThrows,
+} from "../../../tests/_assert.ts";
 import {
-  badEngineNotice,
   DENO_INSTALL_DOCS,
-  ENGINE_FIELD,
-  ENGINE_READ,
-  ENGINE_VERSION_ERE,
+  denoSupportNotice,
   launcherBash,
   launcherPwsh,
-  noEngineNotice,
 } from "../src/launcher.ts";
+import {
+  nodeLauncherBash,
+  nodeLauncherPowerShell,
+} from "../src/node_launcher.ts";
 import {
   DENO_PIN,
   type DenoPin,
@@ -43,7 +44,7 @@ const FAKE_PIN: DenoPin = {
   },
 };
 
-Deno.test("the pin carries a well-formed checksum for every target", () => {
+test("the pin carries a well-formed checksum for every target", () => {
   assertEquals(denoReleaseTag(DENO_PIN), `v${DENO_PIN.version}`);
   assertEquals(/^\d+\.\d+\.\d+$/.test(DENO_PIN.version), true);
   const targets = Object.keys(DENO_PIN.checksums).sort();
@@ -54,7 +55,7 @@ Deno.test("the pin carries a well-formed checksum for every target", () => {
   }
 });
 
-Deno.test("both variants carry a shebang, the license header, and run zuke.ts", () => {
+test("both variants carry a shebang, the license header, and run zuke.ts", () => {
   for (const options of [BOOTSTRAP, PLAIN]) {
     const bash = launcherBash(options);
     assertEquals(bash.startsWith("#!/usr/bin/env bash\n# Copyright"), true);
@@ -67,7 +68,7 @@ Deno.test("both variants carry a shebang, the license header, and run zuke.ts", 
   }
 });
 
-Deno.test("the plain launchers fail closed when Deno is missing", () => {
+test("the plain launchers fail closed when Deno is missing", () => {
   // No install script, no download: report the missing Deno and point at the
   // one command to run. This is the variant for a project that must never
   // fetch a tool from its build entry point.
@@ -84,7 +85,7 @@ Deno.test("the plain launchers fail closed when Deno is missing", () => {
   }
 });
 
-Deno.test("the bootstrap bash launcher pins the release and every POSIX checksum", () => {
+test("the bootstrap bash launcher pins the release and every POSIX checksum", () => {
   const bash = launcherBash(BOOTSTRAP);
   assertStringIncludes(
     bash,
@@ -112,7 +113,7 @@ Deno.test("the bootstrap bash launcher pins the release and every POSIX checksum
   assertStringIncludes(bash, 'export PATH="$(dirname "$deno_bin"):$PATH"');
 });
 
-Deno.test("the bootstrap PowerShell launcher pins the release and every Windows checksum", () => {
+test("the bootstrap PowerShell launcher pins the release and every Windows checksum", () => {
   const pwsh = launcherPwsh(BOOTSTRAP);
   assertStringIncludes(pwsh, `$DefaultDenoVersion = "${DENO_PIN.version}"`);
   for (const target of WINDOWS_TARGETS) {
@@ -134,7 +135,7 @@ Deno.test("the bootstrap PowerShell launcher pins the release and every Windows 
   assertEquals(pwsh.includes("—"), false);
 });
 
-Deno.test("the launchers render whatever pin they are given", () => {
+test("the launchers render whatever pin they are given", () => {
   // The pin is a parameter, so a Deno bump is a data change and the rendered
   // scripts follow it — no hash or version is baked into the template text.
   const bash = launcherBash(BOOTSTRAP, FAKE_PIN);
@@ -148,7 +149,7 @@ Deno.test("the launchers render whatever pin they are given", () => {
   assertEquals(pwsh.includes(DENO_PIN.version), false);
 });
 
-Deno.test("launchers pass --frozen only once a deno.lock exists", () => {
+test("launchers pass --frozen only once a deno.lock exists", () => {
   // A fresh scaffold has no lockfile, and `deno run --frozen` against a
   // missing one fails outright rather than writing it — so an unconditional
   // --frozen breaks the very first `./zuke` the CLI tells the user to run.
@@ -178,7 +179,7 @@ Deno.test("launchers pass --frozen only once a deno.lock exists", () => {
   }
 });
 
-Deno.test("the unfrozen branch says so, so a deleted lockfile is not silent", () => {
+test("the unfrozen branch says so, so a deleted lockfile is not silent", () => {
   // Skipping --frozen is correct on a fresh scaffold, but the same branch is
   // taken if someone removes deno.lock later — which drops integrity
   // verification. Both launchers must announce that on stderr rather than
@@ -194,11 +195,14 @@ Deno.test("the unfrozen branch says so, so a deleted lockfile is not silent", ()
 
     const pwsh = launcherPwsh(options);
     assertStringIncludes(pwsh, "without lockfile verification");
-    assertStringIncludes(pwsh, "Write-Warning");
+    assertStringIncludes(
+      pwsh,
+      '[Console]::Error.WriteLine("zuke: no deno.lock',
+    );
   }
 });
 
-Deno.test("the bash launcher execs Deno so the script is not read after it starts", () => {
+test("the bash launcher execs Deno so the script is not read after it starts", () => {
   // `./zuke launcherSync` rewrites the very file bash is executing. `exec`
   // replaces the shell with Deno before that target runs, so there is no
   // shell left to read a half-rewritten script.
@@ -209,64 +213,45 @@ Deno.test("the bash launcher execs Deno so the script is not read after it start
   }
 });
 
-Deno.test("a root without zuke.ts runs the engine release its zuke.json names", () => {
-  // A project another SDK hosts has no build file: both launchers read the
-  // `engine` field and run that `@zuke/engine` release, refusing when the
-  // field is missing rather than handing Deno a module that is not there.
-  for (const options of [BOOTSTRAP, PLAIN]) {
+test("a launcher runs the build file it is given, and refuses an unsafe name", () => {
+  for (const variant of [BOOTSTRAP, PLAIN]) {
+    const options = { ...variant, buildFile: "build.ts" };
     const bash = launcherBash(options);
-    const branch = bash.indexOf("if [ ! -f zuke.ts ]; then");
-    assertEquals(branch > 0, true);
-    const tail = bash.slice(branch, bash.indexOf("# The first run"));
-    // Parsed as JSON by the resolved Deno, as the other two readers parse it.
-    assertStringIncludes(
-      tail,
-      `"$deno_bin" eval '${ENGINE_READ}' 2>/dev/null || true`,
-    );
-    assertStringIncludes(
-      ENGINE_READ,
-      'JSON.parse(Deno.readTextFileSync("zuke.json"))',
-    );
-    assertStringIncludes(tail, `echo "${noEngineNotice()}" >&2`);
-    assertStringIncludes(tail, "exit 1");
-    assertStringIncludes(
-      tail,
-      `exec "$deno_bin" run -A --lock=deno.lock --frozen "jsr:@zuke/engine@$engine_version" "$@"`,
-    );
-    // The value must be one exact release, by the pattern all three readers share.
-    assertStringIncludes(
-      tail,
-      `engine_version_pattern='${ENGINE_VERSION_ERE}'`,
-    );
-    assertStringIncludes(
-      tail,
-      `[[ "$engine_version" =~ $engine_version_pattern ]]`,
-    );
-    assertStringIncludes(
-      tail,
-      `echo "${badEngineNotice("$engine_version")}" >&2`,
-    );
-    assertStringIncludes(
-      tail,
-      `exec "$deno_bin" run -A "jsr:@zuke/engine@$engine_version" "$@"`,
-    );
-    // The engine branch comes first, and only it runs the engine.
-    assertEquals(branch < bash.indexOf("if [ -f deno.lock ]; then"), true);
-    assertEquals(bash.split("jsr:@zuke/engine@").length - 1, 2);
-
+    assertStringIncludes(bash, 'run -A --frozen build.ts "$@"');
+    assertStringIncludes(bash, 'run -A build.ts "$@"');
     const pwsh = launcherPwsh(options);
+    assertStringIncludes(pwsh, '(Join-Path $dir "build.ts")');
+    for (const script of [bash, pwsh]) {
+      assertEquals(script.includes("zuke.ts"), false, script);
+    }
+    // The name is written into both scripts, so it is checked first.
+    for (const buildFile of ['x";calc;".ts', "$(id).ts", "-A.ts"]) {
+      assertThrows(() => launcherBash({ ...variant, buildFile }), Error);
+      assertThrows(() => launcherPwsh({ ...variant, buildFile }), Error);
+    }
+  }
+});
+
+test("every Deno launcher says how long Deno support is confirmed, and a Node one does not", () => {
+  for (const bootstrapDeno of [true, false]) {
     assertStringIncludes(
-      pwsh,
-      `$ownBuild = Test-Path (Join-Path $dir "zuke.ts")`,
+      launcherBash({ bootstrapDeno }),
+      `echo "${denoSupportNotice("—")}" >&2`,
     );
-    assertStringIncludes(pwsh, `ConvertFrom-Json).${ENGINE_FIELD}`);
-    assertStringIncludes(pwsh, `throw "${noEngineNotice()}"`);
-    assertEquals(noEngineNotice().includes('"'), false); // verbatim in both
-    assertStringIncludes(pwsh, `$build = "jsr:@zuke/engine@$engineVersion"`);
-    assertStringIncludes(pwsh, `-notmatch '${ENGINE_VERSION_ERE}'`);
-    assertStringIncludes(pwsh, `throw "${badEngineNotice("$engineVersion")}"`);
-    assertStringIncludes(pwsh, `$denoArgs += "--lock=deno.lock"`);
-    // The lockfile warning is the build file's alone.
-    assertStringIncludes(pwsh, "} elseif ($ownBuild) {\n  Write-Warning");
+    assertStringIncludes(
+      launcherPwsh({ bootstrapDeno }),
+      `[Console]::Error.WriteLine("${denoSupportNotice("-")}")`,
+    );
+  }
+  // Neither shell may expand anything in it: no backtick, dollar or quote.
+  assertEquals(/[`$"]/.test(denoSupportNotice("-")), false);
+  assertStringIncludes(denoSupportNotice("-"), "October 2027");
+  for (
+    const node of [
+      nodeLauncherBash({ buildFile: "build.ts" }),
+      nodeLauncherPowerShell({ buildFile: "build.ts" }),
+    ]
+  ) {
+    assertEquals(node.includes("October 2027"), false);
   }
 });

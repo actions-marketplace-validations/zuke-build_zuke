@@ -1,11 +1,13 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
+import { FileTasks, RuntimeTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../../core/tests/_assert.ts";
+} from "../../../tests/_assert.ts";
 import {
   SignPathApiError,
   type SignPathDownloadSettings,
@@ -19,20 +21,22 @@ import {
   REQUEST,
   routes,
   TOKEN,
-} from "./_fetch.ts";
+} from "../../../tests/support/signpath/_fetch.ts";
 
 /** A fresh temp directory and the file the download writes into it. */
 async function target(
   name = "zuke.exe",
 ): Promise<{ dir: string; output: string }> {
-  const dir = await Deno.makeTempDir();
+  const dir = await FileTasks.makeTempDirectory();
   return { dir, output: `${dir}/${name}` };
 }
 
 /** The names left in `dir`. */
 async function entries(dir: string): Promise<string[]> {
   const names: string[] = [];
-  for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+  for (const entry of await FileTasks.readDirectory(dir)) {
+    names.push(entry.name);
+  }
   return names.sort();
 }
 
@@ -51,9 +55,9 @@ function download(
   );
 }
 
-Deno.test("download: writes exactly the configured path, ignoring the server's file name", async () => {
+test("download: writes exactly the configured path, ignoring the server's file name", async () => {
   const { dir, output } = await target();
-  await Deno.writeTextFile(output, "old");
+  await FileTasks.writeText(output, "old");
   const net = routes({
     [`GET ${ARTIFACT_URL}`]: [() =>
       new Response("MZ signed", {
@@ -64,37 +68,37 @@ Deno.test("download: writes exactly the configured path, ignoring the server's f
   });
   const result = await download(net, output);
   assertEquals(result, { path: output, bytes: 9 });
-  assertEquals(await Deno.readTextFile(output), "MZ signed");
+  assertEquals(await FileTasks.readText(output), "MZ signed");
   assertEquals(await entries(dir), ["zuke.exe"]);
   assertEquals(net.sent[0].headers.get("authorization"), `Bearer ${TOKEN}`);
 });
 
-Deno.test("download: creates the output's directory, and accepts an empty body", async () => {
+test("download: creates the output's directory, and accepts an empty body", async () => {
   const { dir } = await target();
   const output = `${dir}/a/b/zuke.exe`;
   const net = routes({
     [`GET ${ARTIFACT_URL}`]: [() => new Response(null, { status: 200 })],
   });
   assertEquals((await download(net, output)).bytes, 0);
-  assertEquals(await Deno.readTextFile(output), "");
+  assertEquals(await FileTasks.readText(output), "");
 });
 
-Deno.test("download: a relative bare file name is written in the working directory", async () => {
+test("download: a relative bare file name is written in the working directory", async () => {
   const { dir } = await target();
-  const previous = Deno.cwd();
-  Deno.chdir(dir);
+  const previous = RuntimeTasks.cwd();
+  RuntimeTasks.chdir(dir);
   try {
     const net = routes({
       [`GET ${ARTIFACT_URL}`]: [() => new Response("x")],
     });
     await download(net, "zuke.exe");
-    assertEquals(await Deno.readTextFile(`${dir}/zuke.exe`), "x");
+    assertEquals(await FileTasks.readText(`${dir}/zuke.exe`), "x");
   } finally {
-    Deno.chdir(previous);
+    RuntimeTasks.chdir(previous);
   }
 });
 
-Deno.test("download: a redirect to storage is followed without the token", async () => {
+test("download: a redirect to storage is followed without the token", async () => {
   const { output } = await target();
   const storage = "https://blob.example/signed/zuke.exe?sig=abc";
   const net = routes({
@@ -109,7 +113,7 @@ Deno.test("download: a redirect to storage is followed without the token", async
     ["GET https://blob.example/final"]: [() => new Response("signed")],
   });
   await download(net, output);
-  assertEquals(await Deno.readTextFile(output), "signed");
+  assertEquals(await FileTasks.readText(output), "signed");
   assertEquals(net.sent.map((r) => r.headers.has("authorization")), [
     true,
     false,
@@ -118,7 +122,7 @@ Deno.test("download: a redirect to storage is followed without the token", async
   assertEquals(net.sent.every((r) => r.redirect === "manual"), true);
 });
 
-Deno.test("download: a same-origin redirect keeps the token", async () => {
+test("download: a same-origin redirect keeps the token", async () => {
   const { output } = await target();
   const net = routes({
     [`GET ${ARTIFACT_URL}`]: [
@@ -131,7 +135,7 @@ Deno.test("download: a same-origin redirect keeps the token", async () => {
   assertEquals(net.sent[1].headers.get("authorization"), `Bearer ${TOKEN}`);
 });
 
-Deno.test("download: unsafe or endless redirects are refused", async () => {
+test("download: unsafe or endless redirects are refused", async () => {
   const { dir, output } = await target();
   const plain = routes({
     [`GET ${ARTIFACT_URL}`]: [() =>
@@ -164,12 +168,13 @@ Deno.test("download: unsafe or endless redirects are refused", async () => {
   assertEquals(await entries(dir), []);
 });
 
-Deno.test("download: a refusal is an API error and writes nothing", async () => {
+test("download: a refusal is an API error and writes nothing", async () => {
   const { dir, output } = await target();
   const net = fakeFetch(() =>
-    Response.json({ error: "The signing request is not completed" }, {
-      status: 409,
-    })
+    Response.json(
+      { error: "The signing request is not completed" },
+      { status: 409 },
+    )
   );
   await assertRejects(
     () => download(net, output),
@@ -179,9 +184,9 @@ Deno.test("download: a refusal is an API error and writes nothing", async () => 
   assertEquals(await entries(dir), []);
 });
 
-Deno.test("download: an oversized artifact is refused and leaves no partial file", async () => {
+test("download: an oversized artifact is refused and leaves no partial file", async () => {
   const { dir, output } = await target();
-  await Deno.writeTextFile(output, "previous");
+  await FileTasks.writeText(output, "previous");
   const net = fakeFetch(() => new Response("0123456789"));
   const error = await assertRejects(
     () => download(net, output, (s) => s.maxDownloadBytes(4)),
@@ -190,10 +195,10 @@ Deno.test("download: an oversized artifact is refused and leaves no partial file
   );
   assertStringIncludes(error.message, "maxDownloadBytes");
   assertEquals(await entries(dir), ["zuke.exe"]);
-  assertEquals(await Deno.readTextFile(output), "previous");
+  assertEquals(await FileTasks.readText(output), "previous");
 });
 
-Deno.test("download: a stream that fails or stalls leaves no partial file", async () => {
+test("download: a stream that fails or stalls leaves no partial file", async () => {
   const { dir, output } = await target();
   const broken = fakeFetch(() =>
     new Response(
@@ -233,7 +238,7 @@ Deno.test("download: a stream that fails or stalls leaves no partial file", asyn
   assertEquals(await entries(dir), []);
 });
 
-Deno.test("download: the output and the request id are required", async () => {
+test("download: the output and the request id are required", async () => {
   const net = fakeFetch(() => new Response("x"));
   await assertRejects(
     () =>
@@ -254,7 +259,7 @@ Deno.test("download: the output and the request id are required", async () => {
   assertEquals(net.sent.length, 0);
 });
 
-Deno.test("download: a redirect to a location that is not a URL is a request error", async () => {
+test("download: a redirect to a location that is not a URL is a request error", async () => {
   // Regression (adversarial review): this used to escape as a raw TypeError.
   const { output } = await target();
   const net = fakeFetch(() =>
@@ -270,10 +275,10 @@ Deno.test("download: a redirect to a location that is not a URL is a request err
   );
 });
 
-Deno.test("download: a destination that cannot be created releases the connection", async () => {
+test("download: a destination that cannot be created releases the connection", async () => {
   // Regression (adversarial review): the response body used to be left unread.
   const { dir } = await target();
-  await Deno.writeTextFile(`${dir}/file`, "x");
+  await FileTasks.writeText(`${dir}/file`, "x");
   let cancelled = false;
   const net = fakeFetch(() =>
     new Response(new ReadableStream({ cancel: () => void (cancelled = true) }))
@@ -282,13 +287,38 @@ Deno.test("download: a destination that cannot be created releases the connectio
   assertEquals(cancelled, true);
 });
 
-Deno.test("download: an output that is a directory fails and leaves no partial file", async () => {
+test("download: an output that is a directory fails and leaves no partial file", async () => {
   const { dir } = await target();
-  await Deno.mkdir(`${dir}/zuke.exe`);
+  await FileTasks.createDirectory(`${dir}/zuke.exe`, { recursive: false });
   const net = fakeFetch(() => new Response("signed"));
   await assertRejects(
     () => download(net, `${dir}/zuke.exe`),
     SignPathRequestError,
   );
   assertEquals(await entries(dir), ["zuke.exe"]);
+});
+
+test("download: a partial path someone else holds is left alone, and the body released", async () => {
+  // Regression (adversarial review): the partial file is opened once, with an
+  // exclusive create, so a path already taken is refused rather than written
+  // through, and is never removed as if it were this download's own.
+  const { dir } = await target();
+  const fixed = "00000000-0000-4000-8000-000000000000";
+  const original = crypto.randomUUID;
+  crypto.randomUUID = () => fixed;
+  try {
+    const held = `${dir}/zuke.exe.${fixed}.partial`;
+    await FileTasks.writeText(held, "theirs");
+    let cancelled = false;
+    const net = fakeFetch(() =>
+      new Response(
+        new ReadableStream({ cancel: () => void (cancelled = true) }),
+      )
+    );
+    await assertRejects(() => download(net, `${dir}/zuke.exe`));
+    assertEquals(cancelled, true);
+    assertEquals(await FileTasks.readText(held), "theirs");
+  } finally {
+    crypto.randomUUID = original;
+  }
 });

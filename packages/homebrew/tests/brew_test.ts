@@ -8,11 +8,12 @@
  * @module
  */
 
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertThrows,
-} from "../../core/tests/_assert.ts";
+} from "../../../tests/_assert.ts";
 import { ToolNotFoundError } from "@zuke/core/tooling";
 import {
   assertWrapperConformance,
@@ -30,11 +31,12 @@ import {
   BrewTapSettings,
   BrewTasks,
   BrewTestSettings,
+  BrewTrustSettings,
   BrewUninstallSettings,
   BrewUntapSettings,
 } from "../mod.ts";
 
-Deno.test("brew install: names, then every flag in the manual's order", () => {
+test("brew install: names, then every flag in the manual's order", () => {
   assertEquals(
     new BrewInstallSettings().formulae("app").argv(),
     ["brew", "install", "app"],
@@ -55,7 +57,7 @@ Deno.test("brew install: names, then every flag in the manual's order", () => {
   );
 });
 
-Deno.test("brew uninstall and test", () => {
+test("brew uninstall and test", () => {
   assertEquals(
     new BrewUninstallSettings().formulae("app").formula().force()
       .ignoreDependencies().argv(),
@@ -82,7 +84,7 @@ Deno.test("brew uninstall and test", () => {
   );
 });
 
-Deno.test("brew audit, style and livecheck: names are optional", () => {
+test("brew audit, style and livecheck: names are optional", () => {
   assertEquals(new BrewAuditSettings().argv(), ["brew", "audit"]);
   assertEquals(
     new BrewAuditSettings().formulae("app").strict().online().new().formula()
@@ -102,7 +104,7 @@ Deno.test("brew audit, style and livecheck: names are optional", () => {
   );
 });
 
-Deno.test("brew tap, untap, tap-new and --repository", () => {
+test("brew tap, untap, tap-new and --repository", () => {
   assertEquals(
     new BrewTapSettings().name("acme/tap").argv(),
     ["brew", "tap", "acme/tap"],
@@ -128,6 +130,26 @@ Deno.test("brew tap, untap, tap-new and --repository", () => {
     new BrewTapNewSettings().name("me/tmp").branch("trunk").argv(),
     ["brew", "tap-new", "--branch=trunk", "me/tmp"],
   );
+  assertEquals(
+    new BrewTrustSettings().tap().targets("me/tmp").argv(),
+    ["brew", "trust", "--tap", "me/tmp"],
+  );
+  assertEquals(
+    new BrewTrustSettings().formula().targets("me/tmp/app", "b").argv(),
+    ["brew", "trust", "--formula", "me/tmp/app", "b"],
+  );
+  assertEquals(
+    new BrewTrustSettings().cask().targets("x").argv(),
+    ["brew", "trust", "--cask", "x"],
+  );
+  assertEquals(
+    new BrewTrustSettings().externalCommand().targets("x").argv(),
+    ["brew", "trust", "--command", "x"],
+  );
+  assertEquals(
+    new BrewTrustSettings().targets("me/tmp").argv(),
+    ["brew", "trust", "me/tmp"],
+  );
   assertEquals(new BrewRepositorySettings().argv(), ["brew", "--repository"]);
   assertEquals(
     new BrewRepositorySettings().tap("me/tmp").argv(),
@@ -135,7 +157,7 @@ Deno.test("brew tap, untap, tap-new and --repository", () => {
   );
 });
 
-Deno.test("brew info always asks for --json=v2", () => {
+test("brew info always asks for --json=v2", () => {
   assertEquals(
     new BrewInfoSettings().formulae("app").argv(),
     ["brew", "info", "--json=v2", "app"],
@@ -146,7 +168,7 @@ Deno.test("brew info always asks for --json=v2", () => {
   );
 });
 
-Deno.test("brew: the generic builder and the escape hatches", () => {
+test("brew: the generic builder and the escape hatches", () => {
   assertEquals(
     new BrewSettings().command("doctor").flag("quiet").argv(),
     ["brew", "doctor", "--quiet"],
@@ -157,7 +179,7 @@ Deno.test("brew: the generic builder and the escape hatches", () => {
   );
 });
 
-Deno.test("brew: a command that needs a name refuses to run without one", () => {
+test("brew: a command that needs a name refuses to run without one", () => {
   const cases: Array<[() => string[], string]> = [
     [() => new BrewInstallSettings().argv(), "brew install requires .formulae"],
     [
@@ -168,13 +190,14 @@ Deno.test("brew: a command that needs a name refuses to run without one", () => 
     [() => new BrewTapSettings().argv(), "brew tap requires .name"],
     [() => new BrewUntapSettings().argv(), "brew untap requires .taps"],
     [() => new BrewTapNewSettings().argv(), "brew tap-new requires .name"],
+    [() => new BrewTrustSettings().argv(), "brew trust requires .targets"],
   ];
   for (const [build, message] of cases) {
     assertThrows(build, Error, message);
   }
 });
 
-Deno.test("brew: an operand that would read as an option is refused", () => {
+test("brew: an operand that would read as an option is refused", () => {
   for (const operand of ["--force", "-v", ""]) {
     assertThrows(
       () => new BrewInstallSettings().formulae("app", operand).argv(),
@@ -189,7 +212,7 @@ Deno.test("brew: an operand that would read as an option is refused", () => {
   );
 });
 
-Deno.test("brew: every task reaches execution", async () => {
+test("brew: every task reaches execution", async () => {
   const tasks: Array<() => Promise<unknown>> = [
     () => BrewTasks.run((s) => missingTool(s).command("doctor")),
     () => BrewTasks.install((s) => missingTool(s).formulae("app")),
@@ -201,13 +224,14 @@ Deno.test("brew: every task reaches execution", async () => {
     () => BrewTasks.tap((s) => missingTool(s).name("a/b")),
     () => BrewTasks.untap((s) => missingTool(s).taps("a/b")),
     () => BrewTasks.tapNew((s) => missingTool(s).name("a/b")),
+    () => BrewTasks.trust((s) => missingTool(s).targets("a/b")),
     () => BrewTasks.repository((s) => missingTool(s)),
     () => BrewTasks.info((s) => missingTool(s).formulae("app")),
   ];
   for (const task of tasks) await assertRejects(task, ToolNotFoundError);
 });
 
-Deno.test("brew: resolves its binary from PATH", async () => {
+test("brew: resolves its binary from PATH", async () => {
   await assertWrapperConformance(
     () => new BrewInstallSettings().formulae("app"),
     "brew",

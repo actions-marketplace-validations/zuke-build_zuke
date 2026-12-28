@@ -7,7 +7,10 @@
  * commenter before it spends anything.
  */
 
-import { assertEquals } from "../../core/tests/_assert.ts";
+import { FileTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
+import { withTemp } from "../../../tests/_temp.ts";
+import { assertEquals } from "../../../tests/_assert.ts";
 import {
   type CommandCaller,
   commandCaller,
@@ -16,10 +19,10 @@ import {
 } from "../src/callers.ts";
 import { authorizeGithubCommand } from "../src/hosts/github.ts";
 import { AiReviewError, securityReviewer } from "../mod.ts";
-import { withEnv } from "../../core/tests/_env.ts";
-import { captureLines } from "../../core/tests/_console.ts";
-import { noRedactionContext } from "./_context.ts";
-import { fakeReactions } from "./_reactions.ts";
+import { withEnv } from "../../../tests/_env.ts";
+import { captureLines } from "../../../tests/_console.ts";
+import { noRedactionContext } from "../../../tests/support/ai/_context.ts";
+import { fakeReactions } from "../../../tests/support/ai/_reactions.ts";
 
 /** A lookup answering `standing`, counting its calls. */
 function lookup(standing: Standing) {
@@ -40,7 +43,7 @@ const caller = (overrides: Partial<CommandCaller> = {}): CommandCaller => ({
   ...overrides,
 });
 
-Deno.test("the role floor admits it and every role above it", async () => {
+test("the role floor admits it and every role above it", async () => {
   for (const roleName of ["write", "maintain", "admin"]) {
     const { fn } = lookup({ permission: "write", roleName });
     assertEquals((await mayStartReview(caller(), fn)).allowed, true);
@@ -61,7 +64,7 @@ Deno.test("the role floor admits it and every role above it", async () => {
   );
 });
 
-Deno.test("a custom role is admitted by the base level the floor allows", async () => {
+test("a custom role is admitted by the base level the floor allows", async () => {
   const custom = (permission: string) =>
     lookup({ permission, roleName: "release-captain" }).fn;
   assertEquals((await mayStartReview(caller(), custom("write"))).allowed, true);
@@ -85,7 +88,7 @@ Deno.test("a custom role is admitted by the base level the floor allows", async 
   );
 });
 
-Deno.test("a named login is admitted before GitHub is asked", async () => {
+test("a named login is admitted before GitHub is asked", async () => {
   const { fn, asked } = lookup({ permission: "none", roleName: "none" });
   const verdict = await mayStartReview(caller({ users: ["mona"] }), fn);
   assertEquals(verdict, {
@@ -95,7 +98,7 @@ Deno.test("a named login is admitted before GitHub is asked", async () => {
   assertEquals(asked, []);
 });
 
-Deno.test("every doubt refuses: a bad login, an unknown role, an unreadable answer", async () => {
+test("every doubt refuses: a bad login, an unknown role, an unreadable answer", async () => {
   const { fn, asked } = lookup({ permission: "admin", roleName: "admin" });
   for (const actor of ["", "../evil", "a b"]) {
     assertEquals((await mayStartReview(caller({ actor }), fn)).allowed, false);
@@ -117,7 +120,7 @@ Deno.test("every doubt refuses: a bad login, an unknown role, an unreadable answ
   assertEquals(thrown.reason.includes("not an error"), true);
 });
 
-Deno.test("commandCaller reads the actor, the role and the logins from the env", () => {
+test("commandCaller reads the actor, the role and the logins from the env", () => {
   const env = (values: Record<string, string>) => (name: string) =>
     values[name];
   assertEquals(
@@ -140,7 +143,7 @@ Deno.test("commandCaller reads the actor, the role and the logins from the env",
   );
 });
 
-Deno.test("the GitHub host asks the collaborators API through GhTasks, only on a commanded run", async () => {
+test("the GitHub host asks the collaborators API through GhTasks, only on a commanded run", async () => {
   const env = (values: Record<string, string>) => (name: string) =>
     values[name];
   assertEquals(authorizeGithubCommand(env({})), undefined);
@@ -237,7 +240,7 @@ async function commanded(
   };
 }
 
-Deno.test("a refused commenter gets 😕 and a failed run: no review, no 👀", async () => {
+test("a refused commenter gets 😕 and a failed run: no review, no 👀", async () => {
   const { command, description, modelCalls, authorizations, threw } =
     await commanded(6161, "read");
   // Failing is what keeps the target's body from running for them.
@@ -254,7 +257,7 @@ Deno.test("a refused commenter gets 😕 and a failed run: no review, no 👀", 
   assertEquals(authorizations, ["Bearer tkn"]);
 });
 
-Deno.test("without the job's token the lookup falls back to the comment token", async () => {
+test("without the job's token the lookup falls back to the comment token", async () => {
   const { authorizations, command } = await commanded(6162, "read", {
     GITHUB_TOKEN: undefined,
   });
@@ -262,7 +265,7 @@ Deno.test("without the job's token the lookup falls back to the comment token", 
   assertEquals(command, ["confused"]);
 });
 
-Deno.test("an admitted commenter's review starts as before", async () => {
+test("an admitted commenter's review starts as before", async () => {
   const { command, modelCalls, threw, lines } = await commanded(6163, "write");
   assertEquals(threw, undefined);
   assertEquals(
@@ -313,7 +316,7 @@ function strangerRun(comment: number, roleName: string) {
   return { github, lookups, reactions, fetch, env };
 }
 
-Deno.test("a refusal never mints the comment token: 😕 goes out with the job's token", async () => {
+test("a refusal never mints the comment token: 😕 goes out with the job's token", async () => {
   const run = strangerRun(6201, "read");
   let minted = 0;
   await captureLines(() =>
@@ -344,7 +347,7 @@ Deno.test("a refusal never mints the comment token: 😕 goes out with the job's
   );
 });
 
-Deno.test("preflight refuses before anything else, and the run's reviewers share one lookup", async () => {
+test("preflight refuses before anything else, and the run's reviewers share one lookup", async () => {
   const run = strangerRun(6202, "read");
   const errors: unknown[] = [];
   await captureLines(() =>
@@ -377,12 +380,117 @@ Deno.test("preflight refuses before anything else, and the run's reviewers share
   );
 });
 
-Deno.test("preflight is a no-op on a run no comment started", async () => {
+test("preflight is a no-op on a run no comment started", async () => {
   await withEnv(
     { GITHUB_ACTIONS: "true", ZUKE_REVIEW_COMMENT: undefined },
     async () => {
       await securityReviewer((r) => r.provider("claude").apiKey("k"))
         .preflight(noRedactionContext("review"));
     },
+  );
+});
+
+test("a re-run is never started without an admitted command", async () => {
+  const calls: string[] = [];
+  const fetch: typeof globalThis.fetch = (input) => {
+    calls.push(String(input));
+    return Promise.reject(new Error(`unexpected call ${String(input)}`));
+  };
+  await withEnv({
+    GITHUB_ACTIONS: "true",
+    GITHUB_REPOSITORY: "zuke-build/zuke",
+    GITHUB_WORKFLOW_REF:
+      "zuke-build/zuke/.github/workflows/ai-review.yml@refs/heads/master",
+    GITHUB_TOKEN: "job-token",
+    ZUKE_REVIEW_PR: "64",
+    ZUKE_REVIEW_COMMENT: undefined,
+    ZUKE_REVIEW_RERUN: "true",
+  }, async () => {
+    await securityReviewer((r) => r.provider("claude").apiKey("k").fetch(fetch))
+      .preflight({ ...noRedactionContext("review"), runId: "no-command" });
+  });
+  assertEquals(calls, []);
+});
+
+test("an admitted command's preflight re-runs the pull request's own review once, answers 👍 and sets the output", async () => {
+  const github = fakeReactions();
+  const sha = "c".repeat(40);
+  const posts: string[] = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const url = String(input);
+    const reaction = github.handle(url, init);
+    if (reaction !== undefined) return reaction;
+    const api = "https://api.github.com/repos/zuke-build/zuke";
+    if (url.endsWith("/collaborators/maintainer/permission")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ permission: "admin", role_name: "admin" }),
+        ),
+      );
+    }
+    if (url === `${api}/pulls/64`) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            head: { sha, repo: { full_name: "zuke-build/zuke" } },
+          }),
+        ),
+      );
+    }
+    if (url.includes("/actions/workflows/ai-review.yml/runs?")) {
+      return Promise.resolve(
+        new Response(JSON.stringify({
+          workflow_runs: [{
+            id: 9,
+            head_sha: sha,
+            head_repository: { full_name: "zuke-build/zuke" },
+            pull_requests: [{ number: 64 }],
+          }],
+        })),
+      );
+    }
+    if (url === `${api}/actions/runs/9/rerun`) {
+      posts.push(url);
+      return Promise.resolve(new Response(null, { status: 201 }));
+    }
+    return Promise.reject(new Error(`unexpected call ${url}`));
+  };
+  await withTemp(async (dir) => {
+    const output = `${dir}/output`;
+    await FileTasks.writeText(output, "earlier=1\n");
+    await captureLines(() =>
+      withEnv({
+        GITHUB_ACTIONS: "true",
+        GITHUB_REPOSITORY: "zuke-build/zuke",
+        GITHUB_REF: "refs/heads/master",
+        GITHUB_WORKFLOW_REF:
+          "zuke-build/zuke/.github/workflows/ai-review.yml@refs/heads/master",
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: undefined,
+        GITHUB_TOKEN: "job-token",
+        ZUKE_REVIEW_PR: "64",
+        ZUKE_REVIEW_COMMENT: "6401",
+        ZUKE_REVIEW_ACTOR: "maintainer",
+        ZUKE_REVIEW_RERUN: "true",
+      }, async () => {
+        for (const _ of [1, 2]) {
+          await securityReviewer((r) =>
+            r.provider("claude").apiKey("k").comment()
+              .diff((d) => d.text("diff")).fetch(fetch)
+          ).preflight({ ...noRedactionContext("review"), runId: "rerun-1" });
+        }
+      })
+    );
+    assertEquals(posts.length, 1);
+    assertEquals(
+      await FileTasks.readText(output),
+      "earlier=1\nrerun=true\n",
+    );
+  });
+  assertEquals(
+    github.on(
+      "https://api.github.com/repos/zuke-build/zuke/issues/comments/6401/reactions",
+    ),
+    ["+1"],
   );
 });

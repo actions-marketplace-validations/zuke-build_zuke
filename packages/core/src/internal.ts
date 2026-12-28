@@ -13,6 +13,18 @@
  * @module
  */
 
+import { ON_DENO } from "./runtime.ts";
+import process from "node:process";
+import {
+  type FileInfo,
+  lstat,
+  mkdirRecursive,
+  readFile,
+  readTextFile,
+  stat,
+  writeFile,
+} from "./fs.ts";
+
 /**
  * Read an environment variable, tolerating a denied `--allow-env` permission by
  * returning `undefined` rather than throwing. The default env reader every
@@ -20,7 +32,7 @@
  */
 export function defaultReadEnv(name: string): string | undefined {
   try {
-    return Deno.env.get(name);
+    return process.env[name];
   } catch {
     return undefined;
   }
@@ -61,6 +73,28 @@ export function envFlag(value: string | undefined): boolean {
 /** The message of an `Error`, or the `String(...)` form of any other value. */
 export function messageOf(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
+}
+
+/**
+ * `value` without its trailing `/` characters. A loop, not the plain regex, whose
+ * backtracking is quadratic on a long run of slashes.
+ */
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") end--;
+  return value.slice(0, end);
+}
+
+/**
+ * The object URLs of a cache store at `url`: its path without trailing
+ * slashes, then the encoded key, then `url`'s query, which every store
+ * request keeps.
+ */
+export function cacheObjectUrl(url: string): (key: string) => string {
+  const at = url.indexOf("?");
+  const base = trimTrailingSlashes(at === -1 ? url : url.slice(0, at));
+  const query = at === -1 ? "" : url.slice(at);
+  return (key) => `${base}/${encodeURIComponent(key)}${query}`;
 }
 
 /** Resolve after `ms` milliseconds (a `setTimeout`-backed sleep). */
@@ -104,14 +138,60 @@ export async function sha256Hex(data: string | Uint8Array): Promise<string> {
   ).join("");
 }
 
+/**
+ * Whether `error` is one another runtime threw that carries one of the
+ * operating-system `codes`. An error of Deno's own is never judged by its
+ * code: its class already says what it is, and on Windows the code Deno
+ * attaches is not always the one its class stands for.
+ */
+function hasCode(error: unknown, ...codes: string[]): error is Error {
+  if (!(error instanceof Error) || !("code" in error)) return false;
+  if (
+    ON_DENO && Object.values(Deno.errors).some((kind) => error instanceof kind)
+  ) {
+    return false;
+  }
+  return typeof error.code === "string" && codes.includes(error.code);
+}
+
+// Each check below accepts Deno's error class, exactly as before, and the
+// matching code on an error from another runtime.
+
+/** Whether `error` means the file or directory is not there. */
+export function isNotFound(error: unknown): error is Error {
+  return (ON_DENO && error instanceof Deno.errors.NotFound) ||
+    hasCode(error, "ENOENT");
+}
+
+/** Whether `error` means the file or directory is already there. */
+export function isAlreadyExists(error: unknown): error is Error {
+  return (ON_DENO && error instanceof Deno.errors.AlreadyExists) ||
+    hasCode(error, "EEXIST");
+}
+
+/** Whether `error` means the operating system refused access. */
+export function isPermissionDenied(error: unknown): error is Error {
+  return (ON_DENO && error instanceof Deno.errors.PermissionDenied) ||
+    hasCode(error, "EACCES", "EPERM");
+}
+
+/**
+ * Whether `error` means the file is in use by another process. Core's file
+ * layer surfaces `EBUSY` on every runtime as the coded error itself (Deno gets
+ * no class for it), so only the code is read.
+ */
+export function isBusy(error: unknown): error is Error {
+  return hasCode(error, "EBUSY");
+}
+
 /** Read a file's bytes, or `null` when it does not exist. */
 export async function readFileOrNull(
   path: string,
 ): Promise<Uint8Array | null> {
   try {
-    return await Deno.readFile(path);
+    return await readFile(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
+    if (isNotFound(error)) return null;
     throw error;
   }
 }
@@ -119,23 +199,23 @@ export async function readFileOrNull(
 /** Read a file's text, or `null` when it does not exist. */
 export async function readTextOrNull(path: string): Promise<string | null> {
   try {
-    return await Deno.readTextFile(path);
+    return await readTextFile(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
+    if (isNotFound(error)) return null;
     throw error;
   }
 }
 
 /**
- * Stat a path, or `null` when it does not exist. `Deno.stat`, not `lstat`, so a
+ * Stat a path, or `null` when it does not exist. A `stat`, not an `lstat`, so a
  * symlink to an existing file counts as present — which is what an installed
  * `bin` symlink needs.
  */
-export async function statOrNull(path: string): Promise<Deno.FileInfo | null> {
+export async function statOrNull(path: string): Promise<FileInfo | null> {
   try {
-    return await Deno.stat(path);
+    return await stat(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
+    if (isNotFound(error)) return null;
     throw error;
   }
 }
@@ -146,11 +226,11 @@ export async function statOrNull(path: string): Promise<Deno.FileInfo | null> {
  * which is what a guard against writing *through* a link needs — `statOrNull`
  * would report the target and so answer the wrong question.
  */
-export async function lstatOrNull(path: string): Promise<Deno.FileInfo | null> {
+export async function lstatOrNull(path: string): Promise<FileInfo | null> {
   try {
-    return await Deno.lstat(path);
+    return await lstat(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
+    if (isNotFound(error)) return null;
     throw error;
   }
 }
@@ -191,10 +271,30 @@ export async function readBytesBounded(
 }
 
 /**
+ * A pass-through that fails with `tooLarge()` once more than `limit` bytes
+ * have flowed through it. The streaming counterpart of
+ * {@link readBytesBounded}: it bounds a body without buffering it, so the
+ * bytes can go on to a file or a decompressor as they arrive.
+ */
+export function limitBytes(
+  limit: number,
+  tooLarge: () => Error,
+): TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>> {
+  let total = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > limit) throw tooLarge();
+      controller.enqueue(chunk);
+    },
+  });
+}
+
+/**
  * The parent directory of a `/`- or `\`-separated path, or `null` when the path
  * has no parent to create (a bare name, or a root-level entry).
  */
-function parentOf(path: string): string | null {
+export function parentOf(path: string): string | null {
   const slashed = path.replace(/\\/g, "/");
   const slash = slashed.lastIndexOf("/");
   return slash > 0 ? path.slice(0, slash) : null;
@@ -206,8 +306,8 @@ export async function writeTextEnsuringDir(
   content: string,
 ): Promise<void> {
   const parent = parentOf(path);
-  if (parent !== null) await Deno.mkdir(parent, { recursive: true });
-  await Deno.writeTextFile(path, content);
+  if (parent !== null) await mkdirRecursive(parent);
+  await writeFile(path, content);
 }
 
 /**
@@ -220,8 +320,8 @@ export async function writeFileEnsuringDir(
   mode?: number,
 ): Promise<void> {
   const parent = parentOf(path);
-  if (parent !== null) await Deno.mkdir(parent, { recursive: true });
-  await Deno.writeFile(path, bytes, { mode });
+  if (parent !== null) await mkdirRecursive(parent);
+  await writeFile(path, bytes, mode);
 }
 
 /**

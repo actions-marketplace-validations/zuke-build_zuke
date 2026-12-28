@@ -104,17 +104,15 @@ wrapper reports its counts from its runner's own result line — on a failed run
 too, so a red row says how many failed — and `DenoTasks.coverage` reports the
 measured line and branch percentages.
 
-Test runners share one shape.
-`reportTestCounts({ passed, failed, skipped?,
-todo?, flaky? })` from
-`@zuke/core` reports `Tests` (the sum), `Passed` and `Failed`, then `Skipped`,
-`Todo` and `Flaky` only when non-zero, so every test-runner wrapper puts the
-same labels on its row and a body that runs tests some other way can match them.
-The wrappers that report this way, each from the closing lines its runner's
-default reporters print: `DenoTasks.test`, `VitestTasks.run`, `JestTasks.run`,
-`BunTasks.test`, `NodeTasks.test`, `PlaywrightTasks.test` and
-`CypressTasks.run`. A reporter that replaces those lines (JSON, JUnit, or a
-machine-readable format) reports nothing.
+Test runners share one shape. `reportTestCounts({ passed, failed, skipped?,
+todo?, flaky? })` from `@zuke/core` reports `Tests` (the sum), `Passed` and
+`Failed`, then `Skipped`, `Todo` and `Flaky` only when non-zero, so every
+test-runner wrapper puts the same labels on its row and a body that runs tests
+some other way can match them. The wrappers that report this way, each from the
+closing lines its runner's default reporters print: `DenoTasks.test`,
+`VitestTasks.run`, `JestTasks.run`, `BunTasks.test`, `NodeTasks.test`,
+`PlaywrightTasks.test` and `CypressTasks.run`. A reporter that replaces those
+lines (JSON, JUnit, or a machine-readable format) reports nothing.
 
 ### What the wrappers report
 
@@ -153,11 +151,9 @@ line (`--format json`, JUnit) reports nothing either.
 A settled target's notes are written to its row of the [run record](./state.md)
 alongside its status and timing, redacted like every other stored string. So
 they survive the process: `zuke runs show <id>` prints them after each target's
-duration
-(`✔ test  succeeded  128.1s  // Tests: 4094
-· Passed: 4094 · Failed: 0`), the
-MCP `show_run` tool returns them in the record, and a target that reads a
-dependency's outcome sees them as `ctx.outcomeOf("test")?.summary` — after a
+duration (`✔ test  succeeded  128.1s  // Tests: 4094 · Passed: 4094 · Failed:
+0`), the MCP `show_run` tool returns them in the record, and a target that reads
+a dependency's outcome sees them as `ctx.outcomeOf("test")?.summary` — after a
 resume too, since the record is what a resumed run reads.
 
 ## Reading the run's shape — `ctx.plan()`
@@ -375,7 +371,18 @@ When the signal aborts:
   can wind down cleanly.
 - **In-flight shell commands are terminated.** The run's signal is installed as
   the shell's _ambient_ signal, so a plain `` $`…` `` in a target body is sent
-  `SIGTERM` on cancellation — no need to thread the signal through by hand:
+  `SIGTERM` on cancellation (then `SIGKILL` if it has not exited within five
+  seconds) — no need to thread the signal through by hand. The signal reaches
+  everything the command started, not only the command: a deploy script stops
+  together with the `kubectl` it was waiting on, and the `$` settles at once
+  rather than when the last of them exits. On POSIX each command runs in a
+  process group of its own for that, except one whose stdin is the terminal,
+  which only the terminal's group can read; that one is stopped alone, and
+  `Ctrl-C` reaches all of its group from the terminal anyway. Under Deno a group
+  is used only with unscoped `--allow-run`, which signalling one needs. The
+  `SIGKILL` reaches a process that ignored the `SIGTERM` even after the command
+  itself has exited, and a second `Ctrl-C`, which exits at once, kills the
+  groups first. On Windows the command's process tree is ended.
 
   ```ts
   ship = target().executes(async () => {
@@ -400,6 +407,30 @@ is also a first-class **graph operation**: `zuke cancel <run-id>` (or `Ctrl-C`)
 unwinds every succeeded target's declared `.onCancel(...)` compensation in
 reverse order — see
 [Orchestration](./orchestration.md#cancellation--compensation--oncancel).
+
+**Cleaning up in the body.** A compensation runs only for a target that had
+succeeded. A body that is cancelled part-way, like a canary between its first
+traffic shift and its promote, undoes its own work in its `catch`. By then the
+run's signal has aborted, so a `$` there would be stopped as soon as it started.
+Give cleanup commands a signal of their own:
+
+```ts
+canary = target().executes(async () => {
+  await $`./canary.sh start 10`;
+  try {
+    await $`./canary.sh bake`; // stopped by a cancel, from any process
+  } catch (error) {
+    const cleanup = new AbortController().signal;
+    await $`./canary.sh abort`.signal(cleanup); // runs even though the run is cancelled
+    throw error;
+  }
+  await $`./canary.sh promote`;
+});
+```
+
+A cancel from another process reaches the body within one status poll: the
+process running it re-reads the run's record on a timer, every five seconds by
+default (the `statusPollMs` option of `execute`).
 
 ### Scope of the ambient signal
 

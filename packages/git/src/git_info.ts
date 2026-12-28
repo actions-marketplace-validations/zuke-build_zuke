@@ -19,6 +19,8 @@
  * @module
  */
 
+import { ProcessTasks } from "@zuke/core";
+
 /** Resolved git repository information. */
 export interface GitInfo {
   /** Current branch, or `"HEAD"` when detached. */
@@ -49,21 +51,24 @@ export interface GitInfoOptions {
   run?: GitRunner;
 }
 
-/** A {@link GitRunner} that spawns the real `git` binary in `cwd`. */
+/**
+ * A {@link GitRunner} that starts the real `git` binary in `cwd`, directly
+ * and with no shell. Not core's `Command`: under a deep dry run that only
+ * echoes, and the facts read here are needed for real then too.
+ */
 function defaultRunner(cwd?: string): GitRunner {
   return async (args: string[]): Promise<string | null> => {
     try {
-      const command = new Deno.Command("git", {
-        args,
-        cwd,
-        stdout: "piped",
-        stderr: "null",
+      const output = await ProcessTasks.run("git", (s) => {
+        s.args(...args).stdin("null").stdout("piped").stderr("null");
+        return cwd === undefined ? s : s.cwd(cwd);
       });
-      const { code, stdout } = await command.output();
-      if (code !== 0) return null;
-      return new TextDecoder().decode(stdout).trim();
+      // A non-zero exit says nothing usable came back.
+      return output.success
+        ? new TextDecoder().decode(output.stdout).trim()
+        : null;
     } catch {
-      return null; // git not installed, or no permission to run it
+      return null; // a git not installed, or no permission to run it
     }
   };
 }

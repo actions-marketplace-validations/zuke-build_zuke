@@ -42,7 +42,16 @@ import {
   buildPrompt,
   buildVerifyPrompt,
 } from "./prompt.ts";
-import { callProvider, DEFAULT_MODELS, resolveKey } from "./provider.ts";
+import {
+  type CallOptions,
+  callProvider,
+  DEFAULT_MODELS,
+  resolveKey,
+} from "./provider.ts";
+import type { CliInstaller, ToolRunner } from "./claude_code.ts";
+import { FallbackSettings, resolveFallback } from "./fallback.ts";
+import { withheldEnvNames } from "./env_name.ts";
+import { resolveRoute, type ReviewRoute, StickyRoute } from "./route.ts";
 import { type BudgetExhausted, cachedCall, type CachedResult } from "./call.ts";
 import { emptyAssessment, parseAssessment } from "./assessment.ts";
 import {
@@ -65,7 +74,9 @@ import {
   commentMarker,
   type HostComment,
   parseCommentMarker,
+  type PullReviews,
   type ReplySignal,
+  type ReviewHost,
 } from "./hosts/types.ts";
 import type { RetryInfo, RetryOptions } from "./retry.ts";
 import type { Budget } from "./budget.ts";
@@ -106,8 +117,19 @@ import {
   sameAs,
 } from "./dedup.ts";
 import { parseVerdicts, type Verdict } from "./verdicts.ts";
+import {
+  ApprovalSettings,
+  clearStale,
+  decide,
+  type PullDecision,
+  type ReviewFacts,
+  settle,
+  type StaleScope,
+} from "./approval.ts";
+import { reviewedHead } from "./reviewed_head.ts";
+import { messageOf } from "./text.ts";
 import { verdictsGeminiSchema, verdictsJsonSchema } from "./schema.ts";
-import { anchorableLines, changedPaths } from "./diff.ts";
+import { anchorableLines, changedPaths, fileSectionCount } from "./diff.ts";
 import { allReplies, withThreadRebuttals } from "./threads.ts";
 import {
   postThreads,
@@ -146,6 +168,13 @@ const PROGRESS = new ReviewProgress();
  * comment's.
  */
 const CALLER_VERDICTS = new Map<string, Promise<CallerVerdict>>();
+
+/**
+ * Whether the pull request's own review was re-run, asked once per run and
+ * command and shared by every reviewer in the process, keyed as
+ * {@link CALLER_VERDICTS} is.
+ */
+const RERUNS = new Map<string, Promise<boolean>>();
 
 /**
  * Where a reviewer's comment-posting token comes from: a secret parameter (for
@@ -189,6 +218,10 @@ export class Reviewer implements Validation {
   #badge?: string;
   #fetch?: typeof fetch;
   #exec?: (argv: string[]) => Promise<string>;
+  #runTool?: ToolRunner;
+  #installCli?: CliInstaller;
+  #withheldEnv: (AnyParameter | string)[] = [];
+  #fallback?: FallbackSettings;
   #env: EnvReader = readEnv;
   #budget?: Budget;
   #cache?: AiCache;
@@ -198,6 +231,8 @@ export class Reviewer implements Validation {
   #fileContextTokens?: number;
   #verify = false;
   #discussion?: DiscussionSettings;
+  #approval?: ApprovalSettings;
+  #warnedUnsupported = false;
 
   /** A name for diagnostics — `"<assessment> review"`. */
   name: string;
@@ -216,6 +251,11 @@ export class Reviewer implements Validation {
   /** The configured API key (a parameter — for its env var — or a literal). */
   get apiKey_(): AnyParameter | string | undefined {
     return this.#apiKey;
+  }
+
+  /** The fallback route, once `.fallback(...)` has been called. */
+  get fallback_(): FallbackSettings | undefined {
+    return this.#fallback;
   }
 
   /** Whether `.comment()` is set — i.e. this reviewer posts to the PR. */
@@ -251,6 +291,28 @@ export class Reviewer implements Validation {
   /** Override the model (default: the provider's recommended model). */
   model(model: string): this {
     this.#model = model;
+    return this;
+  }
+
+  /**
+   * Where to send the review when the primary provider cannot: its key is
+   * missing, or its call fails — a subscription out of quota, a CLI that is
+   * missing or errors, an API still failing after its retries. Every call of
+   * the review (the assessment, verify, adjudication, the reworded-finding
+   * check) falls back the same way, and the report says when one did, and
+   * why, so a stand-in review is never mistaken for the primary's.
+   *
+   * ```ts
+   * r.provider("claude-code").apiKey(this.claudeToken)
+   *   .fallback((f) => f.provider("openai").apiKey(this.openaiKey));
+   * ```
+   *
+   * Pairs with `claude-code`: a subscription's usage limit is a failure an API
+   * key does not share. With `.skipIfKeyMissing()`, the review skips only when
+   * neither key is set.
+   */
+  fallback(configure: Configure<FallbackSettings>): this {
+    this.#fallback = configure(new FallbackSettings());
     return this;
   }
 
@@ -395,6 +457,19 @@ export class Reviewer implements Validation {
     return this;
   }
 
+  /**
+   * Secrets a CLI provider's tool must not see, as the parameters that read
+   * them or as variable names — the build's other credentials, such as a
+   * GitHub App's private key a {@link commentToken} function mints with. The
+   * CLI is handed the subscription token alone: the runner's own tokens, the
+   * fallback's key and a parameter comment token are withheld without being
+   * named here. Repeated calls add to the list.
+   */
+  withholdEnv(...secrets: (AnyParameter | string)[]): this {
+    this.#withheldEnv.push(...secrets);
+    return this;
+  }
+
   /** Backwards-compatible alias for {@link commentToken}. */
   githubToken(token: CommentTokenSource): this {
     return this.commentToken(token);
@@ -416,6 +491,35 @@ export class Reviewer implements Validation {
    */
   reactions(enabled: boolean): this {
     this.#reactions = enabled;
+    return this;
+  }
+
+  /**
+   * Submit a review decision on the pull request as the comment token: approve
+   * it when the review is clean, and withdraw that approval when a later run
+   * is not. Clean means the whole diff reviewed (nothing truncated, no changed
+   * file left out by the globs), a gate that passed, and no finding left open
+   * or accepted by a maintainer — an accepted finding is a known issue kept on
+   * purpose, so a person approves. A finding fixed, refuted, or dismissed on
+   * a rebuttal is resolved. With `.requestChanges()` in `configure`, also
+   * request changes while findings are open; the next review with nothing
+   * open lifts the request, and replaces it with an approval when it can.
+   *
+   * The decision is the run's: in a panel (see {@link comment}) it covers
+   * every member once any of them sets this, approves only when every member
+   * is clean, and requests changes for any member's open finding. It is pinned
+   * to the head behind the pull request's merge commit and submitted only
+   * while that commit is still the head; approvals on older commits are
+   * withdrawn as each run starts. A literal `.diff((d) => d.text(...))` never
+   * decides, and nor does a pull request opened by the account the review
+   * posts as, which the host would refuse. Needs `.comment()`. GitHub only
+   * for now; elsewhere it warns and does nothing. Best-effort: a decision
+   * that does not go through is never a failed review; the review comment
+   * says why, under its verdict.
+   */
+  approve(configure?: Configure<ApprovalSettings>): this {
+    const settings = new ApprovalSettings();
+    this.#approval = configure ? configure(settings) : settings;
     return this;
   }
 
@@ -446,6 +550,21 @@ export class Reviewer implements Validation {
   /** The `fetch` implementation for the API call (test seam). */
   fetch(impl: typeof fetch): this {
     this.#fetch = impl;
+    return this;
+  }
+
+  /** How a CLI provider's tool is run, e.g. `claude-code`'s (test seam). */
+  runTool(impl: ToolRunner): this {
+    this.#runTool = impl;
+    return this;
+  }
+
+  /**
+   * How a CLI provider's tool is installed, resolving to its path (test seam;
+   * `claude-code` installs its pinned release otherwise).
+   */
+  installCli(impl: CliInstaller): this {
+    this.#installCli = impl;
     return this;
   }
 
@@ -917,21 +1036,17 @@ export class Reviewer implements Validation {
    * command, so every reviewer of the run shares it. A refusal is answered 😕
    * — with the lookup's own token, the job's `GITHUB_TOKEN` — posts nothing on
    * the pull request, and **throws**: returning would let the run go on,
-   * which the commenter was never allowed to start.
+   * which the commenter was never allowed to start. Answers whether a
+   * command was looked up and admitted: `false` on a run no comment started.
    */
-  async #refuseUnauthorizedCommand(context: ValidationContext): Promise<void> {
+  async #refuseUnauthorizedCommand(
+    context: ValidationContext,
+  ): Promise<boolean> {
     const host = detectReviewHost(this.#env);
     const authorize = host?.authorizeCommand?.(this.#env);
-    if (host === undefined || authorize === undefined) return;
-    let token = this.#env(host.defaultTokenEnv) ?? "";
-    if (token === "") {
-      try {
-        token = await this.#resolveCommentToken(host);
-      } catch {
-        token = "";
-      }
-    }
-    const key = `${runOf(context)}\n${this.#env(REVIEW_COMMENT_ENV) ?? ""}`;
+    if (host === undefined || authorize === undefined) return false;
+    const token = await this.#lookupToken(host);
+    const key = this.#commandKey(context);
     let verdict = CALLER_VERDICTS.get(key);
     if (verdict === undefined) {
       verdict = authorize(token, this.#fetch ?? fetch);
@@ -940,7 +1055,7 @@ export class Reviewer implements Validation {
     const { allowed, reason } = await verdict;
     if (allowed) {
       if (!this.#quiet) console.log(`[${this.name}] ${reason}`);
-      return;
+      return true;
     }
     await this.#answerCommand("unable", token);
     throw new AiReviewError(
@@ -949,12 +1064,87 @@ export class Reviewer implements Validation {
   }
 
   /**
+   * The token that asks the host what a login may do: the job's own, else the
+   * comment token, else `""`, which the lookup refuses on.
+   */
+  async #lookupToken(host: ReviewHost): Promise<string> {
+    const token = this.#env(host.defaultTokenEnv) ?? "";
+    if (token !== "") return token;
+    try {
+      return await this.#resolveCommentToken(host);
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * `decision`, held when it would approve and the host says this run must
+   * not: a push-started review whose author, or anyone who pushed the branch,
+   * the command's access control does not admit. Any other decision asks nothing.
+   */
+  async #heldOnPush(
+    decision: PullDecision,
+    doFetch: typeof fetch,
+  ): Promise<PullDecision> {
+    if (decision.kind !== "approve") return decision;
+    const host = detectReviewHost(this.#env);
+    const hold = host?.pushApprovalHold?.(this.#env);
+    if (host === undefined || hold === undefined) return decision;
+    const token = await this.#lookupToken(host);
+    const reason = await hold(token, decision.head, doFetch);
+    return reason === undefined ? decision : { kind: "held", reason };
+  }
+
+  /**
    * The run's preflight: on a comment-started run, refuse a commenter who may
    * not start a review before any target — a dependency included — has
-   * started (see {@link Validation.preflight}). A no-op on any other run.
+   * started (see {@link Validation.preflight}), and, for an admitted command
+   * the generated workflow lets stand in for the pull request's own review,
+   * re-run that review and set the step's `rerun=true` output. A no-op on any
+   * other run.
    */
   async preflight(context: ValidationContext): Promise<void> {
-    await this.#refuseUnauthorizedCommand(context);
+    if (await this.#refuseUnauthorizedCommand(context)) {
+      await this.#rerunOwnReview(context);
+    }
+  }
+
+  /**
+   * The key of one run's command: the run and the comment that started it.
+   * The authorization verdict and the re-run are each settled once per key,
+   * so every reviewer of the run shares them.
+   */
+  #commandKey(context: ValidationContext): string {
+    return `${runOf(context)}\n${this.#env(REVIEW_COMMENT_ENV) ?? ""}`;
+  }
+
+  /**
+   * For an admitted command on a same-repository pull request, re-run the
+   * pull request's own review, which puts the verdict on the check the pull
+   * request shows, and answer the comment 👍 once the host accepts it. Asked
+   * once per run and command, with the job's own token. Any failure leaves
+   * the run to review the pull request itself.
+   */
+  async #rerunOwnReview(context: ValidationContext): Promise<void> {
+    const host = detectReviewHost(this.#env);
+    const rerun = host?.rerunCommand?.(this.#env);
+    if (host === undefined || rerun === undefined) return;
+    const key = this.#commandKey(context);
+    if (RERUNS.has(key)) return;
+    // The job's own token, never the comment token the lookup can fall back
+    // to: the generated preflight job grants `actions: write` to it alone,
+    // so without it the run reviews the pull request itself, as on any
+    // failure.
+    const token = this.#env(host.defaultTokenEnv) ?? "";
+    const done = rerun(token, this.#fetch ?? fetch);
+    RERUNS.set(key, done);
+    if (!(await done)) return;
+    if (!this.#quiet) {
+      console.log(
+        `[${this.name}] re-ran the pull request's own review; it posts the verdict`,
+      );
+    }
+    await this.#answerCommand("started", token);
   }
 
   /**
@@ -1142,23 +1332,19 @@ export class Reviewer implements Validation {
    * and fail toward keeping findings visible.
    */
   async #verdictCall(
-    provider: Provider,
-    key: string,
-    model: string,
+    routes: StickyRoute,
     prompts: { system: string; user: string },
     allowed: string[],
-    retry: RetryOptions,
   ): Promise<Map<string, Verdict>> {
+    const call = routes.current;
     const result = await callProvider(
-      provider,
-      key,
-      model,
+      call.provider,
+      call.key,
+      call.model,
       prompts.system,
       prompts.user,
       {
-        effort: this.#effort,
-        fetch: this.#fetch,
-        retry,
+        ...this.#callOptions(call),
         schema: {
           json: verdictsJsonSchema(allowed),
           gemini: verdictsGeminiSchema(allowed),
@@ -1166,8 +1352,43 @@ export class Reviewer implements Validation {
         schemaName: "verdicts",
       },
     );
-    this.#budget?.record_(result.usage, model);
+    this.#budget?.record_(
+      result.usage,
+      result.fallback?.route.model ?? call.model,
+    );
+    if (result.fallback !== undefined) routes.fellBack(result.fallback);
     return parseVerdicts(result.text, allowed);
+  }
+
+  /**
+   * The options every provider call of a review shares: where it falls back,
+   * its retries, and the seams. One place, so the assessment and the verdict
+   * calls cannot drift apart in how they reach the model.
+   */
+  #callOptions(route: ReviewRoute): CallOptions {
+    return {
+      effort: this.#effort,
+      fetch: this.#fetch,
+      retry: route.retry,
+      ...(route.fallback !== undefined ? { fallback: route.fallback } : {}),
+      ...(this.#runTool !== undefined ? { runTool: this.#runTool } : {}),
+      ...(this.#installCli !== undefined
+        ? { installCli: this.#installCli }
+        : {}),
+      withheldEnv: this.#withheldNames(),
+    };
+  }
+
+  /**
+   * The variables a CLI provider's tool must not see: the ones named with
+   * {@link withholdEnv}, and those the fallback's key and the comment token
+   * are read from.
+   */
+  #withheldNames(): string[] {
+    return withheldEnvNames(this.#withheldEnv, [
+      this.#fallback?.apiKey_,
+      this.#commentToken,
+    ]);
   }
 
   /**
@@ -1185,12 +1406,7 @@ export class Reviewer implements Validation {
     priorState: ReviewState | undefined,
     shared: readonly StoredFinding[],
     contested: ReadonlySet<string>,
-    call: {
-      provider: Provider;
-      key: string;
-      model: string;
-      retry: RetryOptions;
-    },
+    routes: StickyRoute,
   ): Promise<RewordResult> {
     const result: RewordResult = {
       rewordedFrom: new Map(),
@@ -1274,12 +1490,9 @@ export class Reviewer implements Validation {
     }
     try {
       const verdicts = await this.#verdictCall(
-        call.provider,
-        call.key,
-        call.model,
+        routes,
         buildDedupPrompt(this.#assessment, dedupNotes(plan)),
         DEDUP_VERDICTS,
-        call.retry,
       );
       const { matches, ambiguous } = sameAs(plan, verdicts);
       record(adoptCanonicalIds(findings, matches));
@@ -1385,19 +1598,57 @@ export class Reviewer implements Validation {
    */
   async validate(context: ValidationContext): Promise<void> {
     const seat = this.#seatIn(context);
-    if (seat === undefined) return await this.#validate(context, undefined);
+    const facts: ReviewFacts = {};
+    if (seat === undefined) {
+      const scope: StaleScope = {};
+      // Decided before the report is posted, so its comment can say why a
+      // decision did not go through; a review that never got that far is
+      // decided here, once it has ended.
+      let decided = false;
+      const decideNow = () => {
+        decided = true;
+        return this.#settleDecision(scope, [facts], [this.name]);
+      };
+      try {
+        return await this.#validate(
+          context,
+          undefined,
+          facts,
+          scope,
+          decideNow,
+        );
+      } finally {
+        if (!decided) await this.#settleDecision(scope, [facts], [this.name]);
+      }
+    }
     const { panel } = seat;
     panel.append ||= this.#commentMode === "append";
+    if (this.#approval !== undefined) {
+      // One panel, one decision: it requests changes if any member asks to.
+      panel.approval = new ApprovalSettings().requestChanges(
+        (panel.approval?.requestChanges_() ?? false) ||
+          this.#approval.requestChanges_(),
+      );
+    }
     try {
-      await this.#validate(context, seat);
+      await this.#validate(context, seat, facts, panel);
     } catch (error) {
       // Held back for the last member to raise, so the reviewers after this
       // one still run and the comment carries every verdict.
       panel.errors.push({ name: this.name, error });
     }
+    panel.facts.set(this.name, facts);
     await this.#carryState(seat, context.redact);
     if (!seat.last) return;
     closePanel(panel);
+    // Before the comment, so the comment can say why a decision did not go
+    // through; a request for changes points at the comment posted next.
+    panel.decision = await this.#settleDecision(
+      panel,
+      panel.members.map((name) => panel.facts.get(name) ?? {}),
+      panel.members,
+      panel.approval,
+    );
     let posting: { error: unknown } | undefined;
     try {
       if (panel.sections.size > 0) {
@@ -1415,6 +1666,90 @@ export class Reviewer implements Validation {
     const failure = panel.failure();
     if (failure !== undefined) throw failure;
     if (posting !== undefined) throw posting.error;
+  }
+
+  /**
+   * The host's review decisions on this pull request with the comment token,
+   * or `undefined` — warning why — when there are none to make.
+   */
+  async #pullReviews(): Promise<PullReviews | undefined> {
+    const host = detectReviewHost(this.#env);
+    if (host === undefined) return undefined;
+    if (host.pullReviews === undefined) {
+      if (!this.#warnedUnsupported) {
+        console.warn(
+          `[${this.name}] .approve() is not supported on ${host.label} — ` +
+            "no review decision is submitted",
+        );
+      }
+      this.#warnedUnsupported = true;
+      return undefined;
+    }
+    const token = await this.#resolveCommentToken(host);
+    return host.pullReviews(token, this.#env);
+  }
+
+  /**
+   * Withdraw approvals on commits other than the pull request's head, once
+   * per `scope`, before the review — a push since means no review saw them.
+   * Best-effort: nothing here fails the review.
+   */
+  async #clearStaleDecisions(scope: StaleScope): Promise<void> {
+    if (this.#approval === undefined) return;
+    try {
+      const reviews = await this.#pullReviews();
+      if (reviews !== undefined) {
+        await clearStale(scope, reviews, this.#fetch ?? fetch);
+      }
+    } catch (error) {
+      console.warn(
+        `[${this.name}] could not withdraw stale approvals: ${
+          messageOf(error)
+        }`,
+      );
+    }
+  }
+
+  /**
+   * Submit the run's decision on the pull request from every reviewer's
+   * `facts` — see {@link approve}. Does nothing unless `settings` (this
+   * reviewer's own, or its panel's) asks for it; never throws. Answers why
+   * the decision did not go as the review would have it, for the comment, or
+   * `undefined` when it did.
+   */
+  async #settleDecision(
+    scope: StaleScope,
+    facts: readonly ReviewFacts[],
+    names: readonly string[],
+    settings: ApprovalSettings | undefined = this.#approval,
+  ): Promise<string | undefined> {
+    if (settings === undefined || !this.#speaks) return undefined;
+    try {
+      const reviews = await this.#pullReviews();
+      if (reviews === undefined) return undefined;
+      const doFetch = this.#fetch ?? fetch;
+      // Cleared here too, so a panel whose only approving member is not the
+      // last still clears before it decides — once per scope either way.
+      await clearStale(scope, reviews, doFetch);
+      const problem = await settle(
+        await this.#heldOnPush(
+          decide(facts, await reviews.head(doFetch)),
+          doFetch,
+        ),
+        settings.requestChanges_(),
+        names,
+        reviews,
+        doFetch,
+      );
+      if (problem !== undefined) console.warn(`[${this.name}] ${problem}`);
+      return problem;
+    } catch (error) {
+      const problem = `could not submit its review decision: ${
+        messageOf(error)
+      }`;
+      console.warn(`[${this.name}] ${problem}`);
+      return problem;
+    }
   }
 
   /**
@@ -1476,10 +1811,19 @@ export class Reviewer implements Validation {
   async #validate(
     context: ValidationContext,
     seat: PanelSeat | undefined,
+    facts: ReviewFacts,
+    scope: StaleScope,
+    decideNow?: () => Promise<string | undefined>,
   ): Promise<void> {
     const provider = this.#provider;
     if (provider === undefined) {
       throw new AiReviewError("a provider is required; call .provider(...)");
+    }
+    if (this.#approval !== undefined && !this.#speaks) {
+      throw new AiReviewError(
+        `${this.name}: .approve() posts its decision as the reviewer's ` +
+          "comment does; call .comment() and do not set .quiet()",
+      );
     }
     // A comment command from someone who may not start a review ends here,
     // before a key is spent or a reaction goes on the pull request.
@@ -1488,12 +1832,13 @@ export class Reviewer implements Validation {
     // the verdict an earlier run left rather than letting it stand for this
     // commit.
     const finish = await this.#startProgress(runOf(context));
+    await this.#clearStaleDecisions(scope);
     // Anything that escapes the review — the gate tripping, an error under
     // `onError("fail")` — is a failed review.
     let outcome: ReviewOutcome = "failed";
     let unreviewed = false;
     try {
-      outcome = await this.#review(context, provider, seat);
+      outcome = await this.#review(context, provider, seat, facts, decideNow);
     } finally {
       unreviewed = await finish(outcome);
     }
@@ -1510,10 +1855,20 @@ export class Reviewer implements Validation {
    */
   async #review(
     context: ValidationContext,
-    provider: Provider,
+    primary: Provider,
     seat: PanelSeat | undefined,
+    facts: ReviewFacts,
+    decideNow?: () => Promise<string | undefined>,
   ): Promise<ReviewOutcome> {
-    const key = resolveKey(this.#apiKey);
+    const routing = resolveRoute(
+      {
+        provider: primary,
+        key: resolveKey(this.#apiKey),
+        model: this.#model ?? DEFAULT_MODELS[primary],
+      },
+      resolveFallback(this.#fallback),
+    );
+    const { provider, key, model } = routing.route;
     if (key === "") {
       if (this.#skipIfKeyMissing) {
         await this.#reportSkip(
@@ -1526,7 +1881,6 @@ export class Reviewer implements Validation {
       }
       throw new AiReviewError("an API key is required; call .apiKey(...)");
     }
-    const model = this.#model ?? DEFAULT_MODELS[provider];
     if (!this.#quiet) {
       console.log(reviewStartLine(this.name, {
         target: context.target,
@@ -1569,8 +1923,20 @@ export class Reviewer implements Validation {
       );
       return "passed";
     }
+    // A panel member records its head whether or not it set `.approve()`: the
+    // panel decides for all of its members when any one of them did.
+    if (this.#approval !== undefined || seat !== undefined) {
+      facts.head = this.#diff.text_() === undefined
+        ? await reviewedHead(this.#run(), this.#env, resolved.headRef)
+        : undefined;
+    }
+    // A changed file the include and exclude globs left out was not reviewed.
+    let complete = fileSectionCount(diff) ===
+      fileSectionCount(resolved.diff);
     if (this.#maxDiffTokens !== undefined) {
+      const whole = diff;
       diff = truncate(diff, this.#maxDiffTokens);
+      complete &&= diff === whole;
     }
 
     // Extra context for a deeper review: the conventions document and the
@@ -1676,22 +2042,39 @@ export class Reviewer implements Validation {
         console.warn(retryLine(this.name, info));
       },
     };
+    // Every call of this review goes the same way: the primary route, falling
+    // back to the same backup, and to the backup alone once it has answered.
+    const routes = new StickyRoute(
+      primary,
+      {
+        ...routing.route,
+        retry,
+        ...(routing.fallback !== undefined
+          ? { fallback: routing.fallback }
+          : {}),
+      },
+      (note) => {
+        if (!this.#quiet) console.warn(`[${this.name}] ${note}`);
+      },
+    );
+    if (routing.substituted !== undefined) {
+      routes.fellBack(routing.substituted);
+    }
     // Cost cache: an identical review (same provider, model, effort, and prompt)
     // reuses the prior response instead of paying for another call.
     let call: CachedResult<Assessment> | BudgetExhausted;
     try {
+      const route = routes.current;
       call = await cachedCall({
-        provider,
-        key,
-        model,
+        provider: route.provider,
+        key: route.key,
+        model: route.model,
         system,
         user,
         parse: parseAssessment,
         cache: this.#cache,
         budget: this.#budget,
-        effort: this.#effort,
-        fetch: this.#fetch,
-        retry,
+        ...this.#callOptions(route),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1720,6 +2103,7 @@ export class Reviewer implements Validation {
       );
       return "skipped";
     }
+    if (call.fallback !== undefined) routes.fellBack(call.fallback);
     const assessment = call.value;
     const usage = call.usage;
     const fromCache = call.fromCache;
@@ -1742,7 +2126,7 @@ export class Reviewer implements Validation {
         discussion.priorState,
         discussion.shared,
         contestedPrior,
-        { provider, key, model, retry },
+        routes,
       );
 
     // Sticky dismissals: a finding dismissed in an earlier discussion round is
@@ -1942,12 +2326,9 @@ export class Reviewer implements Validation {
             };
           });
           const verdicts = await this.#verdictCall(
-            provider,
-            key,
-            model,
+            routes,
             buildVerifyPrompt(this.#assessment, candidates, diff, extras),
             ["confirmed", "refuted", "uncertain"],
-            retry,
           );
           const kept: AssessmentFinding[] = [];
           for (const finding of assessment.findings) {
@@ -2054,12 +2435,9 @@ export class Reviewer implements Validation {
             });
           }
           const verdicts = await this.#verdictCall(
-            provider,
-            key,
-            model,
+            routes,
             buildAdjudicatePrompt(this.#assessment, notes, diff),
             ["upheld", "dismissed"],
-            retry,
           );
           // A contested finding the model returned no verdict for stays open —
           // but say so, otherwise a hedging model silently swallows the whole
@@ -2331,6 +2709,29 @@ export class Reviewer implements Validation {
       );
     await this.#reactOnReplies(replies);
     const gate = gateTrips(assessment, this.#gate);
+    facts.findings = assessment.findings.length;
+    // Every finding a maintainer accepted on this pull request, in any round:
+    // the ones recorded before (this reviewer's and its peers') and this
+    // round's. A finding accepted last round is not reported again, so this
+    // round's alone would let the next run approve around it. A finding
+    // dismissed on a rebuttal is resolved, like a fixed one, and not counted.
+    facts.accepted = new Set([
+      ...[...dismissedKnown.values()]
+        .filter((prior) => prior.status === "accepted")
+        .map((prior) => prior.id),
+      // Keyed by id alone, as the stored records are: an accepted finding is
+      // matched by its id, so this round's always carry one.
+      ...dismissed.flatMap((entry) =>
+        entry.accepted === true && entry.finding.id !== undefined
+          ? [entry.finding.id]
+          : []
+      ),
+    ]);
+    facts.complete = complete;
+    facts.tripped = gate.tripped;
+    // A reviewer alone decides now, so its comment can say why a decision
+    // did not go through; a panel decides once every member has reported.
+    const decision = await decideNow?.();
     await this.#report(
       assessment,
       context.target,
@@ -2345,10 +2746,19 @@ export class Reviewer implements Validation {
         ...(refuted.length > 0 ? { refuted } : {}),
         ...(dismissed.length > 0 ? { dismissed } : {}),
         ...(fixed.length > 0 ? { fixed } : {}),
-        ...(reword.notes.length + runNotes.length + threadNotes.length > 0
-          ? { notes: [...reword.notes, ...runNotes, ...threadNotes] }
+        ...(routes.notes.length + reword.notes.length + runNotes.length +
+              threadNotes.length > 0
+          ? {
+            notes: [
+              ...routes.notes,
+              ...reword.notes,
+              ...runNotes,
+              ...threadNotes,
+            ],
+          }
           : {}),
         discussion: discussion !== undefined,
+        ...(decision !== undefined ? { decision } : {}),
         ...(discussion !== undefined && mention !== undefined
           ? {
             commands: {

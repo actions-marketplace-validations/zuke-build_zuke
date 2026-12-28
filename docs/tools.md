@@ -20,9 +20,10 @@ await CmdTasks.exec("git", (s) => s.args("rev-parse", "HEAD"));
 ```
 
 Every settings object also supports `.env()`, `.cwd()`, `.noThrow()`,
-`.quiet()`, `.toolPath()` (binary override) and `.args()` (escape hatch for
-flags without a typed option). Awaiting a task resolves to the same
-`CommandOutput` the shell `$` produces.
+`.quiet()`, `.toolPath()` (binary override), `.args()` (escape hatch for flags
+without a typed option) and `.stdoutToFile()` (write the tool's stdout to a
+file, the shell's `>`; see [the shell docs](./shell.md)). Awaiting a task
+resolves to the same `CommandOutput` the shell `$` produces.
 
 Need the binary itself? A build can fetch a pinned, checksum-verified CLI and
 hand its path to `.toolPath(...)` — see
@@ -55,7 +56,7 @@ actually spawn (the resolved shim or the bare fallback) for diagnostics.
 
 | Package                | Tasks                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@zuke/deno`           | `run`, `test`, `check`, `fmt`, `lint`, `cache`, `coverage`, `task`, `doc`, `install`, `publish`; `DenoDeployTasks` (`deploy`, `create`, `env*`, `logs`, `deploymentsList`, `appsList`, `appsGet`, `orgsList`, `whoami`)                                                                                                                                                                                                                                                 |
+| `@zuke/deno`           | `run`, `test`, `check`, `fmt`, `lint`, `cache`, `coverage`, `task`, `doc`, `install`, `publish`; `DenoDeployTasks` (until Deno Deploy closes, about April 2027: `deploy`, `create`, `env*`, `logs`, `deploymentsList`, `appsList`, `appsGet`, `orgsList`, `whoami`)                                                                                                                                                                                                     |
 | `@zuke/npm`            | `install`, `ci`, `run`, `exec`, `publish`, `version`                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `@zuke/npx`            | `npx`                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `@zuke/bun`            | `install`, `add`, `remove`, `run`, `x`, `test`                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -90,6 +91,7 @@ actually spawn (the resolved shim or the bare fallback) for diagnostics.
 | `@zuke/tsc`            | `tsc`, `build`                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `@zuke/tsc-alias`      | `run`                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `@zuke/tsdown`         | `build`, `migrate`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `@zuke/astro`          | `dev`, `build`, `preview`, `check`, `sync`, `add`, `info`, `stop`, `status`, `logs`                                                                                                                                                                                                                                                                                                                                                                                     |
 | `@zuke/nest`           | `new`, `generate`, `build`, `start`, `info`                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `@zuke/openapi-ts`     | `generate`                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `@zuke/orval`          | `generate`                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -158,6 +160,10 @@ zuke doc deno --filter DenoTasks   # extra flags pass through to deno doc
 
 A bare name resolves to `jsr:@zuke/<name>`; an explicit `jsr:`/`npm:`/`https:`
 specifier or a file path is used as-is.
+
+`zuke doc` shells out to `deno doc`, so it needs `deno` on `PATH`. Without it,
+read the package's README on npm or JSR, whose `## API` section carries the same
+signatures.
 
 `NpmTasks.run` covers workspaces both ways: `.workspace("app")` for one, and
 `.workspaces()` for every workspace (compose with `.ifPresent()` to skip those

@@ -1,15 +1,15 @@
 # Examples
 
 Small, complete projects you can copy into your own repository. Each folder is a
-repo in miniature — its own `zuke.ts`, `zuke.json` and README — and runs from
+repo in miniature — its own `build.ts`, `zuke.json` and README — and runs from
 its own directory with the `zuke` CLI, which finds the `zuke.json` beside the
 build and runs it:
 
 ```sh
-deno install -A -g -n zuke jsr:@zuke/cli   # once
-cd examples/deno-library
-zuke --list                                # what the build can do
-zuke                                       # run its default target
+npm install -g @zuke-build/cli   # once
+cd examples/node-app
+zuke --list                      # what the build can do
+zuke                             # run its default target
 ```
 
 Other ways to install the CLI — Homebrew, Chocolatey, a signed binary — are in
@@ -24,20 +24,22 @@ Other ways to install the CLI — Homebrew, Chocolatey, a signed binary — are 
 | [`release-library`](./release-library) | Release a small library: bump, tag, push, GitHub release with generated notes, publish.                                   |
 | [`scripts-to-zuke`](./scripts-to-zuke) | The same `scripts/release.sh` three ways: bash, the `$` shell with no build class, and targets.                           |
 
-Inside this repository the `jsr:@zuke/*` imports resolve to the workspace, so
-the examples always match the source you are reading, and `./zuke examplesCheck`
-type-checks every example and lists its targets on every CI run. Copied
-elsewhere, the same imports resolve to the published packages.
+Inside this repository the bare `@zuke/*` imports resolve to the workspace, on
+Node and on Deno alike, so the examples always match the source you are reading.
+`./zuke examplesCheck` type-checks every example, lists its targets and verifies
+its pipeline files on every CI run, on Node on Linux, macOS and Windows.
 
-These inline `jsr:` specifiers are the one place the docs still use them, and
-deliberately so: an example carries no `deno.json`, and giving it one would cut
-it out of the workspace — Deno then ignores the parent workspace config, and the
-gate above would check the examples against the _published_ packages instead of
-the source in this repository. Everywhere else, `@zuke/*` is imported by bare
-specifier and declared in `deno.json`, because Deno's default lint set rejects
-an inline specifier under `no-import-prefix`.
+An example carries no `deno.json`, and no `package.json` that declares Zuke:
+giving it one would cut it out of the workspace, and the gate would check it
+against the _published_ packages instead of the source in this repository. So
+when you copy an example, run `zuke setup` in the copy. It adds the `./zuke`
+launcher and the manifest that declares `@zuke/core`, and leaves the existing
+`build.ts` alone. Then run `zuke add <name>` for each other package the build
+imports, such as `zuke add npm`.
 
-So when you copy an example, run `zuke setup` in the copy. It adds the `./zuke`
-launcher and a `deno.json` — including the `imports` entries — and leaves the
-existing `zuke.ts` alone; switch its imports to the bare `@zuke/…` form
-afterwards and `deno task lint` stays clean.
+Setup keeps the runtime the copy's `zuke.json` names. `node-app` and
+`canary-release` say `"runtime": "node"`, so a copy is a Node project with a
+`package.json`. `deno-library`, `release-library`, `ci-only` and
+`scripts-to-zuke` build Deno code with `DenoTasks`, so their `zuke.json` names
+no runtime and a copy stays on Deno, with a `deno.json`. Builds on Deno are
+supported until October 2027; `zuke setup --runtime node` moves one to Node.

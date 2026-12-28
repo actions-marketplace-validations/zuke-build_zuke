@@ -140,7 +140,7 @@ Audit:
 
 `buildId` is the run's **origin**: `ZUKE_BUILD_ID`, else `GITHUB_REPOSITORY`,
 resolved once when the run is created. It says which build a run belongs to when
-a store is shared, because the class name above cannot — a `zuke.ts` templated
+a store is shared, because the class name above cannot — a `build.ts` templated
 across services shares its name, its target names and its graph. Every recovery
 path compares it and touches a run only when the two origins agree; an absent
 one on either side abstains rather than refusing, so records written before the
@@ -212,8 +212,7 @@ force was written. `zuke runs show` prints every override, and over
 
 A record also carries an append-only `events` array — the **audit trail** of
 [MCP](./mcp.md) tool calls against the run (time, tool, actor, outcome, redacted
-args). It is empty for a plain run and populated by the MCP server;
-`zuke runs
+args). It is empty for a plain run and populated by the MCP server; `zuke runs
 show` prints it.
 
 ## Per-target state — `ctx.state`
@@ -301,9 +300,8 @@ Talks to an HTTP service you host, using ETags for optimistic concurrency. This
 is the production path: point several machines (CI, developers) at one service
 and they share run state. The one-page contract is in
 [the state HTTP API](./state-api.md), and the
-[conformance kit](./state-api.md#notes-for-implementers)
-(`deno run -A jsr:@zuke/core/conformance --url …`) verifies your backend against
-it — don't re-derive correctness from the prose.
+[conformance kit](./state-api.md#notes-for-implementers) verifies your backend
+against it — don't re-derive correctness from the prose.
 
 ```ts
 import { HttpStateStore } from "@zuke/core";
@@ -325,6 +323,22 @@ const store = new HttpStateStore({ url: "https://zuke-state.internal", token });
 > there is no path to sit on — and a deliberate plaintext endpoint elsewhere is
 > reachable with `ZUKE_ALLOW_INSECURE_URL=1`. The same rule and the same opt-out
 > apply to `ZUKE_REGISTRY_URL` and `ZUKE_REMOTE_CACHE_URL`.
+>
+> **Write access to the store is the power to run the build.** A run record is
+> not only a log: `zuke resume`, `resume --check`, `zuke cancel` and the reap
+> sweep read it back as their instructions. Whoever can write a build's records
+> can therefore make its next resume run the build's real target bodies with
+> **any non-secret parameter values** they choose, and can mark an approval gate
+> `succeeded` (or its signal delivered) so the human gate is skipped. The
+> record's `buildId` is a self-asserted string, not an authenticated identity.
+> What a record **cannot** supply is a `.secret()` value: a resume and a
+> cancellation ignore any `params` key naming a secret parameter (or no declared
+> parameter at all), so secrets always re-resolve from the environment. Grant
+> write access to the store exactly as you would grant the right to run the
+> build, and on a pooled HTTP service **scope each bearer token to one build's
+> URL prefix** — a token that can write another build's prefix can drive that
+> build's resumes. (Zuke does not yet carry a build identity in the protocol or
+> sign records, so this scoping is the server's job.)
 
 ## Concurrency & compare-and-swap
 
@@ -354,11 +368,10 @@ exhaust the writer's retry budget, the last attempt's mutation is discarded
 along with the base it was applied to. And a mutation that was merely _held_ in
 memory is lost the moment a conflict replaces the record it was waiting in: the
 write that was going to carry it is the one that just conflicted, and the
-freshly read base has never seen it. Either way the writer sets
-**`degraded: true`** on the record, and the next write that _does_ land persists
-the flag (the failing write, by definition, could not carry it).
-`zuke runs show` prints it. So `degraded` means exactly one thing: **a mutation
-was permanently lost.**
+freshly read base has never seen it. Either way the writer sets **`degraded:
+true`** on the record, and the next write that _does_ land persists the flag
+(the failing write, by definition, could not carry it). `zuke runs show` prints
+it. So `degraded` means exactly one thing: **a mutation was permanently lost.**
 
 The concrete consequence is a target that succeeded but is still recorded
 `running` or `pending`. A resume trusts the record as written and re-runs every
@@ -447,10 +460,10 @@ so an accidental bare `prune` never wipes the store.
 
 Who owns retention depends on the backend. The **filesystem** store is dev-grade
 and single-host, so it owns its pruning through this CLI. For the **HTTP**
-backend, retention is the **server's** job (a TTL or scheduled sweep) —
-`GET /runs` takes a `limit` so large stores stay listable, and
-`DELETE /runs/:id` (which `prune` drives) is an optional endpoint a hosted store
-implements only if it wants the CLI to prune it too. See
+backend, retention is the **server's** job (a TTL or scheduled sweep) — `GET
+/runs` takes a `limit` so large stores stay listable, and `DELETE /runs/:id`
+(which `prune` drives) is an optional endpoint a hosted store implements only if
+it wants the CLI to prune it too. See
 [the state HTTP API](./state-api.md#notes-for-implementers).
 
 ## API stability

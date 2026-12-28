@@ -13,9 +13,9 @@ The client is dependency-free and talks plain HTTP, so any stack can serve it.
 ## Conventions
 
 - **Base URL.** Configured on the client; every path below is relative to it.
-- **Auth.** If a token is configured, every request carries
-  `Authorization: Bearer <token>`. The service should reject unauthenticated
-  requests with `401`.
+- **Auth.** If a token is configured, every request carries `Authorization:
+  Bearer <token>`. The service should reject unauthenticated requests with
+  `401`.
 - **Body.** A run record is JSON, exactly the shape in
   [Durable run state](./state.md#the-run-record). The service should store it
   verbatim and return it verbatim.
@@ -156,9 +156,8 @@ and only loses the listing.
 
 ### `POST /locks/:key`
 
-Acquire. Body `{ holder, ttlMs }`, where `holder` is
-`{ actor?, runId?, target?, at }` — descriptive only, never an authorization
-input.
+Acquire. Body `{ holder, ttlMs }`, where `holder` is `{ actor?, runId?, target?,
+at }` — descriptive only, never an authorization input.
 
 - `201 { "token": "…" }` — acquired.
 - `409 { … }` — already held; the body is the **current holder**, which the
@@ -167,8 +166,8 @@ input.
 
 ### `PUT /locks/:key`
 
-Renew (the heartbeat). Body `{ token, ttlMs }`; extend the deadline to
-`now + ttlMs` only when `token` matches the current holder.
+Renew (the heartbeat). Body `{ token, ttlMs }`; extend the deadline to `now +
+ttlMs` only when `token` matches the current holder.
 
 - `204`/`200` — renewed.
 - `409` or `404` — the token no longer holds the lock. **Not an error:** the
@@ -240,6 +239,10 @@ client validates every summary and does not re-sort.
   readable by every local process and lands in the transcript of whatever
   invoked the kit.
 
+  On Node, call `checkStateStore` and `checkBuildRegistry` from
+  `@zuke/core/conformance` in a test instead; the command above is the Deno
+  form.
+
   It exits `0` when every scenario passes and `1` (naming the failures) when one
   does not. A backend that passes is compatible with `HttpStateStore` /
   `HttpBuildRegistry`; one that violates CAS fails loudly.
@@ -256,8 +259,18 @@ client validates every summary and does not re-sort.
   the minimum; a store that already does optimistic concurrency (e.g. a
   k8s-annotation store with resource versions) maps onto it directly.
 - **Secrets.** Records never contain secret parameters (Zuke excludes them
-  before sending), but treat the store as sensitive: it holds non-secret
-  parameters, target metadata, and actor identity.
+  before sending, and ignores a record's value for one when it reads the record
+  back), but treat the store as sensitive: it holds non-secret parameters,
+  target metadata, and actor identity.
+- **Write access is execution control.** A resume or cancellation acts on what
+  the record says: its non-secret parameter values, which targets already
+  succeeded, and which signals were delivered. A client that can write a build's
+  records can make that build's next resume run with chosen non-secret
+  parameters and with its approval gates satisfied. On a service shared by
+  several builds, **scope each bearer token to one build's URL prefix**; one
+  token across all of them lets any build drive another's resumes. See
+  [state.md](./state.md#httpstatestore--hosted-service-for-production) for the
+  full statement.
 - **Transport security.** Terminate TLS and enforce authn/authz in front of the
   service as you would any internal API; the client provides the bridge, not a
   gateway.

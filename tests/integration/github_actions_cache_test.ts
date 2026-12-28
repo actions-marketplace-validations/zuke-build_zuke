@@ -9,10 +9,11 @@
  * file runs in its own process.
  */
 
-import { assertEquals } from "../../packages/core/tests/_assert.ts";
-import { Build, target } from "../../packages/core/mod.ts";
+import { test } from "../_testing.ts";
+import { assertEquals } from "../_assert.ts";
+import { Build, EnvTasks, FileTasks, target } from "../../packages/core/mod.ts";
 import { runCli, withStateDir } from "./_harness.ts";
-import { withTempCwd } from "../../packages/core/tests/_temp.ts";
+import { withTempCwd } from "../_temp.ts";
 
 const RESULTS_URL = "https://results.test/";
 const SERVICE =
@@ -55,22 +56,22 @@ function fakeService(): {
   return { fetch: fetchFn, blobs };
 }
 
-Deno.test("the GitHub Actions cache store restores outputs on a fresh checkout", async () => {
+test("the GitHub Actions cache store restores outputs on a fresh checkout", async () => {
   await withStateDir(async () => {
     await withTempCwd(async (dir) => {
       const service = fakeService();
       const realFetch = globalThis.fetch;
       globalThis.fetch = service.fetch;
-      Deno.env.set("ACTIONS_RUNTIME_TOKEN", "runtime-token");
-      Deno.env.set("ACTIONS_RESULTS_URL", RESULTS_URL);
+      EnvTasks.set("ACTIONS_RUNTIME_TOKEN", "runtime-token");
+      EnvTasks.set("ACTIONS_RESULTS_URL", RESULTS_URL);
       try {
-        await Deno.writeTextFile(`${dir}/input.txt`, "v1");
+        await FileTasks.writeText(`${dir}/input.txt`, "v1");
         const log: string[] = [];
         class B extends Build {
           build = target().inputs("input.txt").outputs("out.txt").executes(
             async () => {
               log.push("build");
-              await Deno.writeTextFile("out.txt", "built");
+              await FileTasks.writeText("out.txt", "built");
             },
           );
         }
@@ -81,17 +82,17 @@ Deno.test("the GitHub Actions cache store restores outputs on a fresh checkout",
         assertEquals(service.blobs.size, 1); // the first run uploaded an entry
 
         // A fresh checkout: no local cache, no output, the service still populated.
-        await Deno.remove(`${dir}/.zuke`, { recursive: true });
-        await Deno.remove(`${dir}/out.txt`);
+        await FileTasks.remove(`${dir}/.zuke`, { recursive: true });
+        await FileTasks.remove(`${dir}/out.txt`);
 
         const second = await runCli(B, ["build"]);
         assertEquals(second.code, 0);
         assertEquals(log, ["build"]); // restored, body not re-run
-        assertEquals(await Deno.readTextFile(`${dir}/out.txt`), "built");
+        assertEquals(await FileTasks.readText(`${dir}/out.txt`), "built");
       } finally {
         globalThis.fetch = realFetch;
-        Deno.env.delete("ACTIONS_RUNTIME_TOKEN");
-        Deno.env.delete("ACTIONS_RESULTS_URL");
+        EnvTasks.delete("ACTIONS_RUNTIME_TOKEN");
+        EnvTasks.delete("ACTIONS_RESULTS_URL");
       }
     });
   });

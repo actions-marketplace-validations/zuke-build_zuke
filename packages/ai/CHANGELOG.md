@@ -1,5 +1,89 @@
 # Changelog
 
+## [2.19.1](https://github.com/zuke-build/zuke/compare/ai-v2.19.0...ai-v2.19.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ai:** show the reviewer nested generics as written ([#1335](https://github.com/zuke-build/zuke/issues/1335)) ([f338b4a](https://github.com/zuke-build/zuke/commit/f338b4ab07d51a4979368c5a01cea50cb41b5ccb))
+
+## [2.19.0](https://github.com/zuke-build/zuke/compare/ai-v2.18.1...ai-v2.19.0) (2026-12-12)
+
+
+### Features
+
+* **ai:** let a trusted push review approve, one review per PR at a time ([#1319](https://github.com/zuke-build/zuke/issues/1319)) ([7aa891b](https://github.com/zuke-build/zuke/commit/7aa891b0d42fb2c031bb1490ce554eff1dd6f063))
+
+## [2.18.1](https://github.com/zuke-build/zuke/compare/ai-v2.18.0...ai-v2.18.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ai:** skip review decisions on the token's own pull request ([#1300](https://github.com/zuke-build/zuke/issues/1300)) ([d8e071c](https://github.com/zuke-build/zuke/commit/d8e071c7f3c7a578542441a3ad1e5804adb4d050))
+
+## [2.18.0](https://github.com/zuke-build/zuke/compare/ai-v2.17.1...ai-v2.18.0) (2026-12-08)
+
+
+### Features
+
+* **ai:** let a clean AI review approve the pull request ([#1295](https://github.com/zuke-build/zuke/issues/1295)) ([2b90ac2](https://github.com/zuke-build/zuke/commit/2b90ac2781993ca833d831e1de8e689e19823192))
+
+## [2.17.1](https://github.com/zuke-build/zuke/compare/ai-v2.17.0...ai-v2.17.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **ai:** give only the re-run its own job with actions: write ([#1292](https://github.com/zuke-build/zuke/issues/1292)) ([492db5c](https://github.com/zuke-build/zuke/commit/492db5c41f408748f416c6d30610da9ac411ecfc))
+
+## [2.17.0](https://github.com/zuke-build/zuke/compare/ai-v2.16.0...ai-v2.17.0) (2026-12-07)
+
+
+### Features
+
+* **ai:** re-run a command's pull request review in code, not in the workflow YAML ([#1287](https://github.com/zuke-build/zuke/issues/1287)) ([755df63](https://github.com/zuke-build/zuke/commit/755df63d706f14da4c3c7e692d4ffaed30e5155f))
+
+## [2.16.0](https://github.com/zuke-build/zuke/compare/ai-v2.15.0...ai-v2.16.0) (2026-12-07)
+
+
+### Features
+
+* **ai:** review with a Claude subscription through the Claude Code CLI ([#1281](https://github.com/zuke-build/zuke/issues/1281)) ([51adb55](https://github.com/zuke-build/zuke/commit/51adb555fdb7f6d9e9d13fd359fc1a4e51179ee9))
+
+## [2.15.0](https://github.com/zuke-build/zuke/compare/ai-v2.14.0...ai-v2.15.0) (2026-11-28)
+
+
+### Features
+
+* **core:** relaunch registered Node builds with Node, and drop Deno-only wording from the CLI and review jobs ([#1242](https://github.com/zuke-build/zuke/issues/1242)) ([13a736e](https://github.com/zuke-build/zuke/commit/13a736ed276d90d768a6bb4b941734956d5d7952))
+
+## [2.14.0](https://github.com/zuke-build/zuke/compare/ai-v2.13.2...ai-v2.14.0) (2026-11-27)
+
+
+### Features
+
+* **ai:** the review command re-runs the pull request's own review ([#1229](https://github.com/zuke-build/zuke/issues/1229)) ([403b1ae](https://github.com/zuke-build/zuke/commit/403b1ae7fef8949394608d6a97d7ced16a5b471b))
+
+## [2.13.2](https://github.com/zuke-build/zuke/compare/ai-v2.13.1...ai-v2.13.2) (2026-11-24)
+
+
+### Bug Fixes
+
+* release the wrappers the Node binary embeds, now that they run on Node ([#1139](https://github.com/zuke-build/zuke/issues/1139)) ([ca08239](https://github.com/zuke-build/zuke/commit/ca082392f2b51c6b26aaf9baa8eb86e61d7a9497))
+
+## [2.13.1](https://github.com/zuke-build/zuke/compare/ai-v2.13.0...ai-v2.13.1) (2026-11-18)
+
+
+### Bug Fixes
+
+* **ai:** default to current models and read a thinking Claude reply ([#1049](https://github.com/zuke-build/zuke/issues/1049)) ([4e4c557](https://github.com/zuke-build/zuke/commit/4e4c557a1fc35466c48a203306233d8f32837d0a))
+
+## [2.13.0](https://github.com/zuke-build/zuke/compare/ai-v2.12.1...ai-v2.13.0) (2026-11-03)
+
+
+### Features
+
+* **ai:** AiTasks, the reviewers as a task a worker reaches through tool.call ([#959](https://github.com/zuke-build/zuke/issues/959)) ([f87a916](https://github.com/zuke-build/zuke/commit/f87a916d28a4102de9e72a410b732331b67c025b))
+
 ## [2.12.1](https://github.com/zuke-build/zuke/compare/ai-v2.12.0...ai-v2.12.1) (2026-10-06)
 
 

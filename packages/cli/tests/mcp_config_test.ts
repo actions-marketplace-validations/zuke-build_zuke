@@ -1,8 +1,10 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals } from "../../core/tests/_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals } from "../../../tests/_assert.ts";
 import {
+  binaryMcpEntry,
   MCP_CONFIG_FILE,
   MCP_SERVER_NAME,
   mcpServerEntry,
@@ -16,16 +18,24 @@ function documentOf(text: string): Record<string, unknown> {
   return config.state === "unparseable" ? {} : config.document;
 }
 
-Deno.test("mcpServerEntry launches the build's server, read-only by default", () => {
-  assertEquals(mcpServerEntry(false), {
+test("mcpServerEntry launches the build's server, read-only by default", () => {
+  assertEquals(mcpServerEntry(false, "zuke.ts"), {
     command: "deno",
     args: ["run", "-A", "zuke.ts", "mcp"],
   });
-  assertEquals(mcpServerEntry(true).args.at(-1), "--allow-run");
+  assertEquals(mcpServerEntry(true, "zuke.ts").args.at(-1), "--allow-run");
 });
 
-Deno.test("mergeMcpConfig writes a fresh file with just the zuke server", () => {
-  const text = mergeMcpConfig({}, false);
+test("mcpServerEntry registers the compiled zuke when it is the one asked", () => {
+  assertEquals(binaryMcpEntry(false), { command: "zuke", args: ["mcp"] });
+  assertEquals(binaryMcpEntry(true), {
+    command: "zuke",
+    args: ["mcp", "--allow-run"],
+  });
+});
+
+test("mergeMcpConfig writes a fresh file with just the zuke server", () => {
+  const text = mergeMcpConfig({}, mcpServerEntry(false, "zuke.ts"));
   assertEquals(text.endsWith("\n"), true);
   assertEquals(JSON.parse(text), {
     mcpServers: {
@@ -34,12 +44,14 @@ Deno.test("mergeMcpConfig writes a fresh file with just the zuke server", () => 
   });
 });
 
-Deno.test("mergeMcpConfig keeps other servers and top-level keys", () => {
+test("mergeMcpConfig keeps other servers and top-level keys", () => {
   const existing = {
     mcpServers: { github: { command: "gh-mcp", args: [] } },
     other: { kept: true },
   };
-  const merged = JSON.parse(mergeMcpConfig(existing, true));
+  const merged = JSON.parse(
+    mergeMcpConfig(existing, mcpServerEntry(true, "zuke.ts")),
+  );
   assertEquals(merged.other, { kept: true });
   assertEquals(merged.mcpServers.github, { command: "gh-mcp", args: [] });
   assertEquals(merged.mcpServers.zuke.args.at(-1), "--allow-run");
@@ -47,19 +59,28 @@ Deno.test("mergeMcpConfig keeps other servers and top-level keys", () => {
   assertEquals(Object.keys(existing.mcpServers), ["github"]);
 });
 
-Deno.test("mergeMcpConfig replaces an existing zuke entry", () => {
-  const existing = documentOf(mergeMcpConfig({}, true));
-  const merged = JSON.parse(mergeMcpConfig(existing, false));
+test("mergeMcpConfig replaces an existing zuke entry", () => {
+  const existing = documentOf(
+    mergeMcpConfig({}, mcpServerEntry(true, "zuke.ts")),
+  );
+  const merged = JSON.parse(
+    mergeMcpConfig(existing, mcpServerEntry(false, "zuke.ts")),
+  );
   assertEquals(merged.mcpServers.zuke.args.includes("--allow-run"), false);
 });
 
-Deno.test("mergeMcpConfig replaces a non-object mcpServers", () => {
-  const merged = JSON.parse(mergeMcpConfig({ mcpServers: "nope" }, false));
+test("mergeMcpConfig replaces a non-object mcpServers", () => {
+  const merged = JSON.parse(
+    mergeMcpConfig({ mcpServers: "nope" }, mcpServerEntry(false, "zuke.ts")),
+  );
   assertEquals(Object.keys(merged.mcpServers), ["zuke"]);
 });
 
-Deno.test("parseMcpConfig classifies .mcp.json text", () => {
-  assertEquals(parseMcpConfig(mergeMcpConfig({}, false)).state, "present");
+test("parseMcpConfig classifies .mcp.json text", () => {
+  assertEquals(
+    parseMcpConfig(mergeMcpConfig({}, mcpServerEntry(false, "zuke.ts"))).state,
+    "present",
+  );
   // A customised but well-formed entry is present: it is kept without --force.
   assertEquals(
     parseMcpConfig(
@@ -88,12 +109,21 @@ Deno.test("parseMcpConfig classifies .mcp.json text", () => {
   assertEquals(parseMcpConfig(""), { state: "unparseable" });
 });
 
-Deno.test("parseMcpConfig hands the whole document to the merge", () => {
+test("parseMcpConfig hands the whole document to the merge", () => {
   const document = documentOf('{"mcpServers":{"a":{}},"b":1}');
   assertEquals(document, { mcpServers: { a: {} }, b: 1 });
 });
 
-Deno.test("the file and server names are the ones clients look for", () => {
+test("the file and server names are the ones clients look for", () => {
   assertEquals(MCP_CONFIG_FILE, ".mcp.json");
   assertEquals(MCP_SERVER_NAME, "zuke");
+});
+
+test("mcpServerEntry runs the build file it is given", () => {
+  assertEquals(mcpServerEntry(false, "build.ts").args, [
+    "run",
+    "-A",
+    "build.ts",
+    "mcp",
+  ]);
 });

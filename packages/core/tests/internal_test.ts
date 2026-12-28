@@ -1,11 +1,16 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertRejects } from "./_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
 import {
   defaultReadEnv,
   delay,
   envFlag,
+  isAlreadyExists,
+  isBusy,
+  isNotFound,
+  isPermissionDenied,
   messageOf,
   readFileOrNull,
   readTextOrNull,
@@ -15,21 +20,22 @@ import {
   writeFileEnsuringDir,
   writeTextEnsuringDir,
 } from "../src/internal.ts";
-import { withTemp } from "./_temp.ts";
+import { withTemp, withTempCwd } from "../../../tests/_temp.ts";
+import { EnvTasks, FileTasks } from "../mod.ts";
 
-Deno.test("messageOf reads an Error's message, else stringifies", () => {
+test("messageOf reads an Error's message, else stringifies", () => {
   assertEquals(messageOf(new Error("boom")), "boom");
   assertEquals(messageOf("plain"), "plain");
   assertEquals(messageOf(42), "42");
 });
 
-Deno.test("delay resolves after the given time", async () => {
+test("delay resolves after the given time", async () => {
   const start = performance.now();
   await delay(10);
   assertEquals(performance.now() - start >= 8, true);
 });
 
-Deno.test("sha256Hex returns the known lowercase-hex digest", async () => {
+test("sha256Hex returns the known lowercase-hex digest", async () => {
   // The canonical SHA-256 of the empty string.
   assertEquals(
     await sha256Hex(""),
@@ -47,7 +53,7 @@ Deno.test("sha256Hex returns the known lowercase-hex digest", async () => {
   assertEquals(await sha256Hex("x"), await sha256Hex("x"));
 });
 
-Deno.test("sha256Hex digests bytes the same as the text they encode", async () => {
+test("sha256Hex digests bytes the same as the text they encode", async () => {
   // Multi-byte on purpose: an ASCII string would pass even if the encoding
   // step were wrong, since one character would be one byte either way.
   const text = "zuke café";
@@ -57,7 +63,7 @@ Deno.test("sha256Hex digests bytes the same as the text they encode", async () =
   );
 });
 
-Deno.test("the NotFound readers return null, and the writers create parents", async () => {
+test("the NotFound readers return null, and the writers create parents", async () => {
   await withTemp(async (root) => {
     assertEquals(await readTextOrNull(`${root}/missing.txt`), null);
     assertEquals(await readFileOrNull(`${root}/missing.bin`), null);
@@ -80,48 +86,46 @@ Deno.test("the NotFound readers return null, and the writers create parents", as
   });
 });
 
-Deno.test("a parentless path is written where it is, with no mkdir", async () => {
+test("a parentless path is written where it is, with no mkdir", async () => {
   // `slash > 0`, not `!== -1`: a bare name has no parent to create, and a
   // root-level path's parent is the root, which already exists. Either would
   // otherwise `Deno.mkdir("")` and throw.
-  const cwd = Deno.cwd();
-  const root = await Deno.makeTempDir();
-  Deno.chdir(root);
-  try {
+  await withTempCwd(async (root) => {
     await writeTextEnsuringDir("bare.txt", "here");
     assertEquals(await readTextOrNull(`${root}/bare.txt`), "here");
-  } finally {
-    Deno.chdir(cwd);
-    await Deno.remove(root, { recursive: true });
-  }
+  });
 });
 
-Deno.test("defaultReadEnv reads a set variable through the process env", () => {
-  Deno.env.set("ZUKE_INTERNAL_TEST", "value");
+test("defaultReadEnv reads a set variable through the process env", () => {
+  EnvTasks.set("ZUKE_INTERNAL_TEST", "value");
   try {
     assertEquals(defaultReadEnv("ZUKE_INTERNAL_TEST"), "value");
   } finally {
-    Deno.env.delete("ZUKE_INTERNAL_TEST");
+    EnvTasks.delete("ZUKE_INTERNAL_TEST");
   }
   assertEquals(defaultReadEnv("ZUKE_INTERNAL_TEST_UNSET"), undefined);
 });
 
-Deno.test("defaultReadEnv returns undefined when env access is denied (throws)", () => {
-  // The whole point of the try/catch: a denied --allow-env must yield undefined,
-  // not a thrown PermissionDenied. Stub Deno.env.get to throw, as the test suite
-  // itself runs with -A and can't otherwise reach the catch branch.
-  const original = Deno.env.get;
-  Deno.env.get = () => {
-    throw new Deno.errors.PermissionDenied("env access denied");
-  };
-  try {
-    assertEquals(defaultReadEnv("ANYTHING"), undefined);
-  } finally {
-    Deno.env.get = original;
-  }
+test({
+  name: "defaultReadEnv returns undefined when env access is denied (throws)",
+  denoOnly: "stubs Deno.env.get, which only Deno has",
+  fn: () => {
+    // The whole point of the try/catch: a denied --allow-env must yield undefined,
+    // not a thrown PermissionDenied. Stub Deno.env.get to throw, as the test suite
+    // itself runs with -A and can't otherwise reach the catch branch.
+    const original = Deno.env.get;
+    Deno.env.get = () => {
+      throw new Deno.errors.PermissionDenied("env access denied");
+    };
+    try {
+      assertEquals(defaultReadEnv("ANYTHING"), undefined);
+    } finally {
+      Deno.env.get = original;
+    }
+  },
 });
 
-Deno.test("runWithTimeout without a bound runs fn to completion", async () => {
+test("runWithTimeout without a bound runs fn to completion", async () => {
   let ran = false;
   await runWithTimeout(() => {
     ran = true;
@@ -129,7 +133,7 @@ Deno.test("runWithTimeout without a bound runs fn to completion", async () => {
   assertEquals(ran, true);
 });
 
-Deno.test("runWithTimeout resolves when fn finishes within the bound", async () => {
+test("runWithTimeout resolves when fn finishes within the bound", async () => {
   let ran = false;
   await runWithTimeout(async () => {
     await delay(1);
@@ -138,7 +142,7 @@ Deno.test("runWithTimeout resolves when fn finishes within the bound", async () 
   assertEquals(ran, true);
 });
 
-Deno.test("runWithTimeout rejects with a timeout error when fn overruns", async () => {
+test("runWithTimeout rejects with a timeout error when fn overruns", async () => {
   await assertRejects(
     () => runWithTimeout(() => delay(1000), 5),
     Error,
@@ -146,7 +150,7 @@ Deno.test("runWithTimeout rejects with a timeout error when fn overruns", async 
   );
 });
 
-Deno.test("runWithTimeout awaits a non-void fn's thenable and discards its value", async () => {
+test("runWithTimeout awaits a non-void fn's thenable and discards its value", async () => {
   // A body may return a value (e.g. a *Tasks call's CommandOutput promise);
   // the result is awaited — so a timeout still bounds it — then dropped.
   let settled = false;
@@ -159,7 +163,7 @@ Deno.test("runWithTimeout awaits a non-void fn's thenable and discards its value
   assertEquals(out, undefined);
 });
 
-Deno.test("runWithTimeout discards a returned value on the no-bound (undefined timeout) path", async () => {
+test("runWithTimeout discards a returned value on the no-bound (undefined timeout) path", async () => {
   // The unbounded branch returns the mapped promise directly, so its own
   // `.then(() => undefined)` — not the timeout branch's `resolve()` — is what
   // drops the value here.
@@ -170,7 +174,7 @@ Deno.test("runWithTimeout discards a returned value on the no-bound (undefined t
   assertEquals(out, undefined);
 });
 
-Deno.test("runWithTimeout propagates a rejection from fn", async () => {
+test("runWithTimeout propagates a rejection from fn", async () => {
   await assertRejects(
     () => runWithTimeout(() => Promise.reject(new Error("inner")), 1000),
     Error,
@@ -178,13 +182,13 @@ Deno.test("runWithTimeout propagates a rejection from fn", async () => {
   );
 });
 
-Deno.test("envFlag: unset and empty are off", () => {
+test("envFlag: unset and empty are off", () => {
   assertEquals(envFlag(undefined), false);
   assertEquals(envFlag(""), false);
   assertEquals(envFlag("   "), false);
 });
 
-Deno.test("envFlag: the conventional negatives are off, whatever their case", () => {
+test("envFlag: the conventional negatives are off, whatever their case", () => {
   // FALSE must not mean the opposite of false. That is the defect this
   // replaced: a hand-rolled comparison against the lowercase spellings.
   for (const value of ["false", "FALSE", "False", "0", "no", "NO", " false "]) {
@@ -192,10 +196,68 @@ Deno.test("envFlag: the conventional negatives are off, whatever their case", ()
   }
 });
 
-Deno.test("envFlag: anything else is on", () => {
+test("envFlag: anything else is on", () => {
   // An unfamiliar value still means the variable was set on purpose; refusing
   // to guess would be a silent no.
   for (const value of ["1", "true", "TRUE", "yes", "on", "please"]) {
     assertEquals(envFlag(value), true, value);
   }
+});
+
+/** An error carrying an operating-system code, as Node's file system throws. */
+function coded(code: string): Error {
+  return Object.assign(new Error(code), { code });
+}
+
+test("the error checks read the code every runtime sets", async () => {
+  // What the file system really throws.
+  await withTemp(async (dir) => {
+    const missing = await FileTasks.stat(`${dir}/nope`).catch((e: unknown) =>
+      e
+    );
+    assertEquals(isNotFound(missing), true);
+    const exists = await FileTasks.writeText(dir, "", (s) => s.createNew())
+      .catch((e: unknown) => e);
+    assertEquals(isAlreadyExists(exists), true);
+    assertEquals(isNotFound(exists), false);
+  });
+
+  // A coded error with no Deno class, as another runtime throws.
+  assertEquals(isNotFound(coded("ENOENT")), true);
+  assertEquals(isAlreadyExists(coded("EEXIST")), true);
+  assertEquals(isPermissionDenied(coded("EACCES")), true);
+  assertEquals(isPermissionDenied(coded("EPERM")), true);
+  assertEquals(isBusy(coded("EBUSY")), true);
+
+  // Each check answers for its own code only, and never for a non-error.
+  assertEquals(isNotFound(coded("EEXIST")), false);
+  assertEquals(isAlreadyExists(coded("ENOENT")), false);
+  assertEquals(isPermissionDenied(coded("ENOENT")), false);
+  assertEquals(isBusy(coded("EPERM")), false);
+  assertEquals(isNotFound(coded("ENOTDIR")), false);
+  assertEquals(isNotFound(new Error("ENOENT")), false);
+  assertEquals(isNotFound(Object.assign(new Error("n"), { code: 2 })), false);
+  for (const value of [undefined, null, "ENOENT", { code: "ENOENT" }]) {
+    assertEquals(isNotFound(value), false);
+  }
+});
+
+test({
+  name: "the error checks still know Deno's own error classes",
+  denoOnly: "builds Deno's error classes, which only Deno has",
+  fn: () => {
+    // A Deno error built by hand carries no code, and is still recognised.
+    assertEquals(isNotFound(new Deno.errors.NotFound("x")), true);
+    assertEquals(isAlreadyExists(new Deno.errors.AlreadyExists("x")), true);
+    assertEquals(
+      isPermissionDenied(new Deno.errors.PermissionDenied("x")),
+      true,
+    );
+
+    // An error of Deno's own is judged by its class alone, whatever its code.
+    const mislabelled = Object.assign(new Deno.errors.InvalidData("x"), {
+      code: "ENOENT",
+    });
+    assertEquals(isNotFound(mislabelled), false);
+  },
 });

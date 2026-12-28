@@ -7,11 +7,16 @@
  * unmodified core engine, with every subprocess spawned by the engine.
  */
 
+import { test } from "../_testing.ts";
 import {
   Build,
   cicd,
+  EnvTasks,
   FileSystemBuildRegistry,
+  FileTasks,
   parameter,
+  ProcessTasks,
+  RuntimeTasks,
   target,
 } from "../../packages/core/mod.ts";
 import { McpServer } from "../../packages/core/src/mcp/server.ts";
@@ -19,16 +24,22 @@ import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
-import { FakeGraphHost } from "../../packages/core/tests/_fakes.ts";
+} from "../_assert.ts";
+import { FakeGraphHost } from "../_fakes.ts";
+import { embeddedTools } from "../../packages/engine/src/embedded.ts";
 import { WorkerHost } from "../../packages/engine/src/host.ts";
+import { hostedBuild } from "../../packages/engine/src/hosted.ts";
 import { materialize } from "../../packages/engine/src/materialize.ts";
 import { isRecord } from "../../packages/engine/src/protocol.ts";
-import { runCli, withStateDir } from "./_harness.ts";
-
-const FAKE =
-  new URL("../../packages/engine/tests/_fake_worker.ts", import.meta.url)
-    .href;
+import type { ToolResolver } from "../../packages/engine/src/tools.ts";
+import {
+  ambientEcho,
+  type EchoSink,
+} from "../../packages/core/src/ambient_echo.ts";
+import { withEnv as withEnvs } from "../_env.ts";
+import { runCli, withoutMaskDirectives, withStateDir } from "./_harness.ts";
+import { EVAL } from "../_eval.ts";
+import { WORKER_COMMAND } from "../_conformance.ts";
 
 interface PlanTarget {
   name: string;
@@ -55,6 +66,7 @@ interface PlanTarget {
   onFailure?: string;
   crash_exit?: number;
   hangup?: boolean;
+  dryRunnable?: boolean;
 }
 
 /** Start the fake worker on `plan` and materialise its build. */
@@ -65,31 +77,36 @@ async function fake(
     connectTimeoutMs?: number;
     manifest?: Record<string, unknown>;
     prewarm?: boolean;
+    tools?: ToolResolver;
   } = {},
 ): Promise<{ host: WorkerHost; Remote: new () => Build }> {
-  Deno.env.set(
+  EnvTasks.set(
     "ZUKE_FAKE_PLAN",
     JSON.stringify({ name: "Fake", targets, ...options.manifest }),
   );
   if (options.badToken !== undefined) {
-    Deno.env.set("ZUKE_FAKE_BAD_TOKEN", options.badToken);
-  } else Deno.env.delete("ZUKE_FAKE_BAD_TOKEN");
+    EnvTasks.set("ZUKE_FAKE_BAD_TOKEN", options.badToken);
+  } else EnvTasks.delete("ZUKE_FAKE_BAD_TOKEN");
   const host = await WorkerHost.start({
-    command: [Deno.execPath(), "run", "-A", FAKE],
-    cwd: Deno.cwd(),
+    command: WORKER_COMMAND,
+    cwd: RuntimeTasks.cwd(),
     connectTimeoutMs: options.connectTimeoutMs,
     graceMs: 1_000,
     prewarm: options.prewarm,
+    tools: options.tools,
   });
   return { host, Remote: materialize(await host.describe(), host) };
 }
 
-/** An argv that runs `source` in a fresh Deno. */
+/** The fs module, as a child script reaches it on either runtime. */
+const FS = 'process.getBuiltinModule("node:fs")';
+
+/** An argv that runs `source` in a fresh process of the running runtime. */
 function evalArgv(source: string): string[] {
-  return [Deno.execPath(), "eval", source];
+  return [RuntimeTasks.execPath(), EVAL, source];
 }
 
-Deno.test("--list --json for a worker-described build matches its zuke.ts twin", async () => {
+test("--list --json for a worker-described build matches its zuke.ts twin", async () => {
   class Twin extends Build {
     lint = target().description("lint it");
     test = target().description("test it").dependsOn(this.lint);
@@ -110,21 +127,21 @@ Deno.test("--list --json for a worker-described build matches its zuke.ts twin",
   }
 });
 
-Deno.test("the engine runs the graph, spawns each exec itself with the worker's env, and logs the worker's prints to stderr", async () => {
+test("the engine runs the graph, spawns each exec itself with the worker's env, and logs the worker's prints to stderr", async () => {
   await withStateDir(async (dir) => {
     const marker = `${dir}/marker`;
     const { host, Remote } = await fake([
       {
         name: "a",
         barrier: "pair",
-        exec: [evalArgv("console.log(Deno.env.get('ZUKE_FAKE_ENV_MARK'))")],
+        exec: [evalArgv("console.log(process.env.ZUKE_FAKE_ENV_MARK)")],
         expectStdout: "from-worker",
       },
       {
         name: "b",
         barrier: "pair",
         exec: [
-          evalArgv(`Deno.writeTextFileSync(${JSON.stringify(marker)}, "1")`),
+          evalArgv(`${FS}.writeFileSync(${JSON.stringify(marker)}, "1")`),
         ],
       },
       { name: "all", dependsOn: ["a", "b"] },
@@ -132,7 +149,7 @@ Deno.test("the engine runs the graph, spawns each exec itself with the worker's 
     try {
       const result = await runCli(Remote, ["all", "--parallel"]);
       assertEquals(result.code, 0, result.out + result.err);
-      assertEquals(await Deno.readTextFile(marker), "1");
+      assertEquals(await FileTasks.readText(marker), "1");
       assertStringIncludes(result.err, "worker: call: target.run a");
       assertStringIncludes(result.out, "all succeeded");
     } finally {
@@ -141,7 +158,7 @@ Deno.test("the engine runs the graph, spawns each exec itself with the worker's 
   });
 });
 
-Deno.test("a body that fails marks its target failed with the worker's message", async () => {
+test("a body that fails marks its target failed with the worker's message", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "boom", fail: "the worker said no" },
@@ -157,7 +174,7 @@ Deno.test("a body that fails marks its target failed with the worker's message",
   });
 });
 
-Deno.test("a worker hook that throws fails the run with its message", async () => {
+test("a worker hook that throws fails the run with its message", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake(
       [{ name: "a" }],
@@ -179,7 +196,7 @@ Deno.test("a worker hook that throws fails the run with its message", async () =
   });
 });
 
-Deno.test("a condition answered with the wrong type is refused, naming the target", async () => {
+test("a condition answered with the wrong type is refused, naming the target", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "gated", condition: true, condition_answer: "yes" },
@@ -198,7 +215,7 @@ Deno.test("a condition answered with the wrong type is refused, naming the targe
   });
 });
 
-Deno.test("a cache key answered with the wrong type is refused, naming the target", async () => {
+test("a cache key answered with the wrong type is refused, naming the target", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "keyed", cacheKey: true, cacheKey_answer: 1 },
@@ -216,7 +233,7 @@ Deno.test("a cache key answered with the wrong type is refused, naming the targe
   });
 });
 
-Deno.test("a registered secret is redacted from the summary the engine renders", async () => {
+test("a registered secret is redacted from the summary the engine renders", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([{
       name: "leaky",
@@ -233,15 +250,93 @@ Deno.test("a registered secret is redacted from the summary the engine renders",
       const result = await runCli(Remote, ["leaky"]);
       assertEquals(result.code, 0, result.out + result.err);
       assertStringIncludes(result.out, "Token: [redacted]");
-      // A log line is the worker's print: not redacted, like a body's console.log.
-      assertStringIncludes(result.out, "token is hunter2-secret");
+      // A log line goes through the run's redactor before the engine prints it.
+      assertStringIncludes(result.out, "token is [redacted]");
+      assertEquals(
+        withoutMaskDirectives(result.out + result.err).includes(
+          "hunter2-secret",
+        ),
+        false,
+      );
     } finally {
       await host.finish(0);
     }
   });
 });
 
-Deno.test("a body reads a settled dependency's outcome, null for an unknown target, and the outcomes map", async () => {
+test("a secret parameter and a registered secret never reach the log through a worker's log call or its own stdout", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "leaky",
+      calls: [
+        {
+          method: "log",
+          params: { line: "deploying with param-s3cr3t-value" },
+        },
+        { method: "secret.register", params: { value: "registered-s3cr3t" } },
+        // The worker prints every answer on its own stdout: the state read
+        // hands the registered value back for it to print.
+        { method: "state.set", params: { patch: { k: "registered-s3cr3t" } } },
+        { method: "state.get", params: {} },
+      ],
+    }], {
+      manifest: {
+        parameters: [{ name: "token", description: "token", secret: true }],
+      },
+    });
+    try {
+      const result = await runCli(Remote, [
+        "leaky",
+        "--token",
+        "param-s3cr3t-value",
+      ]);
+      // Under Actions the raw values are add-masked on purpose; nowhere else.
+      const all = withoutMaskDirectives(result.out + result.err);
+      assertEquals(result.code, 0, all);
+      // The worker printed the configure payload, carrying the parameter, and
+      // the state it read back, carrying the registered value — both redacted.
+      assertStringIncludes(result.err, "worker: configure:");
+      assertStringIncludes(
+        result.err,
+        'worker: answer: state.get {"k":"[redacted]"}',
+      );
+      assertStringIncludes(result.out, "deploying with [redacted]");
+      assertEquals(all.includes("param-s3cr3t-value"), false, all);
+      assertEquals(all.includes("registered-s3cr3t"), false, all);
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("under GitHub Actions a secret a worker registers is add-masked once", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "leaky",
+      calls: [
+        { method: "secret.register", params: { value: "registered-s3cr3t" } },
+        { method: "secret.register", params: { value: "registered-s3cr3t" } },
+      ],
+    }]);
+    try {
+      await withEnvs(
+        { GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: undefined },
+        async () => {
+          const result = await runCli(Remote, ["leaky"]);
+          assertEquals(result.code, 0, result.out + result.err);
+          const masks = result.out.split("\n").filter((l) =>
+            l === "::add-mask::registered-s3cr3t"
+          );
+          assertEquals(masks.length, 1, result.out);
+        },
+      );
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("a body reads a settled dependency's outcome, null for an unknown target, and the outcomes map", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "dep" },
@@ -270,7 +365,7 @@ Deno.test("a body reads a settled dependency's outcome, null for an unknown targ
   });
 });
 
-Deno.test("a malformed context call is refused naming the field, and the body goes on", async () => {
+test("a malformed context call is refused naming the field, and the body goes on", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([{
       name: "sloppy",
@@ -286,7 +381,7 @@ Deno.test("a malformed context call is refused naming the field, and the body go
       assertEquals(result.code, 0, result.out + result.err);
       assertStringIncludes(
         result.err,
-        'answer: state.set error state.set: field "patch" must be an object',
+        'answer: state.set error -32602 state.set: field "patch" must be an object',
       );
       assertStringIncludes(
         result.err,
@@ -300,7 +395,7 @@ Deno.test("a malformed context call is refused naming the field, and the body go
   });
 });
 
-Deno.test("a validateDuring check the worker fails ends the target with its message", async () => {
+test("a validateDuring check the worker fails ends the target with its message", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([{
       name: "slow",
@@ -326,7 +421,7 @@ Deno.test("a validateDuring check the worker fails ends the target with its mess
   });
 });
 
-Deno.test("a service's start phase execs through the engine, and a body-only call is refused by name", async () => {
+test("a service's start phase execs through the engine, and a body-only call is refused by name", async () => {
   await withStateDir(async (dir) => {
     const marker = `${dir}/service-marker`;
     const { host, Remote } = await fake([
@@ -334,7 +429,7 @@ Deno.test("a service's start phase execs through the engine, and a body-only cal
         name: "db",
         kind: "service",
         exec: [
-          evalArgv(`Deno.writeTextFileSync(${JSON.stringify(marker)}, "up")`),
+          evalArgv(`${FS}.writeFileSync(${JSON.stringify(marker)}, "up")`),
         ],
         calls: [{ method: "state.get", params: {} }],
       },
@@ -343,10 +438,10 @@ Deno.test("a service's start phase execs through the engine, and a body-only cal
     try {
       const result = await runCli(Remote, ["test"]);
       assertEquals(result.code, 0, result.out + result.err);
-      assertEquals(await Deno.readTextFile(marker), "up");
+      assertEquals(await FileTasks.readText(marker), "up");
       assertStringIncludes(
         result.err,
-        "answer: state.get error state.get: a service phase has no body",
+        "answer: state.get error -32000 state.get: a service phase has no body",
       );
       assertStringIncludes(result.err, "worker: call: service.stop db h1");
     } finally {
@@ -355,7 +450,7 @@ Deno.test("a service's start phase execs through the engine, and a body-only cal
   });
 });
 
-Deno.test("a service whose probe never turns true fails the run with core's timeout", async () => {
+test("a service whose probe never turns true fails the run with core's timeout", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       {
@@ -381,7 +476,7 @@ Deno.test("a service whose probe never turns true fails the run with core's time
   });
 });
 
-Deno.test("a worker that dies mid-body fails the target with its exit code, and the compensation runs in a fresh worker", async () => {
+test("a worker that dies mid-body fails the target with its exit code, and the compensation runs in a fresh worker", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "deploy", onCancel: "rollback" },
@@ -411,10 +506,10 @@ Deno.test("a worker that dies mid-body fails the target with its exit code, and 
   });
 });
 
-Deno.test("a replacement worker that describes a different build is refused", async () => {
+test("a replacement worker that describes a different build is refused", async () => {
   await withStateDir(async (dir) => {
-    Deno.env.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
-    Deno.env.set(
+    EnvTasks.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
+    EnvTasks.set(
       "ZUKE_FAKE_RESPAWN_PLAN",
       JSON.stringify({
         name: "Fake",
@@ -451,20 +546,20 @@ Deno.test("a replacement worker that describes a different build is refused", as
         await host.finish(1);
       }
     } finally {
-      Deno.env.delete("ZUKE_FAKE_GENERATION_FILE");
-      Deno.env.delete("ZUKE_FAKE_RESPAWN_PLAN");
+      EnvTasks.delete("ZUKE_FAKE_GENERATION_FILE");
+      EnvTasks.delete("ZUKE_FAKE_RESPAWN_PLAN");
     }
   });
 });
 
-Deno.test("--dry-run never calls a body, so nothing is spawned", async () => {
+test("--dry-run never calls a body, so nothing is spawned", async () => {
   await withStateDir(async (dir) => {
     const marker = `${dir}/dry-marker`;
     const { host, Remote } = await fake([
       {
         name: "write",
         exec: [
-          evalArgv(`Deno.writeTextFileSync(${JSON.stringify(marker)}, "1")`),
+          evalArgv(`${FS}.writeFileSync(${JSON.stringify(marker)}, "1")`),
         ],
       },
     ]);
@@ -472,14 +567,14 @@ Deno.test("--dry-run never calls a body, so nothing is spawned", async () => {
       const result = await runCli(Remote, ["write", "--dry-run"]);
       assertEquals(result.code, 0, result.out + result.err);
       assertStringIncludes(result.out, "dry run");
-      await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
+      assertEquals(await FileTasks.exists(marker), false);
     } finally {
       await host.finish(0);
     }
   });
 });
 
-Deno.test("a cancel mid-exec kills the child, fails the body as cancelled, and ends the run", async () => {
+test("a cancel mid-exec kills the child, fails the body as cancelled, and ends the run", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       {
@@ -503,7 +598,7 @@ Deno.test("a cancel mid-exec kills the child, fails the body as cancelled, and e
   });
 });
 
-Deno.test("an exec attributed to a target with no running body is refused", async () => {
+test("an exec attributed to a target with no running body is refused", async () => {
   await withStateDir(async () => {
     const { host, Remote } = await fake([
       { name: "x", execAs: "ghost", exec: [evalArgv("1")] },
@@ -522,20 +617,20 @@ Deno.test("an exec attributed to a target with no running body is refused", asyn
   });
 });
 
-Deno.test({
+test({
   name:
     "a worker that ignores SIGTERM is killed within the grace period on a failed start",
-  ignore: Deno.build.os === "windows", // No SIGTERM listener there; kill is final.
+  ignore: RuntimeTasks.os() === "windows", // No SIGTERM listener there; kill is final.
   async fn() {
     const started = Date.now();
     await assertRejects(
       () =>
         WorkerHost.start({
           command: evalArgv(
-            "Deno.addSignalListener('SIGTERM', () => {}); " +
+            "process.on('SIGTERM', () => {}); " +
               "await new Promise((r) => setTimeout(r, 60_000))",
           ),
-          cwd: Deno.cwd(),
+          cwd: RuntimeTasks.cwd(),
           connectTimeoutMs: 300,
           graceMs: 300,
         }),
@@ -546,12 +641,51 @@ Deno.test({
   },
 });
 
-Deno.test("a worker that never connects, exits early, or greets with the wrong token, is reported and killed", async () => {
+test("resolveProgram picks the executable for sdk.command's first word before the spawn", async () => {
+  EnvTasks.set(
+    "ZUKE_FAKE_PLAN",
+    JSON.stringify({ name: "Fake", targets: [{ name: "x" }] }),
+  );
+  EnvTasks.delete("ZUKE_FAKE_BAD_TOKEN");
+  const [program, ...rest] = WORKER_COMMAND;
+  const asked: string[] = [];
+  const host = await WorkerHost.start({
+    // A word no machine has: only the resolver makes it one that can start.
+    command: ["zuke-worker-word", ...rest],
+    cwd: RuntimeTasks.cwd(),
+    resolveProgram: (word) => {
+      asked.push(word);
+      return Promise.resolve(program);
+    },
+  });
+  try {
+    const manifest = await host.describe();
+    assertEquals(manifest.name, "Fake");
+    assertEquals(asked, ["zuke-worker-word"]);
+  } finally {
+    await host.finish(0);
+  }
+});
+
+test("a resolveProgram that cannot find the program fails the start with its error", async () => {
   await assertRejects(
     () =>
       WorkerHost.start({
-        command: evalArgv("Deno.exit(3)"),
-        cwd: Deno.cwd(),
+        command: ["uv", "run", "build.py"],
+        cwd: RuntimeTasks.cwd(),
+        resolveProgram: () => Promise.reject(new Error("no uv for this test")),
+      }),
+    Error,
+    "no uv for this test",
+  );
+});
+
+test("a worker that never connects, exits early, or greets with the wrong token, is reported and killed", async () => {
+  await assertRejects(
+    () =>
+      WorkerHost.start({
+        command: evalArgv("process.exit(3)"),
+        cwd: RuntimeTasks.cwd(),
       }),
     Error,
     "exited with code 3 before connecting",
@@ -560,7 +694,7 @@ Deno.test("a worker that never connects, exits early, or greets with the wrong t
     () =>
       WorkerHost.start({
         command: evalArgv("await new Promise((r) => setTimeout(r, 60_000))"),
-        cwd: Deno.cwd(),
+        cwd: RuntimeTasks.cwd(),
         connectTimeoutMs: 500,
       }),
     Error,
@@ -575,14 +709,16 @@ Deno.test("a worker that never connects, exits early, or greets with the wrong t
 
 /** Run `fn` with the process cwd in a fresh temp dir, removed afterwards. */
 async function inTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-engine-" });
-  const prev = Deno.cwd();
-  Deno.chdir(dir);
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-engine-")
+  );
+  const prev = RuntimeTasks.cwd();
+  RuntimeTasks.chdir(dir);
   try {
     return await fn(dir);
   } finally {
-    Deno.chdir(prev);
-    await Deno.remove(dir, { recursive: true });
+    RuntimeTasks.chdir(prev);
+    await FileTasks.remove(dir, { recursive: true });
   }
 }
 
@@ -592,17 +728,17 @@ async function withEnv<T>(
   value: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const prev = Deno.env.get(name);
-  Deno.env.set(name, value);
+  const prev = EnvTasks.get(name);
+  EnvTasks.set(name, value);
   try {
     return await fn();
   } finally {
-    if (prev === undefined) Deno.env.delete(name);
-    else Deno.env.set(name, prev);
+    if (prev === undefined) EnvTasks.delete(name);
+    else EnvTasks.set(name, prev);
   }
 }
 
-Deno.test("graph, its HTML page and the completion script for a worker-described build match the twin's", async () => {
+test("graph, its HTML page and the completion script for a worker-described build match the twin's", async () => {
   class Twin extends Build {
     lint = target().description("lint it");
     test = target().description("test it").dependsOn(this.lint);
@@ -638,7 +774,7 @@ Deno.test("graph, its HTML page and the completion script for a worker-described
   }
 });
 
-Deno.test("generate-ci writes for a worker-described build the files its twin declares, byte for byte", async () => {
+test("generate-ci writes for a worker-described build the files its twin declares, byte for byte", async () => {
   const pin = (action: string) =>
     `${action}@0000000000000000000000000000000000000000`;
   const gate = {
@@ -671,7 +807,7 @@ Deno.test("generate-ci writes for a worker-described build the files its twin de
       const result = await runCli(B, ["generate-ci"]);
       assertEquals(result.code, 0, result.out + result.err);
       return await Promise.all(
-        paths.map((path) => Deno.readTextFile(`${dir}/${path}`)),
+        paths.map((path) => FileTasks.readText(`${dir}/${path}`)),
       );
     });
   const { host, Remote } = await fake([
@@ -713,7 +849,7 @@ Deno.test("generate-ci writes for a worker-described build the files its twin de
   }
 });
 
-Deno.test("register writes for a worker-described build the descriptor its twin writes", async () => {
+test("register writes for a worker-described build the descriptor its twin writes", async () => {
   class Twin extends Build {
     apiToken = parameter("api token").secret();
     lint = target().description("lint it");
@@ -757,7 +893,7 @@ Deno.test("register writes for a worker-described build the descriptor its twin 
   }
 });
 
-Deno.test("an MCP server lists the twin's tools for a worker-described build, and every run it serves gets a worker", async () => {
+test("an MCP server lists the twin's tools for a worker-described build, and every run it serves gets a worker", async () => {
   await withStateDir(async () => {
     class Twin extends Build {
       a = target().description("A").executes(() => {});
@@ -796,10 +932,10 @@ Deno.test("an MCP server lists the twin's tools for a worker-described build, an
   });
 });
 
-Deno.test("a replacement worker that cannot describe the build ends the run, naming why, and serves nothing", async () => {
+test("a replacement worker that cannot describe the build ends the run, naming why, and serves nothing", async () => {
   await withStateDir(async (dir) => {
-    Deno.env.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
-    Deno.env.set("ZUKE_FAKE_RESPAWN_PLAN", JSON.stringify({ name: 5 }));
+    EnvTasks.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
+    EnvTasks.set("ZUKE_FAKE_RESPAWN_PLAN", JSON.stringify({ name: 5 }));
     try {
       const { host, Remote } = await fake([
         { name: "deploy", onCancel: "rollback" },
@@ -823,13 +959,13 @@ Deno.test("a replacement worker that cannot describe the build ends the run, nam
         await host.finish(1);
       }
     } finally {
-      Deno.env.delete("ZUKE_FAKE_GENERATION_FILE");
-      Deno.env.delete("ZUKE_FAKE_RESPAWN_PLAN");
+      EnvTasks.delete("ZUKE_FAKE_GENERATION_FILE");
+      EnvTasks.delete("ZUKE_FAKE_RESPAWN_PLAN");
     }
   });
 });
 
-Deno.test("kill() ends one run's phases without poisoning the next run's service phases", async () => {
+test("kill() ends one run's phases without poisoning the next run's service phases", async () => {
   await withStateDir(async (dir) => {
     const marker = `${dir}/service-marker`;
     const { host, Remote } = await fake([
@@ -837,7 +973,7 @@ Deno.test("kill() ends one run's phases without poisoning the next run's service
         name: "db",
         kind: "service",
         exec: [
-          evalArgv(`Deno.writeTextFileSync(${JSON.stringify(marker)}, "up")`),
+          evalArgv(`${FS}.writeFileSync(${JSON.stringify(marker)}, "up")`),
         ],
       },
       { name: "test", dependsOn: ["db"] },
@@ -847,19 +983,19 @@ Deno.test("kill() ends one run's phases without poisoning the next run's service
     host.kill();
     const result = await runCli(Remote, ["test"]);
     assertEquals(result.code, 0, result.out + result.err);
-    assertEquals(await Deno.readTextFile(marker), "up");
+    assertEquals(await FileTasks.readText(marker), "up");
     assertStringIncludes(result.err, "worker: call: service.stop db h1");
   });
 });
 
-Deno.test({
+test({
   name:
     "a worker that hangs up but keeps running is stopped before its replacement serves the compensation",
-  ignore: Deno.build.os === "windows", // the fake records SIGTERM, which Windows has no listener for
+  ignore: RuntimeTasks.os() === "windows", // the fake records SIGTERM, which Windows has no listener for
   fn: async () => {
     await withStateDir(async (dir) => {
       const hangup = `${dir}/hangup`;
-      Deno.env.set("ZUKE_FAKE_HANGUP_FILE", hangup);
+      EnvTasks.set("ZUKE_FAKE_HANGUP_FILE", hangup);
       try {
         const { host, Remote } = await fake([
           { name: "deploy", onCancel: "rollback" },
@@ -876,12 +1012,12 @@ Deno.test({
           assertEquals(result.code, 1);
           assertStringIncludes(result.err, "worker: call: target.run rollback");
           // The first worker was told to stop before the second one started.
-          assertEquals(await Deno.readTextFile(hangup), "terminated");
+          assertEquals(await FileTasks.readText(hangup), "terminated");
         } finally {
           await host.finish(1);
         }
       } finally {
-        Deno.env.delete("ZUKE_FAKE_HANGUP_FILE");
+        EnvTasks.delete("ZUKE_FAKE_HANGUP_FILE");
       }
     });
   },
@@ -889,16 +1025,16 @@ Deno.test({
 
 /** How many workers `file` records as started, zero before the first. */
 async function workersStarted(file: string): Promise<number> {
-  return await Deno.readTextFile(file).then(
+  return await FileTasks.readText(file).then(
     (t) => t.split("\n").filter((l) => l !== "").length,
     () => 0,
   );
 }
 
-Deno.test("a pre-warming host has the next worker up before the next run asks", async () => {
+test("a pre-warming host has the next worker up before the next run asks", async () => {
   await withStateDir(async (dir) => {
     const started = `${dir}/started`;
-    Deno.env.set("ZUKE_FAKE_STARTED_FILE", started);
+    EnvTasks.set("ZUKE_FAKE_STARTED_FILE", started);
     try {
       // `count` runs in the engine, inside the second run's body: at that
       // moment the only workers ever started must be the first and the
@@ -910,9 +1046,9 @@ Deno.test("a pre-warming host has the next worker up before the next run asks", 
           name: "count",
           exec: [
             evalArgv(
-              `console.log(Deno.readTextFileSync(${
+              `console.log(${FS}.readFileSync(${
                 JSON.stringify(started)
-              }).trim().split("\\n").length)`,
+              }, "utf8").trim().split("\\n").length)`,
             ),
           ],
           expectStdout: "2",
@@ -929,15 +1065,15 @@ Deno.test("a pre-warming host has the next worker up before the next run asks", 
       assertEquals(second.code, 0, second.err);
       await host.close();
     } finally {
-      Deno.env.delete("ZUKE_FAKE_STARTED_FILE");
+      EnvTasks.delete("ZUKE_FAKE_STARTED_FILE");
     }
   });
 });
 
-Deno.test("a pre-warm that fails is the next run's to meet, not the finished run's", async () => {
+test("a pre-warm that fails is the next run's to meet, not the finished run's", async () => {
   await withStateDir(async (dir) => {
-    Deno.env.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
-    Deno.env.set(
+    EnvTasks.set("ZUKE_FAKE_GENERATION_FILE", `${dir}/generation`);
+    EnvTasks.set(
       "ZUKE_FAKE_RESPAWN_PLAN",
       JSON.stringify({ name: "Fake", targets: [{ name: "other" }] }),
     );
@@ -959,8 +1095,346 @@ Deno.test("a pre-warm that fails is the next run's to meet, not the finished run
         await host.close();
       }
     } finally {
-      Deno.env.delete("ZUKE_FAKE_GENERATION_FILE");
-      Deno.env.delete("ZUKE_FAKE_RESPAWN_PLAN");
+      EnvTasks.delete("ZUKE_FAKE_GENERATION_FILE");
+      EnvTasks.delete("ZUKE_FAKE_RESPAWN_PLAN");
     }
   });
+});
+
+const FAKE_TOOL =
+  new URL("../support/engine/_fake_tool.ts", import.meta.url).href;
+
+/** A worker call of the fake wrapper's task with `args`. */
+function toolCall(
+  task: string,
+  args: unknown,
+  overrides: Record<string, unknown> = {},
+): { method: string; params: Record<string, unknown> } {
+  return {
+    method: "tool.call",
+    params: {
+      package: "fake",
+      version: "1.0.0",
+      tasks: "FakeTasks",
+      task,
+      args,
+      ...overrides,
+    },
+  };
+}
+
+/** The fake wrapper, for any release asked. */
+const fakeTools = (pkg: string, version: string) => {
+  assertEquals([pkg, version], ["fake", "1.0.0"]);
+  return import(FAKE_TOOL);
+};
+
+/** The `answer: tool.call` lines of a run, in order. */
+function toolAnswers(err: string): string[] {
+  return err.split("\n").filter((l) => l.includes("answer: tool.call"));
+}
+
+test("tool.call runs a wrapper's task with the worker's environment and directory under its settings", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "caller",
+      calls: [
+        toolCall("echo", [{
+          configure: [
+            ["prints", ["hi"]],
+            ["printsEnv", [
+              "ZUKE_FAKE_ENV_MARK",
+            ]],
+          ],
+        }]),
+        toolCall("echo", [{
+          configure: [["printsEnv", ["ZUKE_ENGINE_TOKEN"]], ["printsCwd", []]],
+        }]),
+        toolCall("add", [2, 3]),
+        toolCall("nothing", []),
+        toolCall("tune", [{
+          configure: [["level", [3]], ["reset", []], ["level", [5]]],
+        }]),
+        // A setter's argument of the configure form is a nested lambda.
+        toolCall("echo", [{
+          configure: [["tuned", [{ configure: [["level", [7]]] }]]],
+        }]),
+      ],
+    }], { tools: fakeTools });
+    try {
+      const result = await runCli(Remote, ["caller"]);
+      assertEquals(result.code, 0, result.out + result.err);
+      const answers = toolAnswers(result.err);
+      assertStringIncludes(answers[0] ?? "", '"stdout":"hi\\nfrom-worker\\n"');
+      assertStringIncludes(
+        answers[1] ?? "",
+        `"stdout":"undefined\\n${
+          JSON.stringify(RuntimeTasks.cwd()).slice(1, -1)
+        }\\n"`,
+      );
+      assertStringIncludes(answers[2] ?? "", "answer: tool.call 5");
+      assertStringIncludes(answers[3] ?? "", "answer: tool.call {}");
+      assertStringIncludes(answers[4] ?? "", "answer: tool.call 5");
+      assertStringIncludes(answers[5] ?? "", '"stdout":"7\\n"');
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("exec no longer hands a command the engine's own variables", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "peek",
+      exec: [
+        evalArgv(`console.log(String(process.env.ZUKE_ENGINE_TOKEN))`),
+      ],
+      expectStdout: "undefined",
+    }], { tools: fakeTools });
+    try {
+      const result = await runCli(Remote, ["peek"]);
+      assertEquals(result.code, 0, result.out + result.err);
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("a malformed or unknown tool.call is refused by name, and the body goes on", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "sloppy",
+      calls: [
+        toolCall("echo", [], { package: "Docker!" }),
+        toolCall("echo", [], { version: "latest" }),
+        toolCall("echo", [], { package: "nope" }),
+        toolCall("echo", [], { tasks: "NotTasks" }),
+        toolCall("missing", []),
+        toolCall("echo", [{ configure: [["nope", []]] }]),
+        toolCall("echo", [{ configure: [["run", []]] }]),
+        toolCall("echo", [{ configure: ["prints"] }]),
+        toolCall("echo", "not a list"),
+        toolCall("echo", [{ configure: [["exits", [2]]] }]),
+        toolCall("huge", []),
+        toolCall("vast", []),
+      ],
+    }], {
+      tools: (pkg, version) => {
+        if (pkg !== "fake") {
+          throw new Error(`no such release ${pkg}@${version}`);
+        }
+        return import(FAKE_TOOL);
+      },
+    });
+    try {
+      const result = await runCli(Remote, ["sloppy"]);
+      assertEquals(result.code, 0, result.out + result.err);
+      const answers = toolAnswers(result.err);
+      const expected = [
+        'field "package" must be a wrapper\'s name after @zuke/',
+        'field "version" must be an exact release such as 1.4.0',
+        "no @zuke/nope@1.0.0: no such release nope@1.0.0",
+        '@zuke/fake@1.0.0 exports no "NotTasks"',
+        '"FakeTasks" has no task "missing"',
+        '"nope" is not a setter of the task\'s settings',
+        '"run" is not a setter of the task\'s settings',
+        "each configure entry must be a [setter, [arguments]] pair",
+        'field "args" must be a list',
+        "FakeTasks.echo: ",
+        "the task's result is not JSON",
+        "over the 16777216 one answer carries",
+      ];
+      assertEquals(answers.length, expected.length, result.err);
+      expected.forEach((text, i) => {
+        assertStringIncludes(answers[i] ?? "", "error");
+        assertStringIncludes(answers[i] ?? "", text);
+      });
+      assertStringIncludes(answers[9] ?? "", "exit");
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("under --dry-run a dryRunnable body's tool.call echoes the command and spawns nothing", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "echoing",
+      dryRunnable: true,
+      calls: [
+        toolCall("echo", [{ configure: [["prints", ["never printed"]]] }]),
+      ],
+    }], { tools: fakeTools });
+    try {
+      const result = await runCli(Remote, ["echoing", "--dry-run"]);
+      assertEquals(result.code, 0, result.out + result.err);
+      assertStringIncludes(toolAnswers(result.err)[0] ?? "", '"stdout":""');
+      assertStringIncludes(result.out + result.err, "never printed");
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("a wrapper's module is imported outside the body's scope, so a dry run's echo cannot outlive it", async () => {
+  await withStateDir(async () => {
+    // Deno keeps the context a module was first imported in alive past the
+    // import: resolved inside the body, a dry run's echo sink would reach every
+    // later run in this process. The resolver must see no sink.
+    const seen: Array<EchoSink | undefined> = [];
+    const { host, Remote } = await fake([{
+      name: "echoing",
+      dryRunnable: true,
+      calls: [toolCall("nothing", [])],
+    }], {
+      tools: () => {
+        seen.push(ambientEcho());
+        return import(FAKE_TOOL);
+      },
+    });
+    try {
+      const result = await runCli(Remote, ["echoing", "--dry-run"]);
+      assertEquals(result.code, 0, result.out + result.err);
+      assertEquals(seen, [undefined]);
+    } finally {
+      await host.finish(0);
+    }
+  });
+});
+
+test("a cancel mid-tool.call ends the wrapper's command, and the body as cancelled", async () => {
+  await withStateDir(async () => {
+    const { host, Remote } = await fake([{
+      name: "slow",
+      calls: [toolCall("echo", [{ configure: [["sleeps", [30_000]]] }])],
+    }], { tools: fakeTools });
+    const controller = new AbortController();
+    const started = Date.now();
+    try {
+      setTimeout(() => controller.abort(), 500);
+      const result = await runCli(Remote, ["slow"], {
+        signal: controller.signal,
+      });
+      assertEquals(result.code !== 0, true, result.out + result.err);
+      assertStringIncludes((result.out + result.err).toLowerCase(), "cancel");
+      assertStringIncludes(
+        result.err,
+        "answer: tool.call error -32001 cancelled",
+      );
+      assertEquals(Date.now() - started < 20_000, true);
+    } finally {
+      await host.finish(1);
+    }
+  });
+});
+
+test({
+  name: "the default resolver finds a workspace wrapper at its own version",
+  denoOnly: "runs deno as a tool, through DenoTasks",
+  fn: async () => {
+    await withStateDir(async () => {
+      const version: unknown = JSON.parse(
+        await FileTasks.readText("packages/deno/deno.json"),
+      );
+      const denoVersion =
+        isRecord(version) && typeof version.version === "string"
+          ? version.version
+          : "";
+      const { host, Remote } = await fake([{
+        name: "real",
+        calls: [{
+          method: "tool.call",
+          params: {
+            package: "deno",
+            version: denoVersion,
+            tasks: "DenoTasks",
+            task: "eval",
+            args: [{
+              configure: [
+                ["code", ["console.log(40 + 2)"]],
+                ["toolPath", [RuntimeTasks.execPath()]],
+              ],
+            }],
+          },
+        }],
+      }]);
+      try {
+        const result = await runCli(Remote, ["real"]);
+        assertEquals(result.code, 0, result.out + result.err);
+        assertStringIncludes(
+          toolAnswers(result.err)[0] ?? "",
+          '"stdout":"42\\n"',
+        );
+      } finally {
+        await host.finish(0);
+      }
+    });
+  },
+});
+
+test("hostedBuild runs the worker zuke.json names, serving tool.call from the releases a binary carries", async () => {
+  await withStateDir(() =>
+    inTempDir(async (dir) => {
+      await FileTasks.writeText(
+        `${dir}/zuke.json`,
+        JSON.stringify({
+          name: "Hosted",
+          sdk: { command: WORKER_COMMAND },
+          engine: "1.0.0",
+        }),
+      );
+      EnvTasks.set(
+        "ZUKE_FAKE_PLAN",
+        JSON.stringify({
+          name: "Hosted",
+          targets: [{
+            name: "caller",
+            calls: [
+              toolCall("add", [2, 3]),
+              // Newer than the binary's release: refused, naming the fix.
+              toolCall("add", [1, 1], { version: "1.1.0" }),
+            ],
+          }],
+        }),
+      );
+      const Remote = await hostedBuild(
+        embeddedTools({
+          fake: { version: "1.0.0", load: () => import(FAKE_TOOL) },
+        }),
+      );
+      const result = await runCli(Remote, ["caller"]);
+      assertEquals(result.code, 0, result.out + result.err);
+      assertStringIncludes(toolAnswers(result.err)[0] ?? "", "tool.call 5");
+      assertStringIncludes(
+        result.err,
+        "this zuke carries @zuke/fake 1.0.0, which cannot serve 1.1.0",
+      );
+    })
+  );
+});
+
+test("a worker program that does not exist rejects the start and leaves no listener open", async () => {
+  // A listener left open keeps the event loop alive, so the leak shows as a
+  // process that never exits after the error is caught.
+  const script = `
+    import { WorkerHost } from ${
+      JSON.stringify(
+        new URL("../../packages/engine/src/host.ts", import.meta.url).href,
+      )
+    };
+    try {
+      await WorkerHost.start({ command: ["zuke-no-such-program-xyz"], cwd: process.cwd() });
+    } catch (error) {
+      console.log("rejected:", error instanceof Error);
+    }
+  `;
+  // A child that never exits is killed, and fails the test below.
+  const { code, stdout } = await ProcessTasks.run(
+    RuntimeTasks.execPath(),
+    (s) =>
+      s.args(EVAL, script).stdout("piped").stderr("piped")
+        .signal(AbortSignal.timeout(15_000)),
+  );
+  assertEquals(new TextDecoder().decode(stdout).trim(), "rejected: true");
+  assertEquals(code, 0);
 });

@@ -11,36 +11,42 @@
  * @module
  */
 
-import { gunzip, untar } from "../packages/core/mod.ts";
+import { test } from "./_testing.ts";
+import {
+  FileTasks,
+  gunzip,
+  RuntimeTasks,
+  untar,
+} from "../packages/core/mod.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../packages/core/tests/_assert.ts";
+} from "./_assert.ts";
 import {
   buildGeminiArchive,
   GEMINI_ASSET_NAMES,
   geminiArchiveFiles,
 } from "../build/gemini_archive.ts";
-import { withTemp } from "../packages/core/tests/_temp.ts";
+import { withTemp } from "./_temp.ts";
 
 /** Lay out a minimal extension root (manifest, license, two skills). */
 async function extensionFixture(): Promise<string> {
-  const root = await Deno.makeTempDir();
-  await Deno.writeTextFile(
+  const root = await FileTasks.makeTempDirectory();
+  await FileTasks.writeText(
     `${root}/gemini-extension.json`,
     '{"name":"zuke","version":"0.0.1"}',
   );
-  await Deno.writeTextFile(`${root}/LICENSE`, "MIT");
-  await Deno.mkdir(`${root}/skills/b-skill`, { recursive: true });
-  await Deno.writeTextFile(`${root}/skills/b-skill/SKILL.md`, "b");
-  await Deno.mkdir(`${root}/skills/a-skill/references`, { recursive: true });
-  await Deno.writeTextFile(`${root}/skills/a-skill/SKILL.md`, "a");
-  await Deno.writeTextFile(`${root}/skills/a-skill/references/notes.md`, "n");
+  await FileTasks.writeText(`${root}/LICENSE`, "MIT");
+  await FileTasks.createDirectory(`${root}/skills/b-skill`);
+  await FileTasks.writeText(`${root}/skills/b-skill/SKILL.md`, "b");
+  await FileTasks.createDirectory(`${root}/skills/a-skill/references`);
+  await FileTasks.writeText(`${root}/skills/a-skill/SKILL.md`, "a");
+  await FileTasks.writeText(`${root}/skills/a-skill/references/notes.md`, "n");
   return root;
 }
 
-Deno.test("the file list is the manifest, license, and skills — sorted", async () => {
+test("the file list is the manifest, license, and skills — sorted", async () => {
   const root = await extensionFixture();
   try {
     assertEquals(await geminiArchiveFiles(root), [
@@ -51,16 +57,16 @@ Deno.test("the file list is the manifest, license, and skills — sorted", async
       "skills/b-skill/SKILL.md",
     ]);
   } finally {
-    await Deno.remove(root, { recursive: true });
+    await FileTasks.remove(root, { recursive: true });
   }
 });
 
-Deno.test("the archive round-trips with the manifest at its root", async () => {
+test("the archive round-trips with the manifest at its root", async () => {
   const root = await extensionFixture();
   try {
     const dest = `${root}/out.tar.gz`;
     await buildGeminiArchive(dest, root);
-    const entries = untar(await gunzip(await Deno.readFile(dest)));
+    const entries = untar(await gunzip(await FileTasks.readBytes(dest)));
     const names = entries.map((e) => e.name);
     // Gemini requires the manifest at the archive root — no wrapper directory.
     assertEquals(names[0], "gemini-extension.json");
@@ -71,11 +77,11 @@ Deno.test("the archive round-trips with the manifest at its root", async () => {
       '"name":"zuke"',
     );
   } finally {
-    await Deno.remove(root, { recursive: true });
+    await FileTasks.remove(root, { recursive: true });
   }
 });
 
-Deno.test("two builds of the same tree are byte-identical", async () => {
+test("two builds of the same tree are byte-identical", async () => {
   // The release upload is skip-if-present; that is only meaningful when a
   // rebuild produces the same bytes rather than a fresh timestamped archive.
   const root = await extensionFixture();
@@ -83,15 +89,15 @@ Deno.test("two builds of the same tree are byte-identical", async () => {
     await buildGeminiArchive(`${root}/one.tar.gz`, root);
     await buildGeminiArchive(`${root}/two.tar.gz`, root);
     assertEquals(
-      await Deno.readFile(`${root}/one.tar.gz`),
-      await Deno.readFile(`${root}/two.tar.gz`),
+      await FileTasks.readBytes(`${root}/one.tar.gz`),
+      await FileTasks.readBytes(`${root}/two.tar.gz`),
     );
   } finally {
-    await Deno.remove(root, { recursive: true });
+    await FileTasks.remove(root, { recursive: true });
   }
 });
 
-Deno.test("the asset names are platform-prefixed the way Gemini matches", () => {
+test("the asset names are platform-prefixed the way Gemini matches", () => {
   // `findReleaseAsset` matches `{platform}.`-prefixed names case-insensitively
   // and only falls back to a generic asset when it is alone on the release —
   // so every supported `os.platform()` value must have its own prefix.
@@ -108,7 +114,7 @@ Deno.test("the asset names are platform-prefixed the way Gemini matches", () => 
   }
 });
 
-Deno.test("a broken extension root fails with errors that name the fix", async () => {
+test("a broken extension root fails with errors that name the fix", async () => {
   await withTemp(async (root) => {
     // No manifest at all.
     await assertRejects(
@@ -116,9 +122,9 @@ Deno.test("a broken extension root fails with errors that name the fix", async (
       Error,
       "requires gemini-extension.json",
     );
-    await Deno.writeTextFile(`${root}/gemini-extension.json`, "{}");
+    await FileTasks.writeText(`${root}/gemini-extension.json`, "{}");
     await assertRejects(() => geminiArchiveFiles(root), Error, "LICENSE");
-    await Deno.writeTextFile(`${root}/LICENSE`, "MIT");
+    await FileTasks.writeText(`${root}/LICENSE`, "MIT");
     // Manifest and license present, but no skills tree.
     await assertRejects(
       () => geminiArchiveFiles(root),
@@ -128,16 +134,16 @@ Deno.test("a broken extension root fails with errors that name the fix", async (
   });
 });
 
-Deno.test({
+test({
   name: "a symlink under skills/ is refused, not silently dropped",
   // Creating symlinks on Windows needs a privilege the CI runner may lack.
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
     // Git and the other harnesses would keep the linked content; an archive
     // that silently loses it would ship different skills to Gemini.
     const root = await extensionFixture();
     try {
-      await Deno.symlink(
+      await FileTasks.symlink(
         `${root}/skills/a-skill/SKILL.md`,
         `${root}/skills/a-skill/linked.md`,
       );
@@ -147,12 +153,12 @@ Deno.test({
         "linked.md",
       );
     } finally {
-      await Deno.remove(root, { recursive: true });
+      await FileTasks.remove(root, { recursive: true });
     }
   },
 });
 
-Deno.test("the repo's real tree packs cleanly", async () => {
+test("the repo's real tree packs cleanly", async () => {
   // The actual release-time operation, run against this repository: the
   // manifest, license, and both skills pack without hitting tar's 100-byte
   // name limit.

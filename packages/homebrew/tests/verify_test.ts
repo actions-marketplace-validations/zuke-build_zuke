@@ -9,20 +9,27 @@
  * @module
  */
 
+import { FileTasks } from "@zuke/core";
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../../core/tests/_assert.ts";
-import { withEnv } from "../../core/tests/_env.ts";
+} from "../../../tests/_assert.ts";
+import { withEnv } from "../../../tests/_env.ts";
 import { HomebrewTasks } from "../mod.ts";
-import { FAKE_BREW_UNSUPPORTED, fakeBrew } from "./_fake_brew.ts";
+import {
+  FAKE_BREW_UNSUPPORTED,
+  fakeBrew,
+} from "../../../tests/support/homebrew/_fake_brew.ts";
 
 /** A formula file on disk, in a temp dir. */
-function formulaFile(): string {
-  const dir = Deno.makeTempDirSync({ prefix: "zuke-formula-" });
+async function formulaFile(): Promise<string> {
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-formula-")
+  );
   const path = `${dir}/app.rb`;
-  Deno.writeTextFileSync(path, "class App < Formula\nend\n");
+  await FileTasks.writeText(path, "class App < Formula\nend\n");
   return path;
 }
 
@@ -31,12 +38,13 @@ function verbs(calls: Array<{ args: string[] }>): string[] {
   return calls.map((call) => call.args[0] ?? "");
 }
 
-Deno.test({
-  name: "verify: tap-new, install, test, uninstall, untap — in that order",
+test({
+  name:
+    "verify: tap-new, trust, install, test, uninstall, untap — in that order",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew();
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(
         brew.env,
@@ -48,6 +56,7 @@ Deno.test({
       const calls = brew.calls();
       assertEquals(verbs(calls), [
         "tap-new",
+        "trust",
         "--repository",
         "install",
         "test",
@@ -57,20 +66,21 @@ Deno.test({
       const tap = calls[0].args[2];
       assertEquals(/^zuke-verify\/verify-[0-9a-f]{12}$/.test(tap), true, tap);
       assertEquals(calls[0].args, ["tap-new", "--no-git", tap]);
-      assertEquals(calls[2].args, ["install", "--formula", `${tap}/app`]);
-      assertEquals(calls[3].args, ["test", `${tap}/app`]);
-      assertEquals(calls[4].args, [
+      assertEquals(calls[1].args, ["trust", "--tap", tap]);
+      assertEquals(calls[3].args, ["install", "--formula", `${tap}/app`]);
+      assertEquals(calls[4].args, ["test", `${tap}/app`]);
+      assertEquals(calls[5].args, [
         "uninstall",
         "--formula",
         "--force",
         `${tap}/app`,
       ]);
-      assertEquals(calls[5].args, ["untap", "--force", tap]);
+      assertEquals(calls[6].args, ["untap", "--force", tap]);
       // Every call skips the auto-update.
       assertEquals(calls.every((call) => call.autoUpdate === "1"), true);
       // The formula was copied into the tap the install read it from.
       assertEquals(
-        Deno.readTextFileSync(`${brew.root}/${tap}/Formula/app.rb`),
+        await FileTasks.readText(`${brew.root}/${tap}/Formula/app.rb`),
         "class App < Formula\nend\n",
       );
     } finally {
@@ -79,13 +89,42 @@ Deno.test({
   },
 });
 
-Deno.test({
+test({
+  name: "verify: a brew without `trust` is let refuse it, and the rest goes on",
+  ignore: FAKE_BREW_UNSUPPORTED,
+  async fn() {
+    const brew = fakeBrew(["trust"]);
+    const file = await formulaFile();
+    try {
+      await withEnv(
+        brew.env,
+        () =>
+          HomebrewTasks.verify((s) =>
+            s.formulaFile(file).name("app").toolPath(brew.brew)
+          ),
+      );
+      assertEquals(verbs(brew.calls()), [
+        "tap-new",
+        "trust",
+        "--repository",
+        "install",
+        "test",
+        "uninstall",
+        "untap",
+      ]);
+    } finally {
+      brew.dispose();
+    }
+  },
+});
+
+test({
   name:
     "verify: a failing test still uninstalls and untaps, and its error is raised",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew(["test"]);
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(brew.env, async () => {
         await assertRejects(
@@ -99,6 +138,7 @@ Deno.test({
       });
       assertEquals(verbs(brew.calls()), [
         "tap-new",
+        "trust",
         "--repository",
         "install",
         "test",
@@ -111,13 +151,13 @@ Deno.test({
   },
 });
 
-Deno.test({
+test({
   name:
     "verify: a failed install skips the uninstall, and the forced untap cleans up",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew(["install"]);
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(brew.env, async () => {
         await assertRejects(
@@ -131,6 +171,7 @@ Deno.test({
       });
       assertEquals(verbs(brew.calls()), [
         "tap-new",
+        "trust",
         "--repository",
         "install",
         "untap",
@@ -141,12 +182,12 @@ Deno.test({
   },
 });
 
-Deno.test({
+test({
   name: "verify: when the cleanup fails too, both failures are raised together",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew(["test", "uninstall", "untap"]);
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(brew.env, async () => {
         const error = await assertRejects(
@@ -169,12 +210,12 @@ Deno.test({
   },
 });
 
-Deno.test({
+test({
   name: "verify: a cleanup failure after a passing test is raised on its own",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew(["untap"]);
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(brew.env, async () => {
         await assertRejects(
@@ -192,12 +233,12 @@ Deno.test({
   },
 });
 
-Deno.test({
+test({
   name: "verify: a failed tap-new leaves nothing to clean up",
   ignore: FAKE_BREW_UNSUPPORTED,
   async fn() {
     const brew = fakeBrew(["tap-new"]);
-    const file = formulaFile();
+    const file = await formulaFile();
     try {
       await withEnv(brew.env, async () => {
         await assertRejects(
@@ -216,7 +257,7 @@ Deno.test({
   },
 });
 
-Deno.test("verify: the file and a valid name are required before brew runs", async () => {
+test("verify: the file and a valid name are required before brew runs", async () => {
   await assertRejects(
     () => HomebrewTasks.verify((s) => s.name("app")),
     Error,
@@ -238,7 +279,7 @@ Deno.test("verify: the file and a valid name are required before brew runs", asy
     "invalid formula name",
   );
   // A file that defines some other formula is refused before a tap is made.
-  const file = formulaFile();
+  const file = await formulaFile();
   await assertRejects(
     () =>
       HomebrewTasks.verify((s) =>

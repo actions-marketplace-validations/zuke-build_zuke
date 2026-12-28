@@ -1,19 +1,25 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
+import { test } from "../../../tests/_testing.ts";
 import { RunLockHolder } from "../src/run_locks.ts";
-import { testPlan } from "./_fakes.ts";
+import { runRecord, testPlan } from "../../../tests/_fakes.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "./_assert.ts";
+} from "../../../tests/_assert.ts";
 import { acquireTargetLock } from "../src/lock.ts";
 import { target } from "../src/target.ts";
 import { LockConflictError, type LockHolder } from "../src/state/lock.ts";
 import type { LockResult, StateStore } from "../src/state/store.ts";
 import type { RunEnv } from "../src/run_support.ts";
-import type { RunQuery, RunRecord, RunSummary } from "../src/state/types.ts";
+import type {
+  RunQuery,
+  RunRecord,
+  RunStatus,
+  RunSummary,
+} from "../src/state/types.ts";
 
 /**
  * A store whose lock is held by someone else for the first `heldFor` attempts,
@@ -23,14 +29,20 @@ import type { RunQuery, RunRecord, RunSummary } from "../src/state/types.ts";
 class FakeStore implements StateStore {
   attempts = 0;
   released = 0;
+  private heldFor: number;
+  private holder: LockHolder;
+
   constructor(
-    private heldFor: number,
-    private holder: LockHolder = {
+    heldFor: number,
+    holder: LockHolder = {
       actor: "alice",
       runId: "run-1",
       since: "2026-01-01T00:00:00.000Z",
     },
-  ) {}
+  ) {
+    this.heldFor = heldFor;
+    this.holder = holder;
+  }
 
   acquireLock(): Promise<LockResult> {
     this.attempts++;
@@ -50,8 +62,19 @@ class FakeStore implements StateStore {
   handOverTo(holder: LockHolder): void {
     this.holder = holder;
   }
+  /**
+   * The holder's run, as `getRun` answers for it: absent, with a status, or
+   * a store that cannot be read.
+   */
+  holderRun: RunStatus | "unreadable" | undefined;
   getRun(): Promise<{ record: RunRecord; version: string } | null> {
-    return Promise.resolve(null);
+    const run = this.holderRun;
+    if (run === "unreadable") return Promise.reject(new Error("store down"));
+    if (run === undefined) return Promise.resolve(null);
+    return Promise.resolve({
+      record: runRecord({ id: "run-1", status: run }),
+      version: "1",
+    });
   }
   putRun(): Promise<{ ok: true; version: string }> {
     return Promise.resolve({ ok: true, version: "1" });
@@ -79,7 +102,7 @@ function envWith(store: StateStore, signal?: AbortSignal): RunEnv {
   };
 }
 
-Deno.test("a lock with no wait fails on the first conflict", async () => {
+test("a lock with no wait fails on the first conflict", async () => {
   const store = new FakeStore(5);
   const t = target()
     .lock((s) => s.key("dev-env").withTtl("1h"))
@@ -94,7 +117,7 @@ Deno.test("a lock with no wait fails on the first conflict", async () => {
   assertEquals(error.message.includes("after waiting"), false);
 });
 
-Deno.test("waitUpTo queues for the lock and takes it when it frees", async () => {
+test("waitUpTo queues for the lock and takes it when it frees", async () => {
   const store = new FakeStore(2);
   const lines: string[] = [];
   const t = target()
@@ -115,7 +138,7 @@ Deno.test("waitUpTo queues for the lock and takes it when it frees", async () =>
   assertEquals(store.released, 1);
 });
 
-Deno.test("a waiter that runs out of time fails, naming the holder and the wait", async () => {
+test("a waiter that runs out of time fails, naming the holder and the wait", async () => {
   const store = new FakeStore(Number.MAX_SAFE_INTEGER);
   const t = target()
     .lock((s) =>
@@ -136,7 +159,7 @@ Deno.test("a waiter that runs out of time fails, naming the holder and the wait"
   assertEquals(store.attempts > 1, true); // it really retried
 });
 
-Deno.test("the waiting line is reprinted only when the holder changes", async () => {
+test("the waiting line is reprinted only when the holder changes", async () => {
   const store = new FakeStore(4);
   const lines: string[] = [];
   const t = target()
@@ -166,7 +189,7 @@ Deno.test("the waiting line is reprinted only when the holder changes", async ()
   assertStringIncludes(lines[1] ?? "", "held by carol");
 });
 
-Deno.test("a cancelled run stops waiting instead of holding the run open", async () => {
+test("a cancelled run stops waiting instead of holding the run open", async () => {
   const store = new FakeStore(Number.MAX_SAFE_INTEGER);
   const controller = new AbortController();
   const t = target()
@@ -183,7 +206,7 @@ Deno.test("a cancelled run stops waiting instead of holding the run open", async
   assertEquals(store.attempts <= 2, true);
 });
 
-Deno.test("a custom onConflict still renders the failure after a wait", async () => {
+test("a custom onConflict still renders the failure after a wait", async () => {
   const store = new FakeStore(Number.MAX_SAFE_INTEGER);
   const t = target()
     .lock((s) =>
@@ -199,7 +222,7 @@ Deno.test("a custom onConflict still renders the failure after a wait", async ()
   assertEquals(error.message, "the stack belongs to alice right now");
 });
 
-Deno.test("a run cancelled before the wait starts never sleeps at all", async () => {
+test("a run cancelled before the wait starts never sleeps at all", async () => {
   const store = new FakeStore(Number.MAX_SAFE_INTEGER);
   const controller = new AbortController();
   controller.abort(); // cancelled before the target is even reached
@@ -215,4 +238,52 @@ Deno.test("a run cancelled before the wait starts never sleeps at all", async ()
   // An hour-long poll interval: anything but an immediate return would hang.
   assertEquals(performance.now() - started < 1000, true);
   assertEquals(store.attempts, 1);
+});
+
+/** A target whose lock gives the advice written for a live holder. */
+function cancelAdvice() {
+  return target()
+    .lock((s) =>
+      s.key("release-api").withTtl("10m")
+        .onConflict((h) => `cancel run ${h.runId} with cancel_run`)
+    )
+    .executes(() => {});
+}
+
+test("a holder whose run is already settled is reported as stopping, not as one to cancel", async () => {
+  for (const status of ["cancelling", "cancelled", "failed"] as const) {
+    const store = new FakeStore(5);
+    store.holderRun = status;
+    const error = await assertRejects(
+      () => acquireTargetLock(cancelAdvice(), envWith(store)),
+      LockConflictError,
+    );
+    assertStringIncludes(error.message, `a run that is already ${status}`);
+    assertStringIncludes(error.message, "Retry shortly");
+    assertEquals(error.message.includes("cancel_run"), false);
+    assertEquals(
+      error instanceof LockConflictError ? error.holder.runId : undefined,
+      "run-1",
+    );
+  }
+});
+
+test("a holder whose run is live, finished, gone or unreadable gets the target's own advice", async () => {
+  for (
+    const run of [
+      "running",
+      "suspended",
+      "succeeded",
+      undefined,
+      "unreadable",
+    ] as const
+  ) {
+    const store = new FakeStore(5);
+    store.holderRun = run;
+    const error = await assertRejects(
+      () => acquireTargetLock(cancelAdvice(), envWith(store)),
+      LockConflictError,
+    );
+    assertEquals(error.message, "cancel run run-1 with cancel_run");
+  }
 });

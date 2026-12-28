@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * The supply-chain scanners behind the `security` target, declared as pinned
- * toolchain entries so the build provisions them itself.
+ * The build's toolchain: the supply-chain scanners behind the `security`
+ * target, the Codecov CLI behind `coverageUpload` and the Deno behind the
+ * `deno doc` and `deno publish` steps, declared as pinned toolchain entries so
+ * the build provisions them itself.
  *
  * This exists so the security workflow needs **no install step**. It used to
  * run `pipx install zizmor`, `go install actionlint`, and `go install gitleaks`
@@ -21,7 +23,20 @@
  * @module
  */
 
-import type { Platform, ToolInstallSettings } from "@zuke/core";
+import {
+  type PathLike,
+  type Platform,
+  type Toolchain,
+  toolchain,
+  type ToolInstallSettings,
+} from "@zuke/core";
+import { DENO_PIN, denoReleaseTag } from "../packages/cli/src/deno_pin.ts";
+
+/**
+ * The pinned Codecov CLI version `coverageUpload` runs. Codecov serves
+ * versioned binaries at `cli.codecov.io/<version>/<os>/codecov`.
+ */
+export const CODECOV_CLI_VERSION = "v11.2.8";
 
 /** The pinned `zizmor` version (GitHub Actions workflow static analysis). */
 export const ZIZMOR_VERSION = "1.25.2";
@@ -88,6 +103,17 @@ const GITLEAKS_SHA256: Record<string, string> = {
 };
 
 /**
+ * SHA-256 of each pinned Codecov CLI binary, keyed by Codecov's OS directory
+ * (one binary per OS), from `cli.codecov.io/<version>/<os>/codecov.SHA256SUM`
+ * (`codecov.exe.SHA256SUM` on Windows).
+ */
+const CODECOV_SHA256: Record<string, string> = {
+  linux: "8930c4bb30254a42f3d8c340706b1be340885e20c0df5160a24efa2e030e662b",
+  macos: "ff380d049c376134c35fecedc10d620e5c54f3f2ee8068e6dd994dc4784619df",
+  windows: "1e9f7798cb16fc5b3bea0cbba1e71c6ecbd79e9fb98c2650add8a8c397f06557",
+};
+
+/**
  * Look up a pinned checksum, naming the platform that has none. A tool that
  * publishes no artifact for a platform (zizmor ships no Windows-on-ARM build)
  * should say so rather than fail later as an opaque download error.
@@ -108,8 +134,8 @@ function pinned(
   return sha;
 }
 
-/** The cargo-dist target triple `zizmor` names its release artifacts with. */
-function zizmorTriple(platform: Platform): string {
+/** The Rust target triple zizmor and Deno name their release artifacts with. */
+function rustTriple(platform: Platform): string {
   const arch = platform.archLabel({ x86_64: "x86_64", aarch64: "aarch64" });
   const os = platform.osLabel({
     linux: "unknown-linux-gnu",
@@ -130,6 +156,25 @@ function inArchive(name: string): (platform: Platform) => string {
 }
 
 /**
+ * Declare `deno` on a toolchain: the release the launchers pin
+ * ({@link DENO_PIN}), at the checksums pinned there, which Deno publishes as one
+ * zip per target triple on every platform. The build's own Deno steps run it, so
+ * they need no Deno on PATH.
+ */
+export function denoTool(s: ToolInstallSettings): ToolInstallSettings {
+  return s
+    .name("deno")
+    .archive(() => "zip")
+    .binaryPath(inArchive("deno"))
+    .checksum((p) => pinned("deno", DENO_PIN.checksums, rustTriple(p)))
+    .url((p) =>
+      `https://github.com/denoland/deno/releases/download/${
+        denoReleaseTag(DENO_PIN)
+      }/deno-${rustTriple(p)}.zip`
+    );
+}
+
+/**
  * Declare `zizmor` on a toolchain: the Rust workflow analyzer, published by
  * cargo-dist as one flat archive per target triple.
  */
@@ -138,10 +183,10 @@ export function zizmorTool(s: ToolInstallSettings): ToolInstallSettings {
     .name("zizmor")
     .archive(packedAsZip)
     .binaryPath(inArchive("zizmor"))
-    .checksum((p) => pinned("zizmor", ZIZMOR_SHA256, zizmorTriple(p)))
+    .checksum((p) => pinned("zizmor", ZIZMOR_SHA256, rustTriple(p)))
     .url((p) =>
       `https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${
-        zizmorTriple(p)
+        rustTriple(p)
       }.${packedAsZip(p)}`
     );
 }
@@ -186,4 +231,37 @@ export function gitleaksTool(s: ToolInstallSettings): ToolInstallSettings {
         slug(p)
       }.${packedAsZip(p)}`
     );
+}
+
+/**
+ * Declare the Codecov CLI on a toolchain: one raw binary per OS on Codecov's
+ * own CDN, whose directory names (`linux`/`macos`/`windows`) are exactly
+ * Zuke's `os`.
+ */
+export function codecovTool(s: ToolInstallSettings): ToolInstallSettings {
+  return s
+    .name("codecov")
+    .checksum((p) => pinned("codecov", CODECOV_SHA256, p.os))
+    .url((p) =>
+      `https://cli.codecov.io/${CODECOV_CLI_VERSION}/${p.os}/codecov${
+        p.os === "windows" ? ".exe" : ""
+      }`
+    );
+}
+
+/**
+ * Every external binary the build provisions, installed into `destDir`. Kept
+ * here rather than inline in `build.ts` so a test can check that each one pins
+ * a checksum: a tool added without one would be fetched and run unverified.
+ */
+export function buildToolchain(destDir: PathLike): Toolchain {
+  return toolchain((t) =>
+    t.tool((s) => codecovTool(s).destDir(destDir))
+      // The security target's scanners. Declaring them here is what lets the
+      // security workflow drop its install step — and what makes
+      // `./zuke security` runnable on a laptop with nothing installed.
+      .tool((s) => zizmorTool(s).destDir(destDir))
+      .tool((s) => actionlintTool(s).destDir(destDir))
+      .tool((s) => gitleaksTool(s).destDir(destDir))
+  );
 }

@@ -39,7 +39,14 @@
  * @module
  */
 
-import { absolutePath, httpJson, lockedJsrSpecifiers } from "@zuke/core";
+import {
+  absolutePath,
+  FileTasks,
+  httpJson,
+  lockedJsrSpecifiers,
+  RuntimeTasks,
+} from "@zuke/core";
+import { type BinaryPin, resolveBinaryPin } from "./binary_pin.ts";
 import { runDenoIsolated } from "./deno_isolated.ts";
 import type { CliPaint } from "./paint.ts";
 import { VERSION_PATTERN } from "./version_report.ts";
@@ -55,8 +62,13 @@ import {
 /** Where the compiled binaries are published. */
 const RELEASES_URL = `${ZUKE_REPO_URL}/releases`;
 
-/** The registry document listing every published version and the latest. */
-const META_URL = "https://jsr.io/@zuke/cli/meta.json";
+/** The registry document listing every published version of `pkg` and the latest. */
+function metaUrl(pkg: string): string {
+  return `https://jsr.io/${pkg}/meta.json`;
+}
+
+/** The CLI's JSR package, whose releases are the `zuke` releases. */
+export const CLI_PACKAGE = "@zuke/cli";
 
 /**
  * What `zuke upgrade` reaches outside the process, injectable so the
@@ -75,6 +87,12 @@ export interface UpgradeHost extends InstallHost {
   windows(): boolean;
   /** Fetch and parse `@zuke/cli`'s JSR `meta.json`. */
   meta(): Promise<unknown>;
+  /**
+   * Resolve the pin of `zuke` release `version`, which `zuke setup --sdk`
+   * scaffolds a hosted build's launchers with and `zuke upgrade --engine`
+   * moves them to: its archives' digests and the engine it carries.
+   */
+  binaryPin(version: string): Promise<BinaryPin>;
   /** Run `deno <denoArgs>` to reinstall, returning its exit code. */
   install(denoArgs: string[]): Promise<number>;
   /**
@@ -88,10 +106,10 @@ export interface UpgradeHost extends InstallHost {
 
 /** The real {@link UpgradeHost}: `Deno.mainModule`, JSR, and `deno install`. */
 export const defaultUpgradeHost: UpgradeHost = {
-  standalone: () => Deno.build.standalone,
-  mainModule: () => Deno.mainModule,
-  execPath: () => Deno.execPath(),
-  realPath: (path) => Deno.realPath(path),
+  standalone: () => RuntimeTasks.facts().standalone,
+  mainModule: () => RuntimeTasks.mainModule(),
+  execPath: () => RuntimeTasks.execPath(),
+  realPath: (path) => FileTasks.realPath(path),
   binDir: () => {
     const explicit = firstSet(defaultDenoHost, "DENO_INSTALL_ROOT");
     const home = firstSet(defaultDenoHost, "HOME", "USERPROFILE");
@@ -105,17 +123,19 @@ export const defaultUpgradeHost: UpgradeHost = {
   },
   exists: async (path) => {
     try {
-      await Deno.stat(path);
+      await FileTasks.stat(path);
       return true;
     } catch {
       return false;
     }
   },
   windows: () => defaultDenoHost.windows(),
-  meta: () => httpJson<unknown>(META_URL),
+  meta: () => httpJson<unknown>(metaUrl(CLI_PACKAGE)),
+  binaryPin: (version) => resolveBinaryPin(version, fetch),
   install: (denoArgs) => runDenoIsolated(denoArgs, "zuke-upgrade-"),
-  denoVersion: () => Deno.version.deno,
-  readText: (path) => Deno.readTextFile(path),
+  // The cli runs on Deno, so the runtime is the Deno that runs the command.
+  denoVersion: () => RuntimeTasks.facts().version,
+  readText: (path) => FileTasks.readText(path),
 };
 
 /** Flags accepted by `zuke upgrade`. */
@@ -173,33 +193,59 @@ function field(value: unknown, name: string): unknown {
 }
 
 /**
- * The release `flags` asks for, checked against the registry's `meta`.
+ * The release of `pkg` that `version` asks for, or its latest when none is
+ * named, checked against the registry's `meta`. Errors open with `command`,
+ * the `zuke` command asking.
  *
  * @throws {Error} when the document has no latest, or the requested version
  * is unpublished or yanked.
  */
-function resolveTarget(meta: unknown, flags: UpgradeFlags): string {
+export function resolveRelease(
+  meta: unknown,
+  version: string | undefined,
+  pkg: string,
+  command: string,
+): string {
   const latest = field(meta, "latest");
   if (typeof latest !== "string") {
     throw new Error(
-      "zuke upgrade: JSR's metadata for @zuke/cli names no latest version.",
+      `${command}: JSR's metadata for ${pkg} names no latest version.`,
     );
   }
-  if (flags.version === undefined) return latest;
-  const entry = field(field(meta, "versions"), flags.version);
+  if (version === undefined) return latest;
+  const entry = field(field(meta, "versions"), version);
   if (entry === null || typeof entry !== "object") {
     throw new Error(
-      `zuke upgrade: @zuke/cli ${flags.version} is not published on JSR ` +
+      `${command}: ${pkg} ${version} is not published on JSR ` +
         `(latest is ${latest}).`,
     );
   }
   if (field(entry, "yanked") === true) {
     throw new Error(
-      `zuke upgrade: @zuke/cli ${flags.version} has been yanked from JSR ` +
+      `${command}: ${pkg} ${version} has been yanked from JSR ` +
         `(latest is ${latest}).`,
     );
   }
-  return flags.version;
+  return version;
+}
+
+/**
+ * `meta` read through `read`, with a failure to reach the registry reported
+ * as the `zuke` `command`'s own error.
+ */
+export async function registryMeta(
+  read: () => Promise<unknown>,
+  pkg: string,
+  command: string,
+): Promise<unknown> {
+  try {
+    return await read();
+  } catch (error) {
+    throw new Error(
+      `${command}: could not read ${pkg}'s versions from JSR: ` +
+        (error instanceof Error ? error.message : String(error)),
+    );
+  }
 }
 
 /**
@@ -246,13 +292,17 @@ export function writesInstallLock(version: string): boolean {
  * release, and a pinned one fails to resolve at all. Upgrading is an explicit
  * choice of a specific published release, so the window does not apply. The
  * flag only steers resolution and is not written into the shim.
+ *
+ * `--no-config` keeps any discovered config out of the install, the isolated
+ * directory's own included (which would otherwise draw a "discovered config
+ * file will be ignored" warning); the install still writes its lock.
  */
 export function installArgs(
   target: string,
   latest: boolean,
   denoVersion: string,
 ): string[] {
-  const args = ["install", "--global", "--force", "--allow-all"];
+  const args = ["install", "--global", "--force", "--allow-all", "--no-config"];
   if (acceptsMinimumDependencyAge(denoVersion)) {
     args.push("--minimum-dependency-age=0");
   }
@@ -324,9 +374,17 @@ export async function runUpgrade(
       `zuke upgrade: this zuke is a standalone binary (${source.location}), ` +
         "so reinstalling from JSR would not update it. Replace it with the " +
         `binary from ${RELEASES_URL}, or install with Homebrew (brew install ` +
-        "zuke-build/tap/zuke), with Chocolatey (choco install zuke) or from " +
-        `JSR (deno install -A -g -n zuke ${PACKAGE}).`,
+        "zuke-build/tap/zuke), with Chocolatey (choco install zuke), from npm " +
+        "(npm install -g @zuke-build/cli) or from JSR " +
+        `(deno install -A -g -n zuke ${PACKAGE}).`,
     );
+  }
+  if (source.kind === "npm") {
+    log(
+      "This zuke was installed from npm. Update it with: " +
+        "npm install -g @zuke-build/cli@latest",
+    );
+    return 0;
   }
   if (source.kind === "source") {
     throw new Error(
@@ -348,16 +406,17 @@ export async function runUpgrade(
         ". Install it with: deno install -A -g -n zuke " + PACKAGE,
     );
   }
-  let meta: unknown;
-  try {
-    meta = await host.meta();
-  } catch (error) {
-    throw new Error(
-      "zuke upgrade: could not read @zuke/cli's versions from JSR: " +
-        (error instanceof Error ? error.message : String(error)),
-    );
-  }
-  const target = resolveTarget(meta, flags);
+  const meta = await registryMeta(
+    () => host.meta(),
+    CLI_PACKAGE,
+    "zuke upgrade",
+  );
+  const target = resolveRelease(
+    meta,
+    flags.version,
+    CLI_PACKAGE,
+    "zuke upgrade",
+  );
   if (target === VERSION && !flags.force) {
     log(paint.ok(
       `zuke ${VERSION} is already ${

@@ -7,13 +7,12 @@
  * the build at once, rather than after the body would have finished.
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
-import { Build, target } from "../../packages/core/mod.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
+import { Build, RuntimeTasks, target } from "../../packages/core/mod.ts";
 import { $ } from "../../packages/core/src/shell.ts";
 import { runCli } from "./_harness.ts";
+import { EVAL } from "../_eval.ts";
 
 /** Set once the child the body started has gone. */
 let childEnded = false;
@@ -23,7 +22,7 @@ class Bake extends Build {
   bake = target()
     .executes(async () => {
       try {
-        await $`${Deno.execPath()} eval ${"await new Promise((r) => setTimeout(r, 30000))"}`
+        await $`${RuntimeTasks.execPath()} ${EVAL} ${"setTimeout(() => {}, 30000)"}`
           .quiet();
       } finally {
         childEnded = true;
@@ -38,7 +37,7 @@ class Bake extends Build {
     );
 }
 
-Deno.test("a failing check stops the body's child process and fails the build", async () => {
+test("a failing check stops the body's child process and fails the build", async () => {
   const started = performance.now();
   const { code, err } = await runCli(Bake, ["bake"]);
   assertEquals(code, 1);

@@ -111,19 +111,19 @@ usual `CommandError`.
 
 ## Secrets
 
-The commands that print a credential — `sts assume-role`,
-`ecr get-login-password`, `secretsmanager get-secret-value`,
-`ssm get-parameter`, and `configure get` of `aws_secret_access_key` or
-`aws_session_token` — always run quietly, and what they return is registered
-with the run's redactor, so the value is masked if the build later prints it.
-The output is searched by core's shared rules (`markSecretsInOutput` in
-`@zuke/core/tooling`): the value under its usual key, any credential-named field
-(`password`, `apiKey`, `client_secret`, …), and — when a `--query` may have
-moved it — the answer whole and every value eight or more characters long. A
-secret's own parts are masked on their own too: the fields of a secret that is a
-JSON object, the password in a connection string or a `scheme://user:pass@host`
-URL, and the decoded text of a base64 credential — so a password parsed out of a
-database secret stays masked by itself.
+The commands that print a credential — `sts assume-role`, `ecr
+get-login-password`, `secretsmanager get-secret-value`, `ssm get-parameter`, and
+`configure get` of `aws_secret_access_key` or `aws_session_token` — always run
+quietly, and what they return is registered with the run's redactor, so the
+value is masked if the build later prints it. The output is searched by core's
+shared rules (`markSecretsInOutput` in `@zuke/core/tooling`): the value under
+its usual key, any credential-named field (`password`, `apiKey`,
+`client_secret`, …), and — when a `--query` may have moved it — the answer whole
+and every value eight or more characters long. A secret's own parts are masked
+on their own too: the fields of a secret that is a JSON object, the password in
+a connection string or a `scheme://user:pass@host` URL, and the decoded text of
+a base64 credential — so a password parsed out of a database secret stays masked
+by itself.
 
 Where the CLI offers a way to keep a secret off the command line, the wrapper
 uses it: `ssmPutParameter((s) => s.valueFile(path))` sends
@@ -131,8 +131,8 @@ uses it: `ssmPutParameter((s) => s.valueFile(path))` sends
 process table. A literal `.value(...)` for a `SecureString` is registered with
 the redactor, which masks Zuke's output but not the process table, and a value
 starting with `file://` or `fileb://` is refused, because the CLI would read
-that file instead of storing the text. Hand `ecrLoginPassword()` to
-`docker login --password-stdin`, never to `-p`.
+that file instead of storing the text. Hand `ecrLoginPassword()` to `docker
+login --password-stdin`, never to `-p`.
 
 ## Lambda canary platform
 
@@ -177,13 +177,15 @@ import { cloudwatch } from "@zuke/aws";
 
 rollout = canary((c) =>
   c.platform(platform).steps(10, 50)
-    .analysis(cloudwatch((m) =>
-      m.name("canary 5xx").namespace("AWS/ApplicationELB")
-        .metricName("HTTPCode_Target_5XX_Count")
-        .dimension("TargetGroup", "targetgroup/api-canary/0a1b")
-        .stat("Sum").window("5m").max(5).missingDataAs(0)
-        .aws((a) => a.region("eu-west-1"))
-    ))
+    .analysis(
+      cloudwatch((m) =>
+        m.name("canary 5xx").namespace("AWS/ApplicationELB")
+          .metricName("HTTPCode_Target_5XX_Count")
+          .dimension("TargetGroup", "targetgroup/api-canary/0a1b")
+          .stat("Sum").window("5m").max(5).missingDataAs(0)
+          .aws((a) => a.region("eu-west-1"))
+      ),
+    )
 );
 ```
 
@@ -775,7 +777,7 @@ class AwsLambdaCanary
 
   constructor(configure: Configure<AwsLambdaCanarySettings>)
     A platform whose settings `configure` produces, afresh on every call.
-  readonly exposure: "traffic"
+  readonly exposure: string
     The alias splits invocations, so exposure is a traffic share.
   describe(): string
     `"Lambda alias api:live"`, for the build summary.
@@ -1134,10 +1136,14 @@ class AwsLogsQueryError extends Error
   `Failed`, `Cancelled` or `Timeout`, or it was still running when the
   reader's own timeout ran out.
 
-  constructor(readonly queryId: string, readonly status: string, message: string)
+  constructor(queryId: string, status: string, message: string)
     Build the error from the query, its last status and an explanation.
   override name: string
     The error name.
+  readonly queryId: string
+    The id `logs start-query` returned.
+  readonly status: string
+    The last status `logs get-query-results` reported.
 
 class AwsLogsStartQuerySettings extends AwsSettings
   Settings for `aws logs start-query`.
@@ -1195,10 +1201,14 @@ class AwsOutputError extends Error
   credentials and secret payloads, and an error that echoed what the CLI
   printed would put the secret in the build log it was read to stay out of.
 
-  constructor(readonly task: string, readonly detail: string)
+  constructor(task: string, detail: string)
     Build the error from the reader that failed and what was wrong.
   override name: string
     The error name.
+  readonly task: string
+    The reader that could not use the output, e.g. `AwsTasks.metricValue`.
+  readonly detail: string
+    What was wrong with the output, without quoting it.
 
 class AwsS3CpSettings extends AwsSettings
   Settings for `aws s3 cp`.

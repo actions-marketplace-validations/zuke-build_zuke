@@ -51,7 +51,7 @@ Reserved commands:
 - `force` — Force a target of a run to skipped or succeeded
 - `register` — Register this build in the build registry
 - `doc` — Print a package's API docs (deno doc), isolated from the repo
-- `outdated` — Report JSR packages the lock resolves behind their latest
+- `outdated` — Report the packages the lock resolves behind their latest (deno.lock or package-lock.json)
 
 Option flags:
 
@@ -62,6 +62,7 @@ Option flags:
 - `--no-cache` — Ignore the incremental cache
 - `--no-banner` — Do not print the opening banner (also ZUKE_NO_BANNER)
 - `--plain` — Plain output: no banner or colour (also ZUKE_PLAIN)
+- `--mask-output` — Mask secrets in what target bodies print, too
 - `--no-remote-cache` — Use the local cache only; skip the remote cache store
 - `--affected` — Run only targets affected by changes since a git base
 - `--dry-run` — Print the plan without running targets
@@ -134,6 +135,7 @@ Full reference: [docs/cli.md](./docs/cli.md).
 - [@zuke/dpdm](https://jsr.io/@zuke/dpdm) — a typed `DpdmTasks` wrapper for the
 - [@zuke/jsr](https://jsr.io/@zuke/jsr) — tools for the JSR (https://jsr.io) registry in Zuke builds:
 - [@zuke/vite](https://jsr.io/@zuke/vite) — typed `ViteTasks` wrappers for the Vite (https://vitejs.dev)
+- [@zuke/astro](https://jsr.io/@zuke/astro) — typed `AstroTasks` wrappers for the Astro CLI
 - [@zuke/storybook](https://jsr.io/@zuke/storybook) — typed Storybook (https://storybook.js.org) CLI task
 - [@zuke/redocly](https://jsr.io/@zuke/redocly) — typed Redocly CLI (https://redocly.com/docs/cli) task
 - [@zuke/lint-staged](https://jsr.io/@zuke/lint-staged) — typed `lint-staged` task wrappers for Zuke builds

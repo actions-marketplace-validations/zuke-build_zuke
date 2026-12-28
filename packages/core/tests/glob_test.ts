@@ -1,11 +1,14 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals } from "./_assert.ts";
-import { glob, globToRegExp } from "../src/glob.ts";
-import { withTemp } from "./_temp.ts";
+import { FileTasks, RuntimeTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertRejects } from "../../../tests/_assert.ts";
+import { glob, globListing, globToRegExp } from "../src/glob.ts";
+import { readDir } from "../src/fs.ts";
+import { withTemp } from "../../../tests/_temp.ts";
 
-Deno.test("globToRegExp compiles the supported syntax", () => {
+test("globToRegExp compiles the supported syntax", () => {
   assertEquals(globToRegExp("*.ts").test("mod.ts"), true);
   assertEquals(globToRegExp("*.ts").test("a/mod.ts"), false); // * stops at /
   assertEquals(globToRegExp("src/**/*.ts").test("src/a/b/mod.ts"), true);
@@ -18,20 +21,20 @@ Deno.test("globToRegExp compiles the supported syntax", () => {
   assertEquals(globToRegExp("{a,b}.ts").test("c.ts"), false);
 });
 
-Deno.test("globToRegExp escapes regex metacharacters and unclosed braces", () => {
+test("globToRegExp escapes regex metacharacters and unclosed braces", () => {
   assertEquals(globToRegExp("a.b+c").test("a.b+c"), true);
   assertEquals(globToRegExp("a.b+c").test("a-b-c"), false); // . and + are literal
   // An unclosed brace is matched literally.
   assertEquals(globToRegExp("a{b").test("a{b"), true);
 });
 
-Deno.test("glob expands patterns against a directory tree", async () => {
+test("glob expands patterns against a directory tree", async () => {
   await withTemp(async (dir) => {
-    await Deno.mkdir(`${dir}/src/sub`, { recursive: true });
-    await Deno.writeTextFile(`${dir}/src/a.ts`, "");
-    await Deno.writeTextFile(`${dir}/src/b.js`, "");
-    await Deno.writeTextFile(`${dir}/src/sub/c.ts`, "");
-    await Deno.writeTextFile(`${dir}/top.ts`, "");
+    await FileTasks.createDirectory(`${dir}/src/sub`);
+    await FileTasks.writeText(`${dir}/src/a.ts`, "");
+    await FileTasks.writeText(`${dir}/src/b.js`, "");
+    await FileTasks.writeText(`${dir}/src/sub/c.ts`, "");
+    await FileTasks.writeText(`${dir}/top.ts`, "");
 
     assertEquals(await glob("src/**/*.ts", { cwd: dir }), [
       "src/a.ts",
@@ -42,10 +45,10 @@ Deno.test("glob expands patterns against a directory tree", async () => {
   });
 });
 
-Deno.test("glob with no static base walks from cwd; missing base yields nothing", async () => {
+test("glob with no static base walks from cwd; missing base yields nothing", async () => {
   await withTemp(async (dir) => {
-    await Deno.mkdir(`${dir}/pkg`);
-    await Deno.writeTextFile(`${dir}/pkg/x.ts`, "");
+    await FileTasks.createDirectory(`${dir}/pkg`, { recursive: false });
+    await FileTasks.writeText(`${dir}/pkg/x.ts`, "");
     // A leading glob segment forces a walk from the root.
     assertEquals(await glob("**/*.ts", { cwd: dir }), ["pkg/x.ts"]);
     // A non-existent static base simply matches nothing.
@@ -53,12 +56,12 @@ Deno.test("glob with no static base walks from cwd; missing base yields nothing"
   });
 });
 
-Deno.test("glob matches an absolute pattern, whatever the cwd", async () => {
+test("glob matches an absolute pattern, whatever the cwd", async () => {
   await withTemp(async (dir) => {
-    await Deno.mkdir(`${dir}/g/a`, { recursive: true });
-    await Deno.mkdir(`${dir}/g/b`, { recursive: true });
-    await Deno.writeTextFile(`${dir}/g/a/tsconfig.json`, "{}");
-    await Deno.writeTextFile(`${dir}/g/b/tsconfig.json`, "{}");
+    await FileTasks.createDirectory(`${dir}/g/a`);
+    await FileTasks.createDirectory(`${dir}/g/b`);
+    await FileTasks.writeText(`${dir}/g/a/tsconfig.json`, "{}");
+    await FileTasks.writeText(`${dir}/g/b/tsconfig.json`, "{}");
 
     // The matches come back absolute, and are the same files the relative
     // pattern finds against the same directory.
@@ -80,15 +83,49 @@ Deno.test("glob matches an absolute pattern, whatever the cwd", async () => {
   });
 });
 
-Deno.test("glob defaults cwd to Deno.cwd()", async () => {
-  const original = Deno.cwd();
-  const dir = await Deno.makeTempDir();
+test("glob defaults cwd to Deno.cwd()", async () => {
+  const original = RuntimeTasks.cwd();
+  const dir = await FileTasks.makeTempDirectory();
   try {
-    await Deno.writeTextFile(`${dir}/only.ts`, "");
-    Deno.chdir(dir);
+    await FileTasks.writeText(`${dir}/only.ts`, "");
+    RuntimeTasks.chdir(dir);
     assertEquals(await glob("*.ts"), ["only.ts"]);
   } finally {
-    Deno.chdir(original);
-    await Deno.remove(dir, { recursive: true });
+    RuntimeTasks.chdir(original);
+    await FileTasks.remove(dir, { recursive: true });
   }
+});
+
+test("glob skips a directory removed after its parent was listed (#1096)", async () => {
+  await withTemp(async (dir) => {
+    for (const sub of ["keep", "gone"]) {
+      await FileTasks.createDirectory(`${dir}/${sub}`, { recursive: false });
+      await FileTasks.writeText(`${dir}/${sub}/a_test.ts`, "");
+    }
+    // Another process removes `gone` once the walk has listed `dir`.
+    const removing = async (path: string) => {
+      if (path.endsWith("/gone")) {
+        await FileTasks.remove(path, { recursive: true });
+      }
+      return await readDir(path);
+    };
+    assertEquals(
+      await globListing("**/*_test.ts", { cwd: dir }, removing),
+      ["keep/a_test.ts"],
+    );
+    // Any other error reading a directory still rejects.
+    await assertRejects(
+      () =>
+        globListing(
+          "**/*.ts",
+          { cwd: dir },
+          (path) =>
+            path.endsWith("/keep")
+              ? Promise.reject(new Error("permission denied"))
+              : readDir(path),
+        ),
+      Error,
+      "permission denied",
+    );
+  });
 });

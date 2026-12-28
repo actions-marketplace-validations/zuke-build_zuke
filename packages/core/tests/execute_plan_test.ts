@@ -10,8 +10,10 @@
  * @module
  */
 
-import { testPlan } from "./_fakes.ts";
-import { assertEquals } from "./_assert.ts";
+import { EnvTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { testPlan } from "../../../tests/_fakes.ts";
+import { assertEquals } from "../../../tests/_assert.ts";
 import { Build, discoverTargets } from "../src/build.ts";
 import { target } from "../src/target.ts";
 import { conditionSkips, defaultPrompt } from "../src/execute_plan.ts";
@@ -29,92 +31,62 @@ const CI_VARS = [
 function withLocalHost(fn: () => void): void {
   const saved = new Map<string, string | undefined>();
   for (const name of CI_VARS) {
-    saved.set(name, Deno.env.get(name));
-    Deno.env.delete(name);
+    saved.set(name, EnvTasks.get(name));
+    EnvTasks.delete(name);
   }
   try {
     fn();
   } finally {
     for (const [name, value] of saved) {
-      if (value === undefined) Deno.env.delete(name);
-      else Deno.env.set(name, value);
+      if (value === undefined) EnvTasks.delete(name);
+      else EnvTasks.set(name, value);
     }
   }
 }
 
-/** Run `fn` with `Deno.stdin.isTerminal` stubbed, restored afterwards. */
-function withStdinTerminal(stub: () => boolean, fn: () => void): void {
-  const original = Deno.stdin.isTerminal;
-  Deno.stdin.isTerminal = stub;
-  try {
-    fn();
-  } finally {
-    Deno.stdin.isTerminal = original;
-  }
-}
-
-/** Run `fn` with the global `prompt` stubbed, restored afterwards. */
-function withPrompt(
-  stub: (message?: string, defaultValue?: string) => string | null,
-  fn: () => void,
-): void {
-  const original = globalThis.prompt;
-  globalThis.prompt = stub;
-  try {
-    fn();
-  } finally {
-    globalThis.prompt = original;
-  }
-}
-
-Deno.test("defaultPrompt never prompts when the terminal check itself throws", () => {
-  // A runtime with no stdin (a worker, a stripped-down embed) throws from
-  // isTerminal(); that must read as "not interactive", not crash resolution.
-  withPrompt(() => {
-    throw new Error("prompt must not be reached");
-  }, () => {
-    withStdinTerminal(() => {
-      throw new Error("stdin unavailable");
-    }, () => {
-      assertEquals(defaultPrompt("env", "target environment"), undefined);
-    });
+test("defaultPrompt never prompts when stdin is not a terminal", () => {
+  withLocalHost(() => {
+    assertEquals(
+      defaultPrompt("env", "target environment", false, () => {
+        throw new Error("prompt must not be reached");
+      }),
+      undefined,
+    );
   });
 });
 
-Deno.test("defaultPrompt asks at an interactive terminal, labelling flag and description", () => {
-  withLocalHost(() =>
-    withStdinTerminal(() => true, () => {
-      const asked: (string | undefined)[] = [];
-      withPrompt((message) => {
+test("defaultPrompt asks at an interactive terminal, labelling flag and description", () => {
+  withLocalHost(() => {
+    const asked: string[] = [];
+    assertEquals(
+      defaultPrompt("env", "target environment", true, (message) => {
         asked.push(message);
         return "sit-7";
-      }, () => {
-        assertEquals(defaultPrompt("env", "target environment"), "sit-7");
-      });
-      // The label names the flag the operator would have passed, with the
-      // declared description so they know what is being asked for.
-      assertEquals(asked, ["--env (target environment):"]);
-    })
-  );
+      }),
+      "sit-7",
+    );
+    // The label names the flag the operator would have passed, with the
+    // declared description so they know what is being asked for.
+    assertEquals(asked, ["--env (target environment):"]);
+  });
 });
 
-Deno.test("a dismissed prompt leaves the parameter unset", () => {
-  withLocalHost(() =>
-    withStdinTerminal(() => true, () => {
-      const asked: (string | undefined)[] = [];
-      withPrompt((message) => {
+test("a dismissed prompt leaves the parameter unset", () => {
+  withLocalHost(() => {
+    const asked: string[] = [];
+    assertEquals(
+      defaultPrompt("env", undefined, true, (message) => {
         asked.push(message);
         return null; // the operator hit Ctrl-D / entered nothing
-      }, () => {
-        assertEquals(defaultPrompt("env", undefined), undefined);
-      });
-      // Without a description the label is the bare flag.
-      assertEquals(asked, ["--env:"]);
-    })
-  );
+      }),
+      undefined,
+    );
+    // Without a description the label is the bare flag.
+    assertEquals(asked, ["--env:"]);
+  });
 });
 
-Deno.test("conditionSkips keeps triggered targets and tolerates an unbound dependency", async () => {
+test("conditionSkips keeps triggered targets and tolerates an unbound dependency", async () => {
   class B extends Build {
     helper = target().executes(() => {});
     optional = target()

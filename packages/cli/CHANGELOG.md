@@ -1,5 +1,260 @@
 # Changelog
 
+## [2.21.1](https://github.com/zuke-build/zuke/compare/cli-v2.21.0...cli-v2.21.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ai:** show the reviewer nested generics as written ([#1335](https://github.com/zuke-build/zuke/issues/1335)) ([f338b4a](https://github.com/zuke-build/zuke/commit/f338b4ab07d51a4979368c5a01cea50cb41b5ccb))
+
+## [2.21.0](https://github.com/zuke-build/zuke/compare/cli-v2.20.0...cli-v2.21.0) (2026-12-17)
+
+
+### Features
+
+* **core:** read package-lock.json for outdated on Node ([#1332](https://github.com/zuke-build/zuke/issues/1332)) ([2680386](https://github.com/zuke-build/zuke/commit/26803863e9a3f0940c3d7e7e13e1acc0cdb5ca34))
+
+## [2.20.0](https://github.com/zuke-build/zuke/compare/cli-v2.19.0...cli-v2.20.0) (2026-12-14)
+
+
+### Features
+
+* **astro:** manage background servers with stop, status and logs ([#1328](https://github.com/zuke-build/zuke/issues/1328)) ([3c4380e](https://github.com/zuke-build/zuke/commit/3c4380e7fb630a5b0ebba15cac1876ec958ea901))
+
+## [2.19.0](https://github.com/zuke-build/zuke/compare/cli-v2.18.1...cli-v2.19.0) (2026-12-14)
+
+
+### Features
+
+* **astro:** add a typed wrapper for the Astro CLI ([#1325](https://github.com/zuke-build/zuke/issues/1325)) ([c910736](https://github.com/zuke-build/zuke/commit/c9107364e3542c7ea0d34ff5801475dff5ad3709))
+
+## [2.18.1](https://github.com/zuke-build/zuke/compare/cli-v2.18.0...cli-v2.18.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cli:** do before a Node build what the launchers do ([#1322](https://github.com/zuke-build/zuke/issues/1322)) ([1981136](https://github.com/zuke-build/zuke/commit/1981136fca3edab57053f9cacb93f5deaf7de630))
+
+## [2.18.0](https://github.com/zuke-build/zuke/compare/cli-v2.17.1...cli-v2.18.0) (2026-12-12)
+
+
+### Features
+
+* **ai:** let a trusted push review approve, one review per PR at a time ([#1319](https://github.com/zuke-build/zuke/issues/1319)) ([7aa891b](https://github.com/zuke-build/zuke/commit/7aa891b0d42fb2c031bb1490ce554eff1dd6f063))
+
+## [2.17.1](https://github.com/zuke-build/zuke/compare/cli-v2.17.0...cli-v2.17.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **cli:** ask setup's questions on Node, not only on Deno ([#1317](https://github.com/zuke-build/zuke/issues/1317)) ([4f11efb](https://github.com/zuke-build/zuke/commit/4f11efb3903eee4b3477f847d529e9c92d2c450a))
+
+## [2.17.0](https://github.com/zuke-build/zuke/compare/cli-v2.16.1...cli-v2.17.0) (2026-12-11)
+
+
+### Features
+
+* **core:** add wait_run, and stop calling a suspended MCP run succeeded ([#1314](https://github.com/zuke-build/zuke/issues/1314)) ([e526275](https://github.com/zuke-build/zuke/commit/e5262758c7721c75a76fbe019c7968f5ee7abd8d))
+
+## [2.16.1](https://github.com/zuke-build/zuke/compare/cli-v2.16.0...cli-v2.16.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **core:** stop a cancelled command together with what it started ([#1311](https://github.com/zuke-build/zuke/issues/1311)) ([b6bf366](https://github.com/zuke-build/zuke/commit/b6bf366a6fa8094bccf099a574ae139b533328e7))
+
+## [2.16.0](https://github.com/zuke-build/zuke/compare/cli-v2.15.1...cli-v2.16.0) (2026-12-10)
+
+
+### Features
+
+* **core:** mask a registry run's output like a single-build run's ([#1305](https://github.com/zuke-build/zuke/issues/1305)) ([c31012c](https://github.com/zuke-build/zuke/commit/c31012c7cb21269711b30ee876c74807b82e75ec))
+
+
+### Bug Fixes
+
+* **core:** return a run's own output from zuke mcp run tools ([#1303](https://github.com/zuke-build/zuke/issues/1303)) ([fb2e606](https://github.com/zuke-build/zuke/commit/fb2e606f8f71d44f5e8a60a9b12b181825a29975))
+* **core:** stop a run's body promptly when another process cancels it ([#1309](https://github.com/zuke-build/zuke/issues/1309)) ([5511547](https://github.com/zuke-build/zuke/commit/55115479e7985c62d24c6b742268d0490402aece))
+
+## [2.15.1](https://github.com/zuke-build/zuke/compare/cli-v2.15.0...cli-v2.15.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ai:** skip review decisions on the token's own pull request ([#1300](https://github.com/zuke-build/zuke/issues/1300)) ([d8e071c](https://github.com/zuke-build/zuke/commit/d8e071c7f3c7a578542441a3ad1e5804adb4d050))
+
+## [2.15.0](https://github.com/zuke-build/zuke/compare/cli-v2.14.3...cli-v2.15.0) (2026-12-08)
+
+
+### Features
+
+* **ai:** let a clean AI review approve the pull request ([#1295](https://github.com/zuke-build/zuke/issues/1295)) ([2b90ac2](https://github.com/zuke-build/zuke/commit/2b90ac2781993ca833d831e1de8e689e19823192))
+
+## [2.14.3](https://github.com/zuke-build/zuke/compare/cli-v2.14.2...cli-v2.14.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **ai:** give only the re-run its own job with actions: write ([#1292](https://github.com/zuke-build/zuke/issues/1292)) ([492db5c](https://github.com/zuke-build/zuke/commit/492db5c41f408748f416c6d30610da9ac411ecfc))
+
+## [2.14.2](https://github.com/zuke-build/zuke/compare/cli-v2.14.1...cli-v2.14.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **cli:** release the CLI whenever a package its binary embeds changes ([#1285](https://github.com/zuke-build/zuke/issues/1285)) ([4808e27](https://github.com/zuke-build/zuke/commit/4808e27cb2cb8920bfe68cf84fd4d9c3290c741b))
+* **cli:** resync the embed record after the ai and engine changes ([#1290](https://github.com/zuke-build/zuke/issues/1290)) ([692548e](https://github.com/zuke-build/zuke/commit/692548e2a91f489285e44b7764f4558b1875078e))
+
+## [2.14.1](https://github.com/zuke-build/zuke/compare/cli-v2.14.0...cli-v2.14.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **cli:** print a command's usage on --help instead of running it ([#1276](https://github.com/zuke-build/zuke/issues/1276)) ([e6ee628](https://github.com/zuke-build/zuke/commit/e6ee628d0b1b87b1d763a016756751d80fd97ebb))
+
+## [2.14.0](https://github.com/zuke-build/zuke/compare/cli-v2.13.1...cli-v2.14.0) (2026-12-04)
+
+
+### Features
+
+* **core:** write a command's stdout to a file, and import redirects with it ([#1273](https://github.com/zuke-build/zuke/issues/1273)) ([7b99159](https://github.com/zuke-build/zuke/commit/7b9915900033d27c84d961281d97f825d194bafe))
+
+## [2.13.1](https://github.com/zuke-build/zuke/compare/cli-v2.13.0...cli-v2.13.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **cli:** import package.json scripts as npm run runs them ([#1266](https://github.com/zuke-build/zuke/issues/1266)) ([ab8fdef](https://github.com/zuke-build/zuke/commit/ab8fdefdefdcb9bf957e353bad62b2f1b3bc2490))
+* **core:** make concurrent installRelease calls robust on Windows ([#1271](https://github.com/zuke-build/zuke/issues/1271)) ([15d2080](https://github.com/zuke-build/zuke/commit/15d20806a6827189832b94c941ae7c6df66e2d68))
+
+## [2.13.0](https://github.com/zuke-build/zuke/compare/cli-v2.12.0...cli-v2.13.0) (2026-11-30)
+
+
+### Features
+
+* **cli:** ask before installing a runtime or uv on every zuke, Node included ([#1254](https://github.com/zuke-build/zuke/issues/1254)) ([b1764bf](https://github.com/zuke-build/zuke/commit/b1764bfd889a1f8ee9ab17f3d8344d66314198cb))
+
+## [2.12.0](https://github.com/zuke-build/zuke/compare/cli-v2.11.0...cli-v2.12.0) (2026-11-30)
+
+
+### Features
+
+* **core:** install atomically and add RuntimeTasks.confirm; run uv's static build on musl ([#1252](https://github.com/zuke-build/zuke/issues/1252)) ([efb8cad](https://github.com/zuke-build/zuke/commit/efb8cadaae124aeff83cfd3c2025395db616917a))
+
+## [2.11.0](https://github.com/zuke-build/zuke/compare/cli-v2.10.0...cli-v2.11.0) (2026-11-30)
+
+
+### Features
+
+* **cli:** install a pinned uv when a Python build needs one ([#1248](https://github.com/zuke-build/zuke/issues/1248)) ([3530480](https://github.com/zuke-build/zuke/commit/3530480cd2dfd9e53d7e3b0ab84882c7a29ea721))
+* **cli:** run the build without the launcher, and install Node or Deno when missing ([#1245](https://github.com/zuke-build/zuke/issues/1245)) ([2d0ee1a](https://github.com/zuke-build/zuke/commit/2d0ee1a14b37695de6a0443f716047d985daf2bf))
+
+## [2.10.0](https://github.com/zuke-build/zuke/compare/cli-v2.9.1...cli-v2.10.0) (2026-11-28)
+
+
+### Features
+
+* **core:** relaunch registered Node builds with Node, and drop Deno-only wording from the CLI and review jobs ([#1242](https://github.com/zuke-build/zuke/issues/1242)) ([13a736e](https://github.com/zuke-build/zuke/commit/13a736ed276d90d768a6bb4b941734956d5d7952))
+
+## [2.9.1](https://github.com/zuke-build/zuke/compare/cli-v2.9.0...cli-v2.9.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* **cli:** the launchers bootstrap Deno 2.9.8, on Deno's 2.9 LTS line ([#1226](https://github.com/zuke-build/zuke/issues/1226)) ([2bde807](https://github.com/zuke-build/zuke/commit/2bde80743388aef97910b4bdec48d1c74b45aa4f))
+
+## [2.9.0](https://github.com/zuke-build/zuke/compare/cli-v2.8.0...cli-v2.9.0) (2026-11-27)
+
+
+### Features
+
+* **cli:** setup defaults to Node, and converts a Deno project in place ([#1209](https://github.com/zuke-build/zuke/issues/1209)) ([faf34d4](https://github.com/zuke-build/zuke/commit/faf34d4aae2d74d1f0205f9f75f7d067169bb908))
+* **cli:** tell Deno projects how long Deno support is confirmed ([#1212](https://github.com/zuke-build/zuke/issues/1212)) ([eb54487](https://github.com/zuke-build/zuke/commit/eb54487f309c21296daee513707fe4f624c7aeb4))
+* **cli:** zuke import scaffolds Node, and converting moves .mcp.json ([#1220](https://github.com/zuke-build/zuke/issues/1220)) ([c03d1aa](https://github.com/zuke-build/zuke/commit/c03d1aa6d9bc046c1d12850100fd4e7e87a732f8))
+
+## [2.8.0](https://github.com/zuke-build/zuke/compare/cli-v2.7.0...cli-v2.8.0) (2026-11-23)
+
+
+### Features
+
+* **cli:** zuke add, remove, cache and relock run npm in a Node project ([#1112](https://github.com/zuke-build/zuke/issues/1112)) ([65b895c](https://github.com/zuke-build/zuke/commit/65b895c3413e2905d8857f830eaa22d4e09d02e7))
+
+
+### Bug Fixes
+
+* **cli:** find the launchers' Deno from the Node binary when PATH has none ([#1128](https://github.com/zuke-build/zuke/issues/1128)) ([9e6d1df](https://github.com/zuke-build/zuke/commit/9e6d1df90b6ce1fe87d49ecae162313b72d87516))
+* **cli:** zuke setup --dir creates the directory it names ([#1120](https://github.com/zuke-build/zuke/issues/1120)) ([0c9fed9](https://github.com/zuke-build/zuke/commit/0c9fed997542af5a7b688ed7d88fdb7d8f3a1b0d))
+
+## [2.7.0](https://github.com/zuke-build/zuke/compare/cli-v2.6.0...cli-v2.7.0) (2026-11-22)
+
+
+### Features
+
+* **cli:** a runtime field in zuke.json runs a build file on Node ([#1104](https://github.com/zuke-build/zuke/issues/1104)) ([7dccb0a](https://github.com/zuke-build/zuke/commit/7dccb0aaf07b87ebddf2667bf810e8730362f6e3))
+* **cli:** zuke setup --runtime node, with launchers that bootstrap a pinned Node ([#1107](https://github.com/zuke-build/zuke/issues/1107)) ([715d038](https://github.com/zuke-build/zuke/commit/715d038f3ef2fe7e8ed3a2d0449313d6ac03b06e))
+
+## [2.6.0](https://github.com/zuke-build/zuke/compare/cli-v2.5.0...cli-v2.6.0) (2026-11-20)
+
+
+### Features
+
+* **cli:** publish @zuke-build/cli to npm ([#1093](https://github.com/zuke-build/zuke/issues/1093)) ([d205884](https://github.com/zuke-build/zuke/commit/d205884714e155e7e7f1cc1c8cabd568b6b3695e))
+
+## [2.5.0](https://github.com/zuke-build/zuke/compare/cli-v2.4.0...cli-v2.5.0) (2026-11-18)
+
+
+### Features
+
+* **cli:** new projects get build.ts, and the setup wizard asks ([#1001](https://github.com/zuke-build/zuke/issues/1001)) ([db66a9a](https://github.com/zuke-build/zuke/commit/db66a9a28903a096ca5f5f932c9c9790bf74b105))
+* **cli:** the build file is named in zuke.json ([#998](https://github.com/zuke-build/zuke/issues/998)) ([cb6ed02](https://github.com/zuke-build/zuke/commit/cb6ed02a9cd66a31bc8fe3b072f131b891180d7a))
+
+## [2.4.0](https://github.com/zuke-build/zuke/compare/cli-v2.3.0...cli-v2.4.0) (2026-11-04)
+
+
+### Features
+
+* **cli:** an SDK project never needs Deno, its launchers and CI run the zuke binary ([#984](https://github.com/zuke-build/zuke/issues/984)) ([a4fd57e](https://github.com/zuke-build/zuke/commit/a4fd57ea4853294083890c0c33d5acf5939cbd52))
+
+## [2.3.0](https://github.com/zuke-build/zuke/compare/cli-v2.2.0...cli-v2.3.0) (2026-11-04)
+
+
+### Features
+
+* **cli:** the zuke binary runs a Python build on an engine compiled into it, with no Deno ([#982](https://github.com/zuke-build/zuke/issues/982)) ([25f82ab](https://github.com/zuke-build/zuke/commit/25f82ab177c8790478d574deab07df9242879c10))
+* **cli:** zuke import reads a Python project's tasks from pyproject.toml ([#979](https://github.com/zuke-build/zuke/issues/979)) ([df4db27](https://github.com/zuke-build/zuke/commit/df4db2757645bfd8b98c95badf35781447bfa839))
+
+## [2.2.0](https://github.com/zuke-build/zuke/compare/cli-v2.1.1...cli-v2.2.0) (2026-11-03)
+
+
+### Features
+
+* **cli:** the zuke command treats a Python build as a first-class project, without the launchers ([#969](https://github.com/zuke-build/zuke/issues/969)) ([793043a](https://github.com/zuke-build/zuke/commit/793043aa34fd66326e18ed0c1c0af53e4b12f2f9))
+
+## [2.1.1](https://github.com/zuke-build/zuke/compare/cli-v2.1.0...cli-v2.1.1) (2026-11-03)
+
+
+### Bug Fixes
+
+* **core:** harden secret redaction, the remote cache, registry launches and the release pipeline ([#966](https://github.com/zuke-build/zuke/issues/966)) ([cd1d3cb](https://github.com/zuke-build/zuke/commit/cd1d3cba395f1e03d9123a4ca3b7a1cd3a3b4c8c))
+
+## [2.1.0](https://github.com/zuke-build/zuke/compare/cli-v2.0.0...cli-v2.1.0) (2026-11-03)
+
+
+### Features
+
+* **cli:** zuke setup --sdk python scaffolds an engine-hosted build, and zuke upgrade --engine moves its pin ([#961](https://github.com/zuke-build/zuke/issues/961)) ([1f4d52c](https://github.com/zuke-build/zuke/commit/1f4d52c7eb9406e68a71e5ea5d3022225246ac74))
+
+## [2.0.0](https://github.com/zuke-build/zuke/compare/cli-v1.17.0...cli-v2.0.0) (2026-11-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** run a build another SDK hosts through @zuke/engine, from the launchers and the zuke command ([#919](https://github.com/zuke-build/zuke/issues/919))
+
+### Features
+
+* **cli:** run a build another SDK hosts through @zuke/engine, from the launchers and the zuke command ([#919](https://github.com/zuke-build/zuke/issues/919)) ([9fbc82e](https://github.com/zuke-build/zuke/commit/9fbc82e86eb390099548180cd0233ebdf2cb0f19))
+
 ## [1.17.0](https://github.com/zuke-build/zuke/compare/cli-v1.16.0...cli-v1.17.0) (2026-10-19)
 
 

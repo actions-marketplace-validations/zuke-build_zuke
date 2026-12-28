@@ -18,7 +18,9 @@
  * @module
  */
 
-import { assertEquals } from "../packages/core/tests/_assert.ts";
+import { type DirectoryEntry, FileTasks } from "@zuke/core";
+import { test } from "./_testing.ts";
+import { assertEquals } from "./_assert.ts";
 
 /** The device names Windows reserves, whatever extension follows them. */
 const RESERVED = new Set([
@@ -48,10 +50,22 @@ function deviceName(fileName: string): string {
   return (dot === -1 ? fileName : fileName.slice(0, dot)).toLowerCase();
 }
 
-/** Every path under `dir`, recursively, skipping what git does not track. */
+/**
+ * Every path under `dir`, recursively, skipping what git does not track. A
+ * directory that is gone by the time it is read is skipped too: the gate's
+ * other steps create and remove scratch directories in the repository root
+ * (`.fmt-text-*`, `.snippets-*`) while the tests run, and none is tracked.
+ */
 async function walk(dir: string): Promise<string[]> {
   const found: string[] = [];
-  for await (const entry of Deno.readDir(dir)) {
+  let entries: DirectoryEntry[];
+  try {
+    entries = await FileTasks.readDirectory(dir);
+  } catch (error) {
+    if (FileTasks.isNotFound(error)) return found;
+    throw error;
+  }
+  for (const entry of entries) {
     if (SKIP.has(entry.name)) continue;
     const path = `${dir}/${entry.name}`;
     found.push(path);
@@ -60,7 +74,7 @@ async function walk(dir: string): Promise<string[]> {
   return found;
 }
 
-Deno.test("no path is named after a reserved DOS device", async () => {
+test("no path is named after a reserved DOS device", async () => {
   const offending: string[] = [];
   for (const path of await walk(".")) {
     const name = path.slice(path.lastIndexOf("/") + 1);
@@ -76,7 +90,7 @@ Deno.test("no path is named after a reserved DOS device", async () => {
   );
 });
 
-Deno.test("the device check reads the name before the extension", () => {
+test("the device check reads the name before the extension", () => {
   // The rule this test exists for: an extension does not make it a file.
   assertEquals(deviceName("nul.ts"), "nul");
   assertEquals(deviceName("NUL"), "nul");

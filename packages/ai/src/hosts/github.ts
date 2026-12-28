@@ -13,15 +13,23 @@ import { type GhReactionContent, GhTasks } from "@zuke/gh";
 import {
   type CallerVerdict,
   commandCaller,
+  commandFloor,
+  mayApproveOnPush,
   mayStartReview,
+  REVIEW_AUTHOR_ENV,
+  REVIEW_BRANCH_ENV,
+  type Standing,
 } from "../callers.ts";
 import { parsePullNumber, REVIEW_PR_ENV } from "../diff.ts";
 import { dig } from "../json.ts";
+import { GITHUB_API as API, githubHeaders } from "./github_api.ts";
 import {
   githubReactions,
   githubReplyReactions,
   postReaction,
 } from "./github_reactions.ts";
+import { githubPullReviews } from "./github_pull_reviews.ts";
+import { rerunGithubReview } from "./github_rerun.ts";
 import { githubReviewThreads } from "./github_threads.ts";
 import {
   type CommandSignal,
@@ -34,12 +42,10 @@ import {
   type HostComment,
   paginateLinked,
   probeString,
+  type PushApprovalHold,
   readEnv,
   type ReviewHost,
 } from "./types.ts";
-
-/** The GitHub REST API origin. */
-const API = "https://api.github.com";
 
 /** Everything needed to comment on a pull request. */
 export interface GithubContext {
@@ -111,14 +117,70 @@ export function authorizeGithubCommand(
   const id = env(REVIEW_COMMENT_ENV);
   if (id === undefined || id === "") return undefined;
   const caller = commandCaller(env);
-  const repo = env("GITHUB_REPOSITORY") ?? "";
   return (token, doFetch) =>
-    mayStartReview(
-      caller,
-      (login) =>
-        GhTasks.collaboratorPermission((s) =>
-          s.repo(repo).token(token).fetch(doFetch).login(login)
-        ),
+    mayStartReview(caller, collaboratorLookup(env, token, doFetch));
+}
+
+/**
+ * Why this run must not approve the pull request, for a trusted push review —
+ * see {@link mayApproveOnPush}; `undefined` on any other run, decided from the
+ * environment alone.
+ */
+export function githubPushApprovalHold(
+  env: EnvReader,
+): PushApprovalHold | undefined {
+  const author = env(REVIEW_AUTHOR_ENV);
+  if (author === undefined) return undefined;
+  return (token, head, doFetch) =>
+    mayApproveOnPush(
+      author,
+      () => branchPushers(env, token, head, doFetch),
+      commandFloor(env),
+      collaboratorLookup(env, token, doFetch),
+    );
+}
+
+/**
+ * The login behind every push to the branch {@link REVIEW_BRANCH_ENV} names,
+ * from the repository's activity log, `""` for a push with no account. Throws
+ * when the log does not show the push of `head`, so a push it is missing is
+ * never taken for an admitted one.
+ */
+async function branchPushers(
+  env: EnvReader,
+  token: string,
+  head: string,
+  doFetch: typeof fetch,
+): Promise<string[]> {
+  const repo = env("GITHUB_REPOSITORY") ?? "";
+  const ref = `refs/heads/${env(REVIEW_BRANCH_ENV) ?? ""}`;
+  const pushers: string[] = [];
+  let shown = false;
+  await paginateLinked(
+    `${API}/repos/${repo}/activity?ref=${encodeURIComponent(ref)}&per_page=100`,
+    githubHeaders(token),
+    "GitHub",
+    doFetch,
+    (entry) => {
+      const login = dig(entry, "actor", "login");
+      pushers.push(typeof login === "string" ? login : "");
+      shown ||= dig(entry, "after") === head;
+    },
+  );
+  if (!shown) throw new Error("the head's push is not in the activity log");
+  return pushers;
+}
+
+/** Asks the collaborators API, with `token`, what a login may do here. */
+function collaboratorLookup(
+  env: EnvReader,
+  token: string,
+  doFetch: typeof fetch,
+): (login: string) => Promise<Standing> {
+  const repo = env("GITHUB_REPOSITORY") ?? "";
+  return (login) =>
+    GhTasks.collaboratorPermission((s) =>
+      s.repo(repo).token(token).fetch(doFetch).login(login)
     );
 }
 
@@ -163,17 +225,6 @@ export function resolveGithubContext(
     owner: repo.slice(0, slash),
     repo: repo.slice(slash + 1),
     pull,
-  };
-}
-
-/** The request headers for a GitHub REST call. */
-export function githubHeaders(token: string): Record<string, string> {
-  return {
-    "authorization": `Bearer ${token}`,
-    "accept": "application/vnd.github+json",
-    "x-github-api-version": "2022-11-28",
-    "content-type": "application/json",
-    "user-agent": "zuke-ai",
   };
 }
 
@@ -360,6 +411,8 @@ export const githubHost: ReviewHost = {
   },
   acknowledgeCommand: acknowledgeGithubCommand,
   authorizeCommand: authorizeGithubCommand,
+  pushApprovalHold: githubPushApprovalHold,
+  rerunCommand: rerunGithubReview,
   reactions(token, env) {
     const context = resolveGithubContext(token, env);
     if (context === undefined) return undefined;
@@ -369,5 +422,10 @@ export const githubHost: ReviewHost = {
     const context = resolveGithubContext(token, env);
     if (context === undefined) return undefined;
     return githubReplyReactions(context);
+  },
+  pullReviews(token, env) {
+    const context = resolveGithubContext(token, env);
+    if (context === undefined) return undefined;
+    return githubPullReviews(context);
   },
 };

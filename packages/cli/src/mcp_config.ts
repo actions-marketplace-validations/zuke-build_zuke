@@ -9,7 +9,11 @@
  *
  * The file is Claude Code's project format (`mcpServers.<name>`), which Codex
  * and most stdio MCP clients read too. The command is `deno run -A zuke.ts
- * mcp` rather than the launcher because it is the same on every platform.
+ * mcp` rather than the launcher because it is the same on every platform. A
+ * build another SDK hosts runs `jsr:@zuke/engine@<version>` in its place, or,
+ * when the compiled `zuke` binary is the one registering it, `zuke mcp`: the
+ * binary carries the engine, so that needs no Deno and cannot drift from the
+ * pin, and it is a real executable an MCP client can start without a shell.
  *
  * @module
  */
@@ -24,22 +28,60 @@ export const MCP_SERVER_NAME = "zuke";
 
 /** One server entry in `mcpServers`: the command and its arguments. */
 export interface McpServerEntry {
-  /** The executable — always `deno`, which is the same on every platform. */
+  /**
+   * The executable: `deno`, which is the same on every platform, or the
+   * compiled `zuke` for a hosted build it registered.
+   */
   command: string;
-  /** The arguments: `run -A zuke.ts mcp`, plus `--allow-run` when asked for. */
+  /**
+   * The arguments: `run -A zuke.ts mcp`, with the engine release in place of
+   * `zuke.ts` for a hosted build, or just `mcp` for the compiled `zuke`; plus
+   * `--allow-run` when asked for.
+   */
   args: string[];
 }
 
+/** The `mcp` command's arguments: read-only unless `allowRun` opts in. */
+function mcpArgs(allowRun: boolean): string[] {
+  return ["mcp", ...(allowRun ? ["--allow-run"] : [])];
+}
+
 /**
- * The entry that launches this build's MCP server. Read-only by default: the
- * agent can inspect the build but not execute targets until `allowRun` opts
- * in, mirroring `zuke mcp --allow-run`.
+ * The entry that launches the MCP server of a TypeScript build whose file is
+ * `buildFile`: `deno run -A zuke.ts mcp`.
+ * Read-only by default: the agent can inspect the build but not execute
+ * targets until `allowRun` opts in, mirroring `zuke mcp --allow-run`.
  */
-export function mcpServerEntry(allowRun: boolean): McpServerEntry {
+export function mcpServerEntry(
+  allowRun: boolean,
+  buildFile: string,
+): McpServerEntry {
   return {
     command: "deno",
-    args: ["run", "-A", "zuke.ts", "mcp", ...(allowRun ? ["--allow-run"] : [])],
+    args: ["run", "-A", buildFile, ...mcpArgs(allowRun)],
   };
+}
+
+/**
+ * The entry a hosted build is registered with: `zuke mcp`, which the
+ * standalone binary runs on the engine it carries, with no Deno.
+ */
+export function binaryMcpEntry(allowRun: boolean): McpServerEntry {
+  return { command: "zuke", args: mcpArgs(allowRun) };
+}
+
+/**
+ * The entry a Node project is registered with: `node zuke.ts mcp`, the Node
+ * counterpart of {@link mcpServerEntry}. `.mcp.json` is committed and shared,
+ * so it names the runtime rather than a launcher script, which a Windows MCP
+ * client could not start. It needs Node 26 or newer on `PATH` and the
+ * project's dependencies installed, which a first `./zuke` run does.
+ */
+export function nodeMcpEntry(
+  allowRun: boolean,
+  buildFile: string,
+): McpServerEntry {
+  return { command: "node", args: [buildFile, ...mcpArgs(allowRun)] };
 }
 
 /**
@@ -65,7 +107,7 @@ export type McpConfig =
   };
 
 /** Whether `value` is a well-formed server entry: a command and its arguments. */
-function isServerEntry(value: unknown): value is McpServerEntry {
+export function isServerEntry(value: unknown): value is McpServerEntry {
   return isRecord(value) && typeof value.command === "string" &&
     Array.isArray(value.args) &&
     value.args.every((arg) => typeof arg === "string");
@@ -93,18 +135,18 @@ export function parseMcpConfig(text: string): McpConfig {
 }
 
 /**
- * Merge the `zuke` server into a parsed `.mcp.json` document, preserving
- * every other server and top-level key. `document` is the object
+ * Merge `entry` as the `zuke` server into a parsed `.mcp.json` document,
+ * preserving every other server and top-level key. `document` is the object
  * {@link parseMcpConfig} yielded, or `{}` to start fresh; an existing `zuke`
  * entry is replaced. Pure: it parses nothing and cannot throw.
  */
 export function mergeMcpConfig(
   document: Record<string, unknown>,
-  allowRun: boolean,
+  entry: McpServerEntry,
 ): string {
   const servers: Record<string, unknown> = isRecord(document.mcpServers)
     ? { ...document.mcpServers }
     : {};
-  servers[MCP_SERVER_NAME] = mcpServerEntry(allowRun);
+  servers[MCP_SERVER_NAME] = entry;
   return `${JSON.stringify({ ...document, mcpServers: servers }, null, 2)}\n`;
 }

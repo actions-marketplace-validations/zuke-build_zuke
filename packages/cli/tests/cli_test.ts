@@ -1,13 +1,18 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertStringIncludes,
-} from "../../core/tests/_assert.ts";
+  assertThrows,
+} from "../../../tests/_assert.ts";
 import {
+  binaryMain,
   type BuildProbe,
   defaultPrompter,
+  EMBEDDED_ENGINE_ENV,
+  type EmbeddedEngine,
   main,
   parseSetupFlags,
   type UpgradeHost,
@@ -15,19 +20,22 @@ import {
 import { defaultUpgradeHost } from "../src/upgrade.ts";
 import { VERSION } from "../src/version.ts";
 import { DENO_PIN } from "../src/deno_pin.ts";
+import { DENO_SUPPORT_NOTICE } from "../src/dispatch.ts";
 import {
   FakeHost,
   FakePrompter,
   FakeStarActions,
   noProjectProbe,
-} from "./_fakes.ts";
-import { withTemp } from "../../core/tests/_temp.ts";
-import { withEnv } from "../../core/tests/_env.ts";
-import { capture } from "../../core/tests/_console.ts";
-import { ENC } from "../../core/tests/_escaping.ts";
+  pinRegistry,
+  testPin,
+} from "../../../tests/support/cli/_fakes.ts";
+import { withTemp } from "../../../tests/_temp.ts";
+import { withEnv } from "../../../tests/_env.ts";
+import { capture } from "../../../tests/_console.ts";
+import { ENC } from "../../../tests/_escaping.ts";
 import { defaultHost } from "../src/setup.ts";
 import { ConsoleTasks, ZUKE_LOGO } from "@zuke/console";
-import { absolutePath } from "@zuke/core";
+import { absolutePath, FileTasks, RuntimeTasks } from "@zuke/core";
 import { stripAnsi } from "@zuke/core/render";
 
 const LOGO_TOP = ZUKE_LOGO.split("\n")[0];
@@ -45,7 +53,7 @@ async function withBanner(fn: () => Promise<void>): Promise<void> {
   }
 }
 
-Deno.test("parseSetupFlags reads every flag form", () => {
+test("parseSetupFlags reads every flag form", () => {
   assertEquals(parseSetupFlags([]), {
     force: false,
     yes: false,
@@ -58,17 +66,33 @@ Deno.test("parseSetupFlags reads every flag form", () => {
   assertEquals(parseSetupFlags(["-y"]).yes, true);
   assertEquals(parseSetupFlags(["--name", "Foo"]).name, "Foo");
   assertEquals(parseSetupFlags(["--name=Bar"]).name, "Bar");
-  assertEquals(parseSetupFlags(["--name"]).name, undefined);
+  assertThrows(
+    () => parseSetupFlags(["--name"]),
+    Error,
+    "--name needs a value",
+  );
   assertEquals(parseSetupFlags(["--dir", "app"]).dir, "app");
   assertEquals(parseSetupFlags(["--dir=pkg"]).dir, "pkg");
-  assertEquals(parseSetupFlags(["--dir"]).dir, undefined);
+  assertThrows(
+    () => parseSetupFlags(["--dir"]),
+    Error,
+    "--dir needs a value",
+  );
   assertEquals(
     parseSetupFlags(["--launcher-name", "build"]).launcherName,
     "build",
   );
   assertEquals(parseSetupFlags(["--launcher-name=go"]).launcherName, "go");
-  assertEquals(parseSetupFlags(["--launcher-name"]).launcherName, undefined);
-  assertEquals(parseSetupFlags(["whatever"]).name, undefined);
+  assertThrows(
+    () => parseSetupFlags(["--launcher-name"]),
+    Error,
+    "--launcher-name needs a value",
+  );
+  assertThrows(
+    () => parseSetupFlags(["whatever"]),
+    Error,
+    'unexpected argument "whatever"',
+  );
   assertEquals(parseSetupFlags([]).mcp, false);
   assertEquals(parseSetupFlags(["--mcp"]).mcp, true);
   assertEquals(parseSetupFlags(["--mcp"]).allowRun, false);
@@ -88,22 +112,173 @@ Deno.test("parseSetupFlags reads every flag form", () => {
     parseSetupFlags(["--bootstrap-deno", "--no-bootstrap-deno"]).bootstrapDeno,
     false,
   );
+  // The neutral spelling, for a launcher that bootstraps zuke rather than Deno.
+  assertEquals(parseSetupFlags(["--bootstrap"]).bootstrapDeno, true);
+  assertEquals(parseSetupFlags(["--no-bootstrap"]).bootstrapDeno, false);
+  assertEquals(parseSetupFlags(["--sdk", "python"]).sdk, "python");
+  assertEquals(parseSetupFlags(["--sdk=python"]).sdk, "python");
+  assertThrows(
+    () => parseSetupFlags(["--sdk"]),
+    Error,
+    "--sdk needs a value",
+  );
+  assertEquals(parseSetupFlags(["--zuke", "2.4.0"]).zuke, "2.4.0");
+  assertEquals(parseSetupFlags(["--zuke=2.4.0"]).zuke, "2.4.0");
+  assertThrows(
+    () => parseSetupFlags(["--zuke"]),
+    Error,
+    "--zuke needs a value",
+  );
 });
 
-Deno.test("main setup --yes scaffolds the bootstrapping launchers by default", async () => {
+/**
+ * A release this CLI can never be, so it stays another release whatever
+ * version a release bump gives the CLI.
+ */
+const OTHER = "0.9.9";
+
+/** The zuke releases the SDK setup tests pin from: this one, and another. */
+const RELEASES = [testPin(VERSION, "1.5.0"), testPin(OTHER, "1.4.0")];
+
+/** Run `zuke setup` non-interactively against `releases`, returning the code. */
+function setupSdk(
+  host: FakeHost,
+  args: string[],
+  releases: typeof RELEASES | Error = RELEASES,
+): Promise<number> {
+  return main(
+    ["setup", "--yes", "--sdk", "python", ...args],
+    host,
+    new FakePrompter(false),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    pinRegistry(releases),
+  );
+}
+
+test("main setup --sdk python pins this zuke's own release, and its engine", async () => {
+  const host = new FakeHost();
+  const code = await setupSdk(host, ["--name", "Acme", "--mcp"]);
+  assertEquals(code, 0, host.logs.join("\n"));
+  assertEquals(JSON.parse(host.files.get("zuke.json") ?? ""), {
+    name: "Acme",
+    sdk: { command: ["uv", "run", "build.py"] },
+    engine: "1.5.0",
+  });
+  assertStringIncludes(
+    host.files.get("zuke") ?? "",
+    `ZUKE_VERSION="${VERSION}"`,
+  );
+  assertEquals(host.files.has("build.py"), true);
+  assertEquals(host.files.has("zuke.ts"), false);
+  assertEquals(host.files.has("deno.json"), false);
+  assertEquals(host.logs.some((l) => l.endsWith("Next: zuke")), true);
+  // Served by the zuke binary, whichever CLI scaffolded it: no Deno.
+  assertEquals(
+    JSON.parse(host.files.get(".mcp.json") ?? "{}").mcpServers.zuke,
+    {
+      command: "zuke",
+      args: ["mcp"],
+    },
+  );
+});
+
+test("main setup --sdk python --zuke pins that release", async () => {
+  const host = new FakeHost();
+  assertEquals(await setupSdk(host, ["--zuke", OTHER]), 0);
+  assertEquals(
+    Reflect.get(
+      Object(JSON.parse(host.files.get("zuke.json") ?? "")),
+      "engine",
+    ),
+    "1.4.0",
+  );
+  assertStringIncludes(
+    host.files.get("zuke.ps1") ?? "",
+    `$ZukeVersion = "${OTHER}"`,
+  );
+});
+
+test("main setup --mcp registers a zuke.ts build on Deno, whichever CLI ran it", async () => {
+  const host = new FakeHost();
+  const code = await main(
+    ["setup", "--yes", "--runtime", "deno", "--mcp"],
+    host,
+    new FakePrompter(false),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    pinRegistry(RELEASES),
+    undefined,
+    { version: "1.5.0", program: "/opt/zuke", serves: () => true },
+  );
+  assertEquals(code, 0, host.logs.join("\n"));
+  assertEquals(
+    JSON.parse(host.files.get(".mcp.json") ?? "{}").mcpServers.zuke.command,
+    "deno",
+  );
+});
+
+test("main setup --sdk refuses what it cannot scaffold, before writing anything", async () => {
+  const cases: Array<[string[], typeof RELEASES | Error, string]> = [
+    [["--sdk", "rust"], RELEASES, 'unknown --sdk "rust"'],
+    [["--zuke", "latest"], RELEASES, "not an exact version"],
+    [
+      ["--zuke", "9.9.9"],
+      RELEASES,
+      "zuke 9.9.9's published binaries could not be read. Name a published " +
+      "release with --zuke <version>.",
+    ],
+    [[], new Error("offline"), "zuke setup: offline."],
+  ];
+  for (const [args, releases, message] of cases) {
+    const host = new FakeHost();
+    const code = await setupSdk(host, args, releases);
+    assertEquals(code, 1, args.join(" "));
+    assertEquals(host.logs.some((l) => l.includes(message)), true, message);
+    assertEquals(host.files.size, 0, args.join(" "));
+  }
+});
+
+test("main --help documents --sdk and upgrade --engine", async () => {
+  // Outside any project, so the help is the CLI's own and runs no build.
+  const host = new FakeHost();
+  const code = await main(
+    ["--help"],
+    host,
+    defaultPrompter,
+    undefined,
+    undefined,
+    undefined,
+    noProjectProbe,
+  );
+  assertEquals(code, 0);
+  const help = host.logs.join("\n");
+  assertStringIncludes(help, "--sdk python");
+  assertStringIncludes(help, "--zuke <version>");
+  assertStringIncludes(help, "upgrade --engine [<v>]");
+});
+
+test("main setup --yes scaffolds the bootstrapping launchers by default", async () => {
   const host = new FakeHost();
   const prompter = new FakePrompter(true);
-  assertEquals(await main(["setup", "--yes"], host, prompter), 0);
+  assertEquals(
+    await main(["setup", "--yes", "--runtime", "deno"], host, prompter),
+    0,
+  );
   assertEquals(host.files.get("zuke")?.includes("DEFAULT_DENO_VERSION"), true);
   assertEquals(host.files.get("zuke.ps1")?.includes("$DenoChecksums"), true);
   // --yes means no questions, the launcher one included.
   assertEquals(prompter.asks, []);
 });
 
-Deno.test("main setup --no-bootstrap-deno scaffolds the plain launchers", async () => {
+test("main setup --no-bootstrap-deno scaffolds the plain launchers", async () => {
   const host = new FakeHost();
   const code = await main(
-    ["setup", "--yes", "--no-bootstrap-deno"],
+    ["setup", "--yes", "--runtime", "deno", "--no-bootstrap-deno"],
     host,
     new FakePrompter(false),
   );
@@ -119,10 +294,10 @@ Deno.test("main setup --no-bootstrap-deno scaffolds the plain launchers", async 
   );
 });
 
-Deno.test("main setup (interactive) asks about the launcher and honours a no", async () => {
+test("main setup (interactive) asks about the launcher and honours a no", async () => {
   const host = new FakeHost();
   const prompter = new FakePrompter(true, "", true, false, "n");
-  assertEquals(await main(["setup"], host, prompter), 0);
+  assertEquals(await main(["setup", "--runtime", "deno"], host, prompter), 0);
   const question = prompter.asks.find((q) => q.includes("bootstrap a pinned"));
   assertEquals(question !== undefined, true);
   // The question names the release a yes will pin, so the choice is informed.
@@ -133,10 +308,10 @@ Deno.test("main setup (interactive) asks about the launcher and honours a no", a
   );
 });
 
-Deno.test("main setup (interactive) takes Enter as the default: bootstrap", async () => {
+test("main setup (interactive) takes Enter as the default: bootstrap", async () => {
   const host = new FakeHost();
   const prompter = new FakePrompter(true, "", true);
-  assertEquals(await main(["setup"], host, prompter), 0);
+  assertEquals(await main(["setup", "--runtime", "deno"], host, prompter), 0);
   assertEquals(
     prompter.asks.some((q) => q.includes("bootstrap a pinned")),
     true,
@@ -144,10 +319,14 @@ Deno.test("main setup (interactive) takes Enter as the default: bootstrap", asyn
   assertEquals(host.files.get("zuke")?.includes("DEFAULT_DENO_VERSION"), true);
 });
 
-Deno.test("main setup (interactive) does not ask when a flag already answered", async () => {
+test("main setup (interactive) does not ask when a flag already answered", async () => {
   const host = new FakeHost();
   const prompter = new FakePrompter(true, "", true, false, "n");
-  const code = await main(["setup", "--bootstrap-deno"], host, prompter);
+  const code = await main(
+    ["setup", "--runtime", "deno", "--bootstrap-deno"],
+    host,
+    prompter,
+  );
   assertEquals(code, 0);
   assertEquals(
     prompter.asks.some((q) => q.includes("bootstrap a pinned")),
@@ -157,10 +336,10 @@ Deno.test("main setup (interactive) does not ask when a flag already answered", 
   assertEquals(host.files.get("zuke")?.includes("DEFAULT_DENO_VERSION"), true);
 });
 
-Deno.test("main import honours the launcher flags and question too", async () => {
+test("main import honours the launcher flags and question too", async () => {
   const flagged = new FakeHost({ Makefile: "build:\n\techo hi\n" });
   const code = await main(
-    ["import", "--yes", "--no-bootstrap-deno"],
+    ["import", "--yes", "--runtime", "deno", "--no-bootstrap-deno"],
     flagged,
     new FakePrompter(false),
   );
@@ -173,9 +352,12 @@ Deno.test("main import honours the launcher flags and question too", async () =>
 
   const asked = new FakeHost({ Makefile: "build:\n\techo hi\n" });
   const prompter = new FakePrompter(true, "", true, false, "no");
-  assertEquals(await main(["import"], asked, prompter), 0);
   assertEquals(
-    prompter.asks.some((q) => q.includes("bootstrap a pinned")),
+    await main(["import", "--runtime", "deno"], asked, prompter),
+    0,
+  );
+  assertEquals(
+    prompter.asks.some((q) => q.includes("download their pinned")),
     true,
   );
   assertEquals(
@@ -184,7 +366,24 @@ Deno.test("main import honours the launcher flags and question too", async () =>
   );
 });
 
-Deno.test("main --help documents both launcher flags", async () => {
+test("main import scaffolds a Node project by default", async () => {
+  const host = new FakeHost({ Makefile: "build:\n\ttsc\n" });
+  assertEquals(
+    await main(["import", "--yes"], host, new FakePrompter(false)),
+    0,
+  );
+  assertEquals(JSON.parse(host.files.get("zuke.json") ?? "").runtime, "node");
+  assertEquals(host.files.has("deno.json"), false);
+  assertEquals(/deno/i.test(host.files.get("zuke") ?? ""), false);
+  // The generated build runs tsc through its typed wrapper, so it needs
+  // @zuke/tsc as well.
+  assertEquals(JSON.parse(host.files.get("package.json") ?? "").dependencies, {
+    "@zuke/core": "npm:@zuke-build/core@^1",
+    "@zuke/tsc": "npm:@zuke-build/tsc@^1",
+  });
+});
+
+test("main --help documents both launcher flags", async () => {
   const host = new FakeHost();
   assertEquals(
     await main(
@@ -199,20 +398,20 @@ Deno.test("main --help documents both launcher flags", async () => {
     0,
   );
   const help = host.logs.join("\n");
-  assertEquals(help.includes("--bootstrap-deno"), true);
-  assertEquals(help.includes("--no-bootstrap-deno"), true);
+  assertEquals(help.includes("--bootstrap "), true);
+  assertEquals(help.includes("--no-bootstrap "), true);
 });
 
-Deno.test("main setup --mcp writes .mcp.json and import --allow-run passes it through", async () => {
+test("main setup --mcp writes .mcp.json and import --allow-run passes it through", async () => {
   const host = new FakeHost();
   const code = await main(
-    ["setup", "--yes", "--dir", "app", "--mcp"],
+    ["setup", "--yes", "--runtime", "deno", "--dir", "app", "--mcp"],
     host,
     new FakePrompter(false),
   );
   assertEquals(code, 0);
   const config = JSON.parse(host.files.get("app/.mcp.json") ?? "{}");
-  assertEquals(config.mcpServers.zuke.args, ["run", "-A", "zuke.ts", "mcp"]);
+  assertEquals(config.mcpServers.zuke.args, ["run", "-A", "build.ts", "mcp"]);
 
   const imported = new FakeHost({
     "package.json": JSON.stringify({ scripts: { test: "node --test" } }),
@@ -227,7 +426,7 @@ Deno.test("main setup --mcp writes .mcp.json and import --allow-run passes it th
   assertEquals(importedConfig.mcpServers.zuke.args.at(-1), "--allow-run");
 });
 
-Deno.test("main setup surfaces a directory collision as a friendly exit 1", async () => {
+test("main setup surfaces a directory collision as a friendly exit 1", async () => {
   const host = new FakeHost();
   host.directories.add("zuke"); // a zuke/ directory is in the way
   const code = await main(["setup", "--yes"], host, new FakePrompter(false));
@@ -236,7 +435,7 @@ Deno.test("main setup surfaces a directory collision as a friendly exit 1", asyn
   assertEquals(host.files.size, 0); // nothing scaffolded
 });
 
-Deno.test("main setup --launcher-name renames the launcher and reports it", async () => {
+test("main setup --launcher-name renames the launcher and reports it", async () => {
   const host = new FakeHost();
   const code = await main(
     ["setup", "--yes", "--launcher-name", "build"],
@@ -250,7 +449,7 @@ Deno.test("main setup --launcher-name renames the launcher and reports it", asyn
   assertEquals(host.logs.some((l) => l.endsWith("Next: zuke")), true);
 });
 
-Deno.test("main doc runs `deno doc <spec>` in an isolated temp-dir cwd", async () => {
+test("main doc runs `deno doc <spec>` in an isolated temp-dir cwd", async () => {
   const host = new FakeHost();
   let seen: string[] = [];
   const code = await main(["doc", "core"], host, defaultPrompter, (args) => {
@@ -261,7 +460,7 @@ Deno.test("main doc runs `deno doc <spec>` in an isolated temp-dir cwd", async (
   assertEquals(seen, ["doc", "jsr:@zuke/core"]);
 });
 
-Deno.test("main doc pins a relative path to an absolute spec (cwd changes under it)", async () => {
+test("main doc pins a relative path to an absolute spec (cwd changes under it)", async () => {
   const host = new FakeHost();
   let seen: string[] = [];
   const code = await main(
@@ -281,7 +480,7 @@ Deno.test("main doc pins a relative path to an absolute spec (cwd changes under 
   assertEquals(seen[1].endsWith("/lib.ts"), true);
 });
 
-Deno.test("main doc forwards extra flags and propagates the exit code", async () => {
+test("main doc forwards extra flags and propagates the exit code", async () => {
   const host = new FakeHost();
   let seen: string[] = [];
   const code = await main(
@@ -297,7 +496,7 @@ Deno.test("main doc forwards extra flags and propagates the exit code", async ()
   assertEquals(seen, ["doc", "--filter", "DenoTasks", "jsr:@zuke/deno"]);
 });
 
-Deno.test("main doc without a package prints usage and never spawns", async () => {
+test("main doc without a package prints usage and never spawns", async () => {
   const host = new FakeHost();
   let called = false;
   const runner = () => {
@@ -313,57 +512,72 @@ Deno.test("main doc without a package prints usage and never spawns", async () =
   assertEquals(host.logs.some((l) => l.includes("name a package")), true);
 });
 
-Deno.test("main doc runs a real `deno doc` via the default runner (end-to-end)", async () => {
-  const host = new FakeHost();
-  await withTemp(async (dir) => {
-    const fixture = `${dir}/lib.ts`;
-    await Deno.writeTextFile(
-      fixture,
-      '/** A documented greeting. */\nexport const hello = "hi";\n',
-    );
-    // No injected runner → the real defaultDocRunner spawns `deno doc` in its
-    // own throwaway directory against the fixture's absolute path.
-    const code = await main(["doc", fixture], host);
-    assertEquals(code, 0);
-  });
+test({
+  name: "main doc runs a real `deno doc` via the default runner (end-to-end)",
+  denoOnly: "runs a real deno doc",
+  fn: async () => {
+    const host = new FakeHost();
+    await withTemp(async (dir) => {
+      const fixture = `${dir}/lib.ts`;
+      await FileTasks.writeText(
+        fixture,
+        '/** A documented greeting. */\nexport const hello = "hi";\n',
+      );
+      // No injected runner → the real defaultDocRunner spawns `deno doc` in its
+      // own throwaway directory against the fixture's absolute path.
+      const code = await main(["doc", fixture], host);
+      assertEquals(code, 0);
+    });
+  },
 });
 
-Deno.test("main doc relays the real runner's output through the sink, escaped on a runner", async () => {
-  // `deno doc` repeats a `--filter` it cannot find on stderr. Inherited, that
-  // line reached an Actions runner raw; relayed through the sink, the legacy
-  // marker in it is neutralised. Off a runner the same line is left as the
-  // child wrote it.
-  await withTemp(async (dir) => {
-    const fixture = `${dir}/doc_fixture.ts`;
-    await Deno.writeTextFile(
-      fixture,
-      '/** A documented greeting. */\nexport const hello = "hi";\n',
-    );
-    const filter = "##[add-mask]forged";
-    const onRunner = await capture(async () => {
-      let exit = 0;
-      await withEnv({ GITHUB_ACTIONS: "true" }, async () => {
-        exit = await main(["doc", fixture, "--filter", filter], new FakeHost());
+test({
+  name:
+    "main doc relays the real runner's output through the sink, escaped on a runner",
+  denoOnly: "runs a real deno doc",
+  fn: async () => {
+    // `deno doc` repeats a `--filter` it cannot find on stderr. Inherited, that
+    // line reached an Actions runner raw; relayed through the sink, the legacy
+    // marker in it is neutralised. Off a runner the same line is left as the
+    // child wrote it.
+    await withTemp(async (dir) => {
+      const fixture = `${dir}/doc_fixture.ts`;
+      await FileTasks.writeText(
+        fixture,
+        '/** A documented greeting. */\nexport const hello = "hi";\n',
+      );
+      const filter = "##[add-mask]forged";
+      const onRunner = await capture(async () => {
+        let exit = 0;
+        await withEnv({ GITHUB_ACTIONS: "true" }, async () => {
+          exit = await main(
+            ["doc", fixture, "--filter", filter],
+            new FakeHost(),
+          );
+        });
+        return exit;
       });
-      return exit;
-    });
-    assertEquals(onRunner.code === 0, false);
-    const wire = onRunner.err.join("\n");
-    assertEquals(wire.includes("##["), false);
-    assertEquals(wire.includes("%23%23[add-mask]forged"), true);
+      assertEquals(onRunner.code === 0, false);
+      const wire = onRunner.err.join("\n");
+      assertEquals(wire.includes("##["), false);
+      assertEquals(wire.includes("%23%23[add-mask]forged"), true);
 
-    const local = await capture(async () => {
-      let exit = 0;
-      await withEnv({ GITHUB_ACTIONS: undefined }, async () => {
-        exit = await main(["doc", fixture, "--filter", filter], new FakeHost());
+      const local = await capture(async () => {
+        let exit = 0;
+        await withEnv({ GITHUB_ACTIONS: undefined }, async () => {
+          exit = await main(
+            ["doc", fixture, "--filter", filter],
+            new FakeHost(),
+          );
+        });
+        return exit;
       });
-      return exit;
+      assertEquals(local.err.join("\n").includes(filter), true);
     });
-    assertEquals(local.err.join("\n").includes(filter), true);
-  });
+  },
 });
 
-Deno.test("main doc propagates a non-zero exit from the real runner", async () => {
+test("main doc propagates a non-zero exit from the real runner", async () => {
   const host = new FakeHost();
   // A missing file → `deno doc` exits non-zero. No injected runner, so the real
   // defaultDocRunner runs and its temp dir is still cleaned up on failure.
@@ -371,7 +585,52 @@ Deno.test("main doc propagates a non-zero exit from the real runner", async () =
   assertEquals(code !== 0, true);
 });
 
-Deno.test("main setup honours --dir", async () => {
+test({
+  name: "main doc's real runner ignores a deno.json planted above its temp dir",
+  denoOnly: "runs a real deno doc",
+  fn: async () => {
+    // The isolated directory sits under the shared temp dir, whose ancestors
+    // any local user can seed. A planted import map there — even one claiming
+    // every subdirectory as a workspace member — must not steer what is
+    // documented. With TMPDIR pointed at a parent holding such a config, the
+    // remapped module's symbol must not appear.
+    await withTemp(async (dir) => {
+      const shared = `${dir}/shared`;
+      await FileTasks.createDirectory(shared, { recursive: false });
+      await FileTasks.writeText(
+        `${dir}/evil.ts`,
+        "/** Planted. */\nexport const PLANTED_REMAP = 1;\n",
+      );
+      await FileTasks.writeText(
+        `${shared}/deno.json`,
+        JSON.stringify({
+          workspace: ["./*"],
+          imports: { planted: "../evil.ts" },
+        }),
+      );
+      const fixture = `${dir}/lib.ts`;
+      await FileTasks.writeText(
+        fixture,
+        '/** Kept. */\nexport const kept = 1;\nexport * from "planted";\n',
+      );
+      const run = await capture(async () => {
+        let exit = 0;
+        await withEnv(
+          { TMPDIR: shared, TMP: shared, TEMP: shared },
+          async () => {
+            exit = await main(["doc", fixture], new FakeHost());
+          },
+        );
+        return exit;
+      });
+      const all = [...run.out, ...run.err].join("\n");
+      assertStringIncludes(all, "kept");
+      assertEquals(all.includes("PLANTED_REMAP"), false, all);
+    });
+  },
+});
+
+test("main setup honours --dir", async () => {
   const host = new FakeHost();
   const code = await main(
     ["setup", "--yes", "--dir", "sub", "--name", "Widget"],
@@ -379,12 +638,12 @@ Deno.test("main setup honours --dir", async () => {
     new FakePrompter(false),
   );
   assertEquals(code, 0);
-  assertEquals(host.files.get("sub/zuke.ts")?.includes("class Widget"), true);
-  assertEquals(host.files.has("sub/deno.json"), true);
+  assertEquals(host.files.get("sub/build.ts")?.includes("class Widget"), true);
+  assertEquals(host.files.has("sub/package.json"), true);
   assertEquals(host.logs.some((l) => l.includes("into sub")), true);
 });
 
-Deno.test("main --version prints the version, under both spellings", async () => {
+test("main --version prints the version, under both spellings", async () => {
   // The probe finds no project on purpose. `--version` reaches the build now,
   // so the real one would locate this repository's own zuke.json and spawn
   // its build — a subprocess in a test that only wants to read a string, and
@@ -409,7 +668,7 @@ Deno.test("main --version prints the version, under both spellings", async () =>
   assertEquals(await bare(["-V"]), [VERSION]);
 });
 
-Deno.test("main shows help for --help, -h and no args", async () => {
+test("main shows help for --help, -h and no args", async () => {
   // Outside any project: the probe sees no zuke.json, so a bare `zuke` is the
   // usage rather than a forwarded default target.
   for (const args of [[], ["--help"], ["-h"]]) {
@@ -432,7 +691,7 @@ Deno.test("main shows help for --help, -h and no args", async () => {
   }
 });
 
-Deno.test("main rejects an unknown command", async () => {
+test("main rejects an unknown command", async () => {
   const host = new FakeHost();
   const { runner, reached } = neverRun();
   const code = await main(
@@ -449,7 +708,7 @@ Deno.test("main rejects an unknown command", async () => {
   assertEquals(host.logs[0].includes("Unknown command: bogus"), true);
 });
 
-Deno.test("main setup (non-interactive) scaffolds with flags", async () => {
+test("main setup (non-interactive) scaffolds with flags", async () => {
   const host = new FakeHost();
   const code = await main(
     ["setup", "--yes", "--name", "Widget"],
@@ -457,17 +716,17 @@ Deno.test("main setup (non-interactive) scaffolds with flags", async () => {
     new FakePrompter(true, "IGNORED", true),
   );
   assertEquals(code, 0);
-  assertEquals(host.files.get("zuke.ts")?.includes("class Widget"), true);
+  assertEquals(host.files.get("build.ts")?.includes("class Widget"), true);
 });
 
-Deno.test("main setup (non-tty) uses defaults without prompting", async () => {
+test("main setup (non-tty) uses defaults without prompting", async () => {
   const host = new FakeHost();
   const code = await main(["setup"], host, new FakePrompter(false));
   assertEquals(code, 0);
-  assertEquals(host.files.get("zuke.ts")?.includes("class MyBuild"), true);
+  assertEquals(host.files.get("build.ts")?.includes("class MyBuild"), true);
 });
 
-Deno.test("main setup (interactive) asks for name and overwrite", async () => {
+test("main setup (interactive) asks for name and overwrite", async () => {
   const host = new FakeHost({ "zuke.ts": "old" });
   const code = await main(
     ["setup"],
@@ -479,7 +738,7 @@ Deno.test("main setup (interactive) asks for name and overwrite", async () => {
   assertEquals(host.files.get("zuke.ts")?.includes("class Chosen"), true);
 });
 
-Deno.test("main setup (interactive) keeps --force without asking", async () => {
+test("main setup (interactive) keeps --force without asking", async () => {
   const host = new FakeHost();
   // confirm would return false, but --force already set: files still written.
   const code = await main(
@@ -488,10 +747,10 @@ Deno.test("main setup (interactive) keeps --force without asking", async () => {
     new FakePrompter(true, "Named", false),
   );
   assertEquals(code, 0);
-  assertEquals(host.files.get("zuke.ts")?.includes("class Named"), true);
+  assertEquals(host.files.get("build.ts")?.includes("class Named"), true);
 });
 
-Deno.test("main setup opens with the Zuke logo and the version", async () => {
+test("main setup opens with the Zuke logo and the version", async () => {
   await withBanner(async () => {
     const host = new FakeHost();
     const code = await main(["setup", "--yes"], host, new FakePrompter(false));
@@ -501,7 +760,7 @@ Deno.test("main setup opens with the Zuke logo and the version", async () => {
   });
 });
 
-Deno.test("main import opens with the Zuke logo too", async () => {
+test("main import opens with the Zuke logo too", async () => {
   await withBanner(async () => {
     const host = new FakeHost({ Makefile: "build:\n\techo hi\n" });
     const code = await main(["import", "--yes"], host, new FakePrompter(false));
@@ -510,7 +769,7 @@ Deno.test("main import opens with the Zuke logo too", async () => {
   });
 });
 
-Deno.test("main setup (interactive) offers the star prompt and stars on yes", async () => {
+test("main setup (interactive) offers the star prompt and stars on yes", async () => {
   const host = new FakeHost();
   const actions = new FakeStarActions(true);
   const code = await main(
@@ -525,7 +784,7 @@ Deno.test("main setup (interactive) offers the star prompt and stars on yes", as
   assertEquals(host.logs.some((l) => l.includes("thank you!")), true);
 });
 
-Deno.test("main setup skips the star prompt under --yes and non-TTY", async () => {
+test("main setup skips the star prompt under --yes and non-TTY", async () => {
   for (
     const [args, prompter] of [
       [["setup", "--yes"], new FakePrompter(true, "", false, true)],
@@ -540,7 +799,7 @@ Deno.test("main setup skips the star prompt under --yes and non-TTY", async () =
   }
 });
 
-Deno.test("main uses default host/prompter when omitted", async () => {
+test("main uses default host/prompter when omitted", async () => {
   // `undefined` for host and prompter is what exercises their defaults — the
   // point of this test. The probe is given, though: `--version` reaches the
   // build now, so the real one would find this repository's own zuke.json and
@@ -559,37 +818,52 @@ Deno.test("main uses default host/prompter when omitted", async () => {
   );
 });
 
-Deno.test("defaultPrompter wraps prompt/confirm", () => {
+test("defaultPrompter asks and confirms through core's prompt", () => {
   assertEquals(typeof defaultPrompter.interactive(), "boolean");
 
-  const realPrompt = globalThis.prompt;
-  const realConfirm = globalThis.confirm;
+  // Core's prompt, never the global one, which Node does not have: a stub of
+  // the global here would hide a call to it on Deno and pass on Node only by
+  // the stub defining it.
+  const realPrompt = RuntimeTasks.prompt;
   try {
-    globalThis.prompt = () => "typed";
+    RuntimeTasks.prompt = () => "typed";
     assertEquals(defaultPrompter.ask("q", "fallback"), "typed");
     // An empty answer and an end of input both mean "the default".
-    globalThis.prompt = () => "";
+    RuntimeTasks.prompt = () => "";
     assertEquals(defaultPrompter.ask("q", "fallback"), "fallback");
-    globalThis.prompt = () => null;
+    RuntimeTasks.prompt = () => null;
     assertEquals(defaultPrompter.ask("q", "fallback"), "fallback");
-    globalThis.confirm = () => true;
-    assertEquals(defaultPrompter.confirm("q"), true);
   } finally {
-    globalThis.prompt = realPrompt;
-    globalThis.confirm = realConfirm;
+    RuntimeTasks.prompt = realPrompt;
   }
+  // confirm goes through RuntimeTasks.confirm, which works on Node too:
+  // the question is passed on as asked, and its answer returned.
+  const realConfirm = RuntimeTasks.confirm;
+  const asked: string[] = [];
+  try {
+    for (const answer of [true, false]) {
+      RuntimeTasks.confirm = (question) => {
+        asked.push(question);
+        return answer;
+      };
+      assertEquals(defaultPrompter.confirm("Overwrite?"), answer);
+    }
+  } finally {
+    RuntimeTasks.confirm = realConfirm;
+  }
+  assertEquals(asked, ["Overwrite?", "Overwrite?"]);
 });
 
-Deno.test("defaultPrompter shows the default in the question, neutralised on a runner", async () => {
-  // `prompt` writes to the terminal past the package's sink, and the default
+test("defaultPrompter shows the default in the question, neutralised on a runner", async () => {
+  // The prompt writes to the terminal past the package's sink, and the default
   // it shows is `--name` from the command line. It is shown in the question
   // rather than prefilled, escaped like every other line, and the value the
   // caller gets back is still exactly what was typed.
-  const realPrompt = globalThis.prompt;
+  const realPrompt = RuntimeTasks.prompt;
   const shown: string[] = [];
   try {
-    globalThis.prompt = (message?: string) => {
-      shown.push(message ?? "");
+    RuntimeTasks.prompt = (message) => {
+      shown.push(message);
       return "";
     };
     await withEnv({ GITHUB_ACTIONS: "true" }, () => {
@@ -602,7 +876,7 @@ Deno.test("defaultPrompter shows the default in the question, neutralised on a r
       defaultPrompter.ask("Build class name", "Acme");
     });
   } finally {
-    globalThis.prompt = realPrompt;
+    RuntimeTasks.prompt = realPrompt;
   }
   assertEquals(shown, [
     "Build class name [::stop-commands::forged]",
@@ -613,7 +887,7 @@ Deno.test("defaultPrompter shows the default in the question, neutralised on a r
 
 /** The path of `name` at the real cwd, where `main` starts its walk. */
 function atCwd(name: string): string {
-  return `${Deno.cwd().replaceAll("\\", "/")}/${name}`;
+  return `${RuntimeTasks.cwd().replaceAll("\\", "/")}/${name}`;
 }
 
 /**
@@ -629,21 +903,28 @@ function probeAt(
     uid: null,
     owner: null,
   },
+  config = "{}",
 ): BuildProbe {
   const present = new Set(names.map(atCwd));
   return {
-    exists: (path) => Promise.resolve(present.has(path)),
+    // A root here is a TypeScript build: its zuke.ts goes with its zuke.json.
+    exists: (path) =>
+      Promise.resolve(
+        present.has(path) ||
+          (path === atCwd("zuke.ts") && present.has(atCwd("zuke.json"))),
+      ),
     // Only the root is ever owned here; an ancestor config file is absent.
     ownership: (path) =>
       Promise.resolve(
-        path === Deno.cwd().replaceAll("\\", "/") && owned.owner !== null
+        path === RuntimeTasks.cwd().replaceAll("\\", "/") &&
+          owned.owner !== null
           ? { uid: owned.owner, mode: 0o755 }
           : null,
       ),
     realPath: (path) => Promise.resolve(path),
     readLink: () => Promise.resolve(null),
     uid: () => owned.uid,
-    readText: () => Promise.resolve("{}"),
+    readText: () => Promise.resolve(config),
   };
 }
 
@@ -679,7 +960,7 @@ async function capturingErr(fn: () => Promise<void>): Promise<string[]> {
   return err;
 }
 
-Deno.test("main forwards a build command to zuke.ts at the nearest zuke.json", async () => {
+test("main forwards a build command to zuke.ts at the nearest zuke.json", async () => {
   const host = new FakeHost();
   let seen: [string, string[]] | undefined;
   const code = await main(
@@ -696,14 +977,43 @@ Deno.test("main forwards a build command to zuke.ts at the nearest zuke.json", a
   );
   assertEquals(code, 0);
   assertEquals(seen, [
-    Deno.cwd().replaceAll("\\", "/"),
+    RuntimeTasks.cwd().replaceAll("\\", "/"),
     ["run", "-A", "zuke.ts", "ci", "--parallel"],
   ]);
   // Nothing of the CLI's own output gets in the way of the build's.
   assertEquals(host.logs, []);
 });
 
-Deno.test("main forwards with --frozen once a deno.lock sits beside zuke.json", async () => {
+test("main runs a build file on Node with node when zuke.json names that runtime", async () => {
+  const host = new FakeHost();
+  let seen: [string, string[], string | undefined] | undefined;
+  let code = 0;
+  const err = await capturingErr(async () => {
+    code = await main(
+      ["ci"],
+      host,
+      defaultPrompter,
+      undefined,
+      undefined,
+      (root, args, program) => {
+        seen = [root, args, program];
+        return Promise.resolve(0);
+      },
+      probeAt(["zuke.json"], undefined, '{"runtime":"node"}'),
+    );
+  });
+  assertEquals(code, 0);
+  // A build on Node is told nothing about Deno: not its support, nor a
+  // deno.lock it would never write.
+  assertEquals(err, []);
+  assertEquals(seen, [
+    RuntimeTasks.cwd().replaceAll("\\", "/"),
+    ["zuke.ts", "ci"],
+    "node",
+  ]);
+});
+
+test("main forwards with --frozen once a deno.lock sits beside zuke.json", async () => {
   const host = new FakeHost();
   let seen: string[] = [];
   const err = await capturingErr(async () => {
@@ -722,10 +1032,13 @@ Deno.test("main forwards with --frozen once a deno.lock sits beside zuke.json", 
     assertEquals(code, 0);
   });
   assertEquals(seen, ["run", "-A", "--frozen", "zuke.ts", "--list", "--json"]);
-  assertEquals(err, []);
+  // The one line a Deno build gets, as from its launcher: where it stands.
+  assertEquals(err, [DENO_SUPPORT_NOTICE]);
+  assertStringIncludes(DENO_SUPPORT_NOTICE, "October 2027");
+  assertStringIncludes(DENO_SUPPORT_NOTICE, "zuke setup --runtime node");
 });
 
-Deno.test("main warns on stderr when forwarding without a lockfile", async () => {
+test("main warns on stderr when forwarding without a lockfile", async () => {
   const host = new FakeHost();
   const err = await capturingErr(async () => {
     await main(
@@ -738,37 +1051,133 @@ Deno.test("main warns on stderr when forwarding without a lockfile", async () =>
       probeAt(["zuke.json"]),
     );
   });
-  assertEquals(err.length, 1);
-  assertEquals(err[0].includes("no deno.lock here yet"), true);
+  assertEquals(err.length, 2);
+  assertEquals(err[0], DENO_SUPPORT_NOTICE);
+  assertEquals(err[1].includes("no deno.lock here yet"), true);
   // …and never on stdout, which belongs to the build.
   assertEquals(host.logs, []);
 });
 
-Deno.test("main says nothing about a lockfile for a hosted build, as the launchers do", async () => {
-  const host = new FakeHost();
-  let seen: string[] = [];
+test({
+  name:
+    "main says nothing about a lockfile for a hosted build, as the launchers do",
+  denoOnly:
+    "forwards a hosted build to Deno, as a Deno-installed zuke does; on Node it refuses one",
+  fn: async () => {
+    const host = new FakeHost();
+    let seen: string[] = [];
+    const err = await capturingErr(async () => {
+      await main(
+        ["build"],
+        host,
+        defaultPrompter,
+        undefined,
+        undefined,
+        (_root, args) => {
+          seen = args;
+          return Promise.resolve(0);
+        },
+        hostedProbe("1.2.3"),
+      );
+    });
+    assertEquals(err, []);
+    assertEquals(seen, ["run", "-A", "jsr:@zuke/engine@1.2.3", "build"]);
+  },
+});
+
+/** A compiled binary's engine at 1.3.0, serving any pin up to it. */
+const EMBEDDED: EmbeddedEngine = {
+  version: "1.3.0",
+  program: "/opt/zuke",
+  serves: (pin) => pin.startsWith("1.") && pin <= "1.3.0",
+};
+
+/** A hosted project pinning `engine`. */
+function hostedProbe(engine: string): BuildProbe {
+  return {
+    ...probeAt(["zuke.json"]),
+    // A zuke.json and no zuke.ts: a build another SDK hosts.
+    exists: (path) => Promise.resolve(path === atCwd("zuke.json")),
+    readText: () => Promise.resolve(JSON.stringify({ engine })),
+  };
+}
+
+/** Run `main` on `args` with the binary's engine, recording what it ran. */
+async function onEmbedded(
+  args: string[],
+  probe: BuildProbe,
+  host = new FakeHost(),
+): Promise<
+  { code: number; runs: Array<[string[], string | undefined]>; err: string[] }
+> {
+  const runs: Array<[string[], string | undefined]> = [];
+  let code = -1;
   const err = await capturingErr(async () => {
-    await main(
-      ["build"],
+    code = await main(
+      args,
       host,
       defaultPrompter,
       undefined,
       undefined,
-      (_root, args) => {
-        seen = args;
+      (_root, runArgs, program, env) => {
+        runs.push([
+          runArgs,
+          env?.[EMBEDDED_ENGINE_ENV] === "1" ? program : undefined,
+        ]);
         return Promise.resolve(0);
       },
-      {
-        ...probeAt(["zuke.json"]),
-        readText: () => Promise.resolve('{ "engine": "1.2.3" }'),
-      },
+      probe,
+      undefined,
+      undefined,
+      EMBEDDED,
     );
   });
-  assertEquals(err, []);
-  assertEquals(seen, ["run", "-A", "jsr:@zuke/engine@1.2.3", "build"]);
+  return { code, runs, err };
+}
+
+test("main runs a hosted build on the binary's own engine, for a command, --help and --version", async () => {
+  // The binary's engine serves the pin, so Deno is not asked; the launcher
+  // case is runBuild's, in dispatch_test.ts.
+  const forwarded = await onEmbedded(["ci", "--plain"], hostedProbe("1.2.0"));
+  assertEquals(forwarded.runs, [[["ci", "--plain"], "/opt/zuke"]]);
+  assertEquals(forwarded.err, []);
+  const help = await onEmbedded(["--help"], hostedProbe("1.2.0"));
+  assertEquals(help.runs, [[["--help"], "/opt/zuke"]]);
+  const versionHost = new FakeHost();
+  const version = await onEmbedded(
+    ["--version"],
+    hostedProbe("1.2.0"),
+    versionHost,
+  );
+  assertEquals(version.runs, [[["--version"], "/opt/zuke"]]);
+  assertEquals(versionHost.logs[0], VERSION);
+  // Named by the engine that runs it, in plain output too, and asked for its
+  // core rather than read from the lock, which is not what the binary runs.
+  assertStringIncludes(
+    versionHost.logs.join("\n"),
+    ", on the built-in @zuke/engine 1.3.0) runs on Zuke:",
+  );
 });
 
-Deno.test("main propagates the build's exit code and forwards flags verbatim", async () => {
+test({
+  name:
+    "main refuses a pin the binary's engine cannot serve, rather than run Deno",
+  denoOnly:
+    "a zuke on Node refuses a hosted build before it consults an engine, which only the Deno-compiled binary carries",
+  fn: async () => {
+    const { code, runs, err } = await onEmbedded(["ci"], hostedProbe("2.0.0"));
+    assertEquals(code, 1);
+    assertEquals(runs, []);
+    assertEquals(err.length, 1);
+    assertStringIncludes(
+      err[0] ?? "",
+      "built-in @zuke/engine 1.3.0 cannot run zuke.json's 2.0.0. Install a " +
+        "zuke release that carries it",
+    );
+  },
+});
+
+test("main propagates the build's exit code and forwards flags verbatim", async () => {
   const host = new FakeHost();
   let seen: string[] = [];
   const code = await main(
@@ -787,7 +1196,7 @@ Deno.test("main propagates the build's exit code and forwards flags verbatim", a
   assertEquals(seen.slice(3), ["graph", "--no-open", "--output=html"]);
 });
 
-Deno.test("main keeps doc for itself even inside a project", async () => {
+test("main keeps doc for itself even inside a project", async () => {
   // A zuke.json is present, yet `doc` stays the global CLI's and never
   // reaches the build runner — `zuke doc jsr:@zuke/deno` has to work outside
   // a project too, so forwarding it would make it depend on one. It resolves
@@ -822,7 +1231,7 @@ Deno.test("main keeps doc for itself even inside a project", async () => {
   assertEquals(documented, ["doc", "jsr:@zuke/core"]);
 });
 
-Deno.test("--version inside a project reports both, the CLI's first", async () => {
+test("--version inside a project reports both, the CLI's first", async () => {
   // The CLI and the build are separate packages on separate cadences, and a
   // project pins core through its own import map — so one number cannot stand
   // for both. The CLI's stays the first line, bare, so anything already
@@ -848,7 +1257,7 @@ Deno.test("--version inside a project reports both, the CLI's first", async () =
   assertEquals(forwarded, [["run", "-A", "zuke.ts", "--version"]]);
 });
 
-Deno.test("--version outside a project is the one line, with no notice", async () => {
+test("--version outside a project is the one line, with no notice", async () => {
   // A version query is not the place to explain what a project is; --help
   // already does that, and a script reading this wants one line.
   const host = new FakeHost();
@@ -870,7 +1279,7 @@ Deno.test("--version outside a project is the one line, with no notice", async (
   assertEquals(forwarded, []);
 });
 
-Deno.test("--version names a build that could not report one", async () => {
+test("--version names a build that could not report one", async () => {
   // The runner returns the build's exit code rather than throwing on one, so
   // a build that ran and failed would otherwise leave a heading over nothing
   // while the command still reported success.
@@ -893,7 +1302,7 @@ Deno.test("--version names a build that could not report one", async () => {
   assertStringIncludes(err.join("\n"), "could not report its version");
 });
 
-Deno.test("--version refuses an untrusted build, and says so", async () => {
+test("--version refuses an untrusted build, and says so", async () => {
   // The trust gate reaches this path too, and a refusal must not be silent:
   // the version on stdout is still the CLI's and still right, but the reason
   // the second line is missing belongs on stderr rather than nowhere.
@@ -920,7 +1329,7 @@ Deno.test("--version refuses an untrusted build, and says so", async () => {
   assertStringIncludes(err.join("\n"), "owned by user 0");
 });
 
-Deno.test("--help inside a project shows both surfaces, each labelled", async () => {
+test("--help inside a project shows both surfaces, each labelled", async () => {
   // The two used to disagree for no visible reason: `zuke --help` described
   // the installed CLI and `./zuke --help` the build, and from inside a project
   // nothing said which you were looking at. Both are shown now, and the
@@ -949,7 +1358,7 @@ Deno.test("--help inside a project shows both surfaces, each labelled", async ()
   assertEquals(forwarded, [["run", "-A", "zuke.ts", "--help"]]);
 });
 
-Deno.test("--help names a build that ran its help and failed", async () => {
+test("--help names a build that ran its help and failed", async () => {
   // The runner returns the build's exit code rather than throwing on one, so
   // a build whose `--help` runs and fails was the one outcome this command
   // passed over without a word: the heading was printed, nothing followed it,
@@ -978,7 +1387,7 @@ Deno.test("--help names a build that ran its help and failed", async () => {
   assertStringIncludes(err.join("\n"), "could not describe itself");
 });
 
-Deno.test("--help names a build that could not be spawned at all", async () => {
+test("--help names a build that could not be spawned at all", async () => {
   // The other shape of the same failure: the spawn throws rather than
   // returning a code. Both get the same explanation, so the reader is not
   // left to tell a missing section from an empty one.
@@ -1002,7 +1411,7 @@ Deno.test("--help names a build that could not be spawned at all", async () => {
   assertStringIncludes(stderr, "could not describe itself");
 });
 
-Deno.test("--help refuses an untrusted build, and says so rather than hiding it", async () => {
+test("--help refuses an untrusted build, and says so rather than hiding it", async () => {
   // The help reaches the build now, so the trust gate reaches the help. A
   // refused root must not be reported as an absent one: "there is no build
   // here" would turn a security refusal into a shrug, and the build must not
@@ -1037,7 +1446,7 @@ Deno.test("--help refuses an untrusted build, and says so rather than hiding it"
   assertStringIncludes(err.join("\n"), "owned by user 0");
 });
 
-Deno.test("--help outside a project says why there is no build section", async () => {
+test("--help outside a project says why there is no build section", async () => {
   // Silence would read as "this project has no targets" rather than "you are
   // not in a project", which is a different problem with a different fix.
   const host = new FakeHost();
@@ -1062,7 +1471,7 @@ Deno.test("--help outside a project says why there is no build section", async (
   assertEquals(forwarded, []);
 });
 
-Deno.test("main with no arguments runs the default target inside a project, like ./zuke", async () => {
+test("main with no arguments runs the default target inside a project, like ./zuke", async () => {
   const host = new FakeHost();
   let seen: string[] | undefined;
   const code = await main(
@@ -1082,7 +1491,7 @@ Deno.test("main with no arguments runs the default target inside a project, like
   assertEquals(host.logs, []);
 });
 
-Deno.test("main with no arguments outside a project prints the help", async () => {
+test("main with no arguments outside a project prints the help", async () => {
   const host = new FakeHost();
   let called = false;
   const code = await main(
@@ -1102,7 +1511,7 @@ Deno.test("main with no arguments outside a project prints the help", async () =
   assertEquals(host.logs[0].includes("Usage:"), true);
 });
 
-Deno.test("main outside a project reports the unknown command and the missing zuke.json", async () => {
+test("main outside a project reports the unknown command and the missing zuke.json", async () => {
   const host = new FakeHost();
   let called = false;
   const code = await main(
@@ -1123,11 +1532,15 @@ Deno.test("main outside a project reports the unknown command and the missing zu
   assertEquals(host.logs[0].includes("no zuke.json was found"), true);
 });
 
-Deno.test("main names the build it forwards to when it is not in the working directory", async () => {
+test("main names the build it forwards to when it is not in the working directory", async () => {
   // A zuke.json at the parent of the cwd: discovery chose it, so stderr says
   // so. (Every other routing test puts it at the cwd, where nothing is said.)
-  const parent = absolutePath(Deno.cwd()).parent();
-  const present = new Set([parent("zuke.json").path, parent("deno.lock").path]);
+  const parent = absolutePath(RuntimeTasks.cwd()).parent();
+  const present = new Set([
+    parent("zuke.json").path,
+    parent("zuke.ts").path,
+    parent("deno.lock").path,
+  ]);
   const probe: BuildProbe = {
     exists: (path) => Promise.resolve(present.has(path)),
     ownership: () => Promise.resolve(null),
@@ -1154,11 +1567,14 @@ Deno.test("main names the build it forwards to when it is not in the working dir
     assertEquals(code, 0);
   });
   assertEquals(root, parent.path);
-  assertEquals(err, [`zuke: running ${parent.path}/zuke.ts`]);
+  assertEquals(err, [
+    `zuke: running ${parent.path}/zuke.ts`,
+    DENO_SUPPORT_NOTICE,
+  ]);
   assertEquals(host.logs, []);
 });
 
-Deno.test("main surfaces a runner failure as a clean exit 1 on stderr", async () => {
+test("main surfaces a runner failure as a clean exit 1 on stderr", async () => {
   // Both forwarding paths — a named command and the bare default-target run
   // — share the handler, so neither can escape as an uncaught throw; and the
   // report goes to stderr, never to the stdout that belongs to the build.
@@ -1179,12 +1595,11 @@ Deno.test("main surfaces a runner failure as a clean exit 1 on stderr", async ()
     });
     assertEquals(code, 1);
     assertEquals(host.logs, []);
-    assertEquals(err.length, 1);
-    assertEquals(err[0].includes("spawn failed: deno vanished"), true);
+    assertEquals(err, [DENO_SUPPORT_NOTICE, "spawn failed: deno vanished"]);
   }
 });
 
-Deno.test("main refuses to forward into a build owned by another user", async () => {
+test("main refuses to forward into a build owned by another user", async () => {
   // The trust gate's refusal is exit 1 with the advice on stderr — under
   // `zuke mcp` stdout is the JSON-RPC stream — and the runner is never reached.
   const host = new FakeHost();
@@ -1208,7 +1623,7 @@ Deno.test("main refuses to forward into a build owned by another user", async ()
   assertEquals(err[0].includes("refusing to run the build at"), true);
 });
 
-Deno.test("an unknown command cannot forge a workflow command through the real host", async () => {
+test("an unknown command cannot forge a workflow command through the real host", async () => {
   // The bug: `Unknown command: <argv>` went out through a bare `console.log`.
   // The runner acts on a line whose first non-blank characters are `::`, and
   // an argument can carry a newline, so the second physical line of the
@@ -1241,7 +1656,7 @@ Deno.test("an unknown command cannot forge a workflow command through the real h
   );
 });
 
-Deno.test("a forwarding failure cannot forge a workflow command on stderr", async () => {
+test("a forwarding failure cannot forge a workflow command on stderr", async () => {
   // The catch arm is the sharp end: a spawn failure's message is Deno's, and a
   // refusal names a path from the filesystem — neither is Zuke's text. A
   // message carrying a newline puts the runner's `::` at the start of a line.
@@ -1298,7 +1713,7 @@ function coreLock(version: string): string {
   });
 }
 
-Deno.test("--version reads the project's core from deno.lock, running nothing", async () => {
+test("--version reads the project's core from deno.lock, running nothing", async () => {
   // A build on core older than 1.60.0 cannot answer --version, so asking it
   // printed "Unknown flag". The lock answers for every core.
   const host = new FakeHost({ [atCwd("deno.lock")]: coreLock("1.42.0") });
@@ -1321,7 +1736,61 @@ Deno.test("--version reads the project's core from deno.lock, running nothing", 
   assertEquals(host.logs[2], "1.42.0");
 });
 
-Deno.test("--version still asks the build when the lock names no core", async () => {
+test({
+  name: "--version and --help name a hosted build by its zuke.json and engine",
+  denoOnly:
+    "forwards a hosted build to Deno, as a Deno-installed zuke does; on Node it refuses one",
+  fn: async () => {
+    const hosted = hostedProbe("1.2.0");
+    const label = `${atCwd("zuke.json")}, on @zuke/engine 1.2.0`;
+    for (const args of [["--version"], ["--help"]]) {
+      const host = new FakeHost();
+      const forwarded: string[][] = [];
+      const code = await main(
+        args,
+        host,
+        defaultPrompter,
+        undefined,
+        undefined,
+        (_root, denoArgs) => {
+          forwarded.push(denoArgs);
+          return Promise.resolve(0);
+        },
+        hosted,
+      );
+      assertEquals(code, 0);
+      const logs = host.logs.join("\n");
+      assertStringIncludes(logs, `This project's build (${label})`);
+      // The CLI's own half mentions zuke.ts for setup; the build's never does.
+      assertEquals(logs.includes(`${atCwd("zuke.ts")}`), false);
+      // The build answers through the engine it pins, not a zuke.ts.
+      assertEquals(forwarded, [[
+        "run",
+        "-A",
+        "jsr:@zuke/engine@1.2.0",
+        ...args,
+      ]]);
+    }
+    // A rich panel names the engine as its own row.
+    const host = new FakeHost();
+    host.terminal = true;
+    await main(
+      ["--version"],
+      host,
+      defaultPrompter,
+      undefined,
+      undefined,
+      () => Promise.resolve(0),
+      hosted,
+    );
+    assertEquals(
+      host.logs.some((line) => /engine\s+1\.2\.0/.test(stripAnsi(line))),
+      true,
+    );
+  },
+});
+
+test("--version still asks the build when the lock names no core", async () => {
   const host = new FakeHost({
     [atCwd("deno.lock")]: JSON.stringify({ specifiers: {} }),
   });
@@ -1338,7 +1807,7 @@ Deno.test("--version still asks the build when the lock names no core", async ()
   assertEquals(reached(), true);
 });
 
-Deno.test("--version does not read a deno.lock the project's config disables", async () => {
+test("--version does not read a deno.lock the project's config disables", async () => {
   // Deno ignores a leftover deno.lock under "lock": false, so its core is not
   // the one the build runs on; the build is asked instead.
   const host = new FakeHost({
@@ -1359,7 +1828,7 @@ Deno.test("--version does not read a deno.lock the project's config disables", a
   assertEquals(host.logs.includes("1.42.0"), false);
 });
 
-Deno.test("--version still reads deno.lock under a commented deno.jsonc", async () => {
+test("--version still reads deno.lock under a commented deno.jsonc", async () => {
   // Deno reads its config as JSONC; a comment there must not send the CLI back
   // to running the build, which a core older than 1.60.0 cannot answer.
   const host = new FakeHost({
@@ -1380,7 +1849,7 @@ Deno.test("--version still reads deno.lock under a commented deno.jsonc", async 
   assertEquals(host.logs[2], "1.42.0");
 });
 
-Deno.test("--version reads the lockfile the project's config names", async () => {
+test("--version reads the lockfile the project's config names", async () => {
   const host = new FakeHost({
     [atCwd("deno.jsonc")]: JSON.stringify({
       lock: { path: "locks/zuke.lock" },
@@ -1402,7 +1871,7 @@ Deno.test("--version reads the lockfile the project's config names", async () =>
   assertEquals(host.logs[2], "1.42.0");
 });
 
-Deno.test("--version says why a build could not answer: core older than 1.60.0", async () => {
+test("--version says why a build could not answer: core older than 1.60.0", async () => {
   const err = await capturingErr(async () => {
     await main(
       ["--version"],
@@ -1417,7 +1886,7 @@ Deno.test("--version says why a build could not answer: core older than 1.60.0",
   assertStringIncludes(err.join("\n"), "older than 1.60.0");
 });
 
-Deno.test("--version on a terminal is one panel: cli, install, core, project, deno, platform", async () => {
+test("--version on a terminal is one panel: cli, install, core, project, deno, platform", async () => {
   await withEnv(RICH_ENV, async () => {
     const host = new FakeHost({ [atCwd("deno.lock")]: coreLock("1.42.0") });
     host.terminal = true;
@@ -1435,7 +1904,14 @@ Deno.test("--version on a terminal is one panel: cli, install, core, project, de
     assertEquals(host.logs.length, 1);
     const panel = stripAnsi(host.logs[0]);
     for (
-      const label of ["cli", "install", "core", "project", "deno", "platform"]
+      const label of [
+        "cli",
+        "install",
+        "core",
+        "project",
+        RuntimeTasks.facts().name,
+        "platform",
+      ]
     ) {
       assertStringIncludes(panel, `◆ ${label}`);
     }
@@ -1468,7 +1944,7 @@ Deno.test("--version on a terminal is one panel: cli, install, core, project, de
   });
 });
 
-Deno.test("--version names a Homebrew install in the panel, and keeps plain output one line", async () => {
+test("--version names a Homebrew install in the panel, and keeps plain output one line", async () => {
   // One machine can hold the JSR zuke and the Homebrew one; the panel says
   // which answered. Plain output is what scripts read, so it stays the bare
   // version.
@@ -1505,7 +1981,31 @@ Deno.test("--version names a Homebrew install in the panel, and keeps plain outp
   assertEquals(await version(false), [VERSION]);
 });
 
-Deno.test("--version names a Chocolatey install in the panel", async () => {
+test("--version names an npm install in the panel", async () => {
+  const entry = "file:///usr/lib/node_modules/@zuke-build/cli/zuke.js";
+  const npm: UpgradeHost = {
+    ...defaultUpgradeHost,
+    standalone: () => false,
+    mainModule: () => entry,
+  };
+  const host = new FakeHost();
+  host.terminal = true;
+  await withEnv(RICH_ENV, async () => {
+    await main(
+      ["--version"],
+      host,
+      defaultPrompter,
+      undefined,
+      undefined,
+      () => Promise.resolve(0),
+      noProjectProbe,
+      npm,
+    );
+  });
+  assertStringIncludes(stripAnsi(host.logs[0]), `◆ install   npm (${entry})`);
+});
+
+test("--version names a Chocolatey install in the panel", async () => {
   const chocolatey: UpgradeHost = {
     ...defaultUpgradeHost,
     standalone: () => true,
@@ -1532,7 +2032,7 @@ Deno.test("--version names a Chocolatey install in the panel", async () => {
   });
 });
 
-Deno.test("--version shortens a Windows binary's backslash path under home", async () => {
+test("--version shortens a Windows binary's backslash path under home", async () => {
   // The OS reports the executable with backslashes on Windows, while the
   // home prefix is compared in absolutePath's forward-slash form.
   const binary: UpgradeHost = {
@@ -1561,7 +2061,7 @@ Deno.test("--version shortens a Windows binary's backslash path under home", asy
   });
 });
 
-Deno.test("--plain is the CLI's for its own commands, and the build's for a forwarded one", async () => {
+test("--plain is the CLI's for its own commands, and the build's for a forwarded one", async () => {
   await withEnv(RICH_ENV, async () => {
     const host = new FakeHost();
     host.terminal = true;
@@ -1594,7 +2094,7 @@ Deno.test("--plain is the CLI's for its own commands, and the build's for a forw
   });
 });
 
-Deno.test("--help on a terminal is the plain help, painted", async () => {
+test("--help on a terminal is the plain help, painted", async () => {
   await withEnv(RICH_ENV, async () => {
     const rich = new FakeHost();
     rich.terminal = true;
@@ -1627,7 +2127,7 @@ Deno.test("--help on a terminal is the plain help, painted", async () => {
   });
 });
 
-Deno.test("ZUKE_NO_BANNER and ZUKE_PLAIN drop the --help logo; ZUKE_NO_BANNER keeps the paint", async () => {
+test("ZUKE_NO_BANNER and ZUKE_PLAIN drop the --help logo; ZUKE_NO_BANNER keeps the paint", async () => {
   const help = async (env: Record<string, string | undefined>) => {
     const host = new FakeHost();
     host.terminal = true;
@@ -1652,7 +2152,7 @@ Deno.test("ZUKE_NO_BANNER and ZUKE_PLAIN drop the --help logo; ZUKE_NO_BANNER ke
   assertEquals(plain[0].includes("◆"), false);
 });
 
-Deno.test("--help on a terminal paints the heading of the build's half; plain keeps its text", async () => {
+test("--help on a terminal paints the heading of the build's half; plain keeps its text", async () => {
   const heading = async (terminal: boolean) => {
     const host = new FakeHost();
     host.terminal = terminal;
@@ -1678,7 +2178,7 @@ Deno.test("--help on a terminal paints the heading of the build's half; plain ke
   assertEquals(stripAnsi(rich).replace("◆ ", ""), plain);
 });
 
-Deno.test("setup on a terminal marks its outcome; ZUKE_PLAIN drops the logo", async () => {
+test("setup on a terminal marks its outcome; ZUKE_PLAIN drops the logo", async () => {
   await withEnv(RICH_ENV, async () => {
     const rich = new FakeHost();
     rich.terminal = true;
@@ -1698,7 +2198,7 @@ Deno.test("setup on a terminal marks its outcome; ZUKE_PLAIN drops the logo", as
   });
 });
 
-Deno.test("a command's failure is marked on a terminal", async () => {
+test("a command's failure is marked on a terminal", async () => {
   await withEnv(RICH_ENV, async () => {
     const host = new FakeHost();
     host.terminal = true;
@@ -1719,7 +2219,7 @@ Deno.test("a command's failure is marked on a terminal", async () => {
   });
 });
 
-Deno.test("an explicit --plain reaches the build's half of --help as ZUKE_PLAIN", async () => {
+test("an explicit --plain reaches the build's half of --help as ZUKE_PLAIN", async () => {
   const envs: Array<Readonly<Record<string, string>> | undefined> = [];
   const runner = (
     _root: string,
@@ -1746,7 +2246,7 @@ Deno.test("an explicit --plain reaches the build's half of --help as ZUKE_PLAIN"
   assertEquals(envs, [{ ZUKE_PLAIN: "1" }, undefined]);
 });
 
-Deno.test("a build asked for its version is always asked plainly", async () => {
+test("a build asked for its version is always asked plainly", async () => {
   // Rich or not, the CLI prints the panel itself; the build's answer is the
   // bare number under the heading, never a second panel.
   await withEnv(RICH_ENV, async () => {
@@ -1769,7 +2269,7 @@ Deno.test("a build asked for its version is always asked plainly", async () => {
   });
 });
 
-Deno.test("ZUKE_NO_BANNER drops the setup logo too, and keeps the rest", async () => {
+test("ZUKE_NO_BANNER drops the setup logo too, and keeps the rest", async () => {
   await withEnv({ ...RICH_ENV, ZUKE_NO_BANNER: "1" }, async () => {
     const host = new FakeHost();
     await withBanner(async () => {
@@ -1778,4 +2278,244 @@ Deno.test("ZUKE_NO_BANNER drops the setup logo too, and keeps the rest", async (
     assertEquals(host.logs.some((l) => l.includes(LOGO_TOP)), false);
     assertEquals(host.logs.some((l) => l.startsWith("Done —")), true);
   });
+});
+
+test("--version names the binary's built-in engine as its own row", async () => {
+  await withEnv(RICH_ENV, async () => {
+    const host = new FakeHost();
+    host.terminal = true;
+    await main(
+      ["--version"],
+      host,
+      defaultPrompter,
+      undefined,
+      undefined,
+      () => Promise.resolve(0),
+      noProjectProbe,
+      undefined,
+      undefined,
+      EMBEDDED,
+    );
+    assertStringIncludes(
+      stripAnsi(host.logs.join("\n")),
+      "◆ built-in  @zuke/engine 1.3.0",
+    );
+  });
+});
+
+test("binaryMain is main with every default and the binary's engine", async () => {
+  // Outside any project, with plain output, so the answer is one line and
+  // nothing is spawned.
+  await withTemp(async (dir) => {
+    const previous = RuntimeTasks.cwd();
+    RuntimeTasks.chdir(dir);
+    try {
+      await withEnv({ ZUKE_PLAIN: "1" }, async () => {
+        const { code, out } = await capture(() =>
+          binaryMain(["--version"], EMBEDDED)
+        );
+        assertEquals(code, 0);
+        assertEquals(out, [VERSION]);
+      });
+    } finally {
+      RuntimeTasks.chdir(previous);
+    }
+  });
+});
+
+test("parseSetupFlags reads --build-file in both forms", () => {
+  assertEquals(parseSetupFlags(["--build-file", "ci.ts"]).buildFile, "ci.ts");
+  assertEquals(parseSetupFlags(["--build-file=ci.ts"]).buildFile, "ci.ts");
+  assertThrows(
+    () => parseSetupFlags(["--build-file"]),
+    Error,
+    "--build-file needs a value",
+  );
+  assertEquals(parseSetupFlags([]).buildFile, undefined);
+});
+
+test("main setup asks a new project's build file first, with build.ts the default", async () => {
+  const host = new FakeHost();
+  const prompter = new FakePrompter(true, "Chosen", false);
+  assertEquals(await main(["setup"], host, prompter), 0);
+  assertEquals(prompter.asks.slice(0, 2), ["Build file", "Build class name"]);
+  assertEquals(host.files.get("build.ts")?.includes("class Chosen"), true);
+
+  const named = new FakeHost();
+  assertEquals(
+    await main(
+      ["setup"],
+      named,
+      new FakePrompter(true, "", false, false, "", [" ci.ts "]),
+    ),
+    0,
+  );
+  assertEquals(named.files.has("ci.ts"), true);
+  assertEquals(named.files.has("build.ts"), false);
+});
+
+test("main setup shows --build-file as the default answer, and takes it under --yes", async () => {
+  const asked = new FakeHost();
+  const prompter = new FakePrompter(true, "", false);
+  assertEquals(
+    await main(["setup", "--build-file", "ci.ts"], asked, prompter),
+    0,
+  );
+  assertEquals(prompter.asks[0], "Build file");
+  assertEquals(asked.files.has("ci.ts"), true);
+
+  const quiet = new FakeHost();
+  assertEquals(
+    await main(
+      ["setup", "--yes", "--build-file=ci.ts"],
+      quiet,
+      new FakePrompter(true),
+    ),
+    0,
+  );
+  assertEquals(quiet.files.has("ci.ts"), true);
+});
+
+test("main setup asks again after a bad or taken build file name, then gives up", async () => {
+  const host = new FakeHost({ "build.ts": "console.log('mine');\n" });
+  const prompter = new FakePrompter(true, "", false, false, "", [
+    "../x.ts",
+    "build.ts",
+    "ci.ts",
+  ]);
+  assertEquals(await main(["setup"], host, prompter), 0);
+  assertEquals(prompter.asks.filter((q) => q === "Build file").length, 3);
+  assertEquals(
+    host.logs.some((l) => l.includes("not a plain TypeScript file name")),
+    true,
+  );
+  assertEquals(
+    host.logs.some((l) => l.includes("build.ts already exists here")),
+    true,
+  );
+  assertEquals(host.files.get("build.ts"), "console.log('mine');\n");
+  assertEquals(host.files.has("ci.ts"), true);
+
+  // A closed stdin answers the default every time: three refusals, then stop.
+  const stuck = new FakeHost({ "build.ts": "console.log('mine');\n" });
+  const silent = new FakePrompter(true, "", false);
+  assertEquals(await main(["setup"], stuck, silent), 1);
+  assertEquals(silent.asks, ["Build file", "Build file", "Build file"]);
+  assertEquals([...stuck.files.keys()], ["build.ts"]);
+});
+
+test("main setup does not ask the build file of an existing project or a Python build", async () => {
+  const existing = new FakePrompter(true, "Chosen", true);
+  const host = new FakeHost({ "zuke.json": '{ "name": "Old" }\n' });
+  assertEquals(await main(["setup"], host, existing), 0);
+  assertEquals(existing.asks.includes("Build file"), false);
+  assertEquals(host.files.has("zuke.ts"), true);
+
+  const python = new FakePrompter(true, "Chosen", false);
+  assertEquals(
+    await main(
+      ["setup", "--sdk", "python"],
+      new FakeHost(),
+      python,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      pinRegistry(RELEASES),
+    ),
+    0,
+  );
+  assertEquals(python.asks.includes("Build file"), false);
+});
+
+test("main setup --runtime node scaffolds a Node project and asks nothing about Deno", async () => {
+  const host = new FakeHost();
+  const prompter = new FakePrompter(true, "", true);
+  assertEquals(await main(["setup", "--runtime", "node"], host, prompter), 0);
+  assertEquals(host.files.has("package.json"), true);
+  assertEquals(host.files.has("deno.json"), false);
+  assertEquals(prompter.asks.some((q) => q.startsWith("Runtime")), false);
+  assertEquals(prompter.asks.some((q) => q.includes("Deno")), false);
+});
+
+test("main setup (interactive) asks the runtime, and takes an answer of node", async () => {
+  const host = new FakeHost();
+  const base = new FakePrompter(true, "", true);
+  const asked: string[] = [];
+  const prompter = {
+    interactive: () => true,
+    ask: (q: string, fallback: string) => {
+      asked.push(q);
+      return q.startsWith("Runtime") ? "node" : base.ask(q, fallback);
+    },
+    confirm: (q: string) => base.confirm(q),
+  };
+  assertEquals(await main(["setup"], host, prompter), 0);
+  assertEquals(
+    host.files.get("zuke.json")?.includes('"runtime": "node"'),
+    true,
+  );
+  assertEquals(asked.some((q) => q.includes("Deno")), false);
+  // Enter takes the default, which is Node for a new project.
+  const fresh = new FakeHost();
+  assertEquals(
+    await main(["setup"], fresh, new FakePrompter(true, "", true)),
+    0,
+  );
+  assertEquals(fresh.files.has("package.json"), true);
+  assertEquals(fresh.files.has("deno.json"), false);
+});
+
+test("main setup keeps an existing project's runtime when --runtime is not given", async () => {
+  // A Deno project re-run without --runtime stays on Deno, and is not asked
+  // to move: the question's default is its own runtime.
+  const deno = new FakeHost({
+    "zuke.json": '{"name": "MyBuild"}\n',
+    "build.ts": 'import { Build } from "@zuke/core";\n',
+  });
+  const defaults: string[] = [];
+  const prompter = {
+    interactive: () => true,
+    ask: (q: string, fallback: string) => {
+      if (q.startsWith("Runtime")) defaults.push(fallback);
+      return fallback;
+    },
+    confirm: () => false,
+  };
+  assertEquals(await main(["setup"], deno, prompter), 0);
+  assertEquals(defaults, ["deno"]);
+  assertEquals(deno.files.has("deno.json"), true);
+  assertEquals(deno.files.has("package.json"), false);
+  const yes = new FakeHost({
+    "zuke.json": '{"name": "MyBuild"}\n',
+    "build.ts": 'import { Build } from "@zuke/core";\n',
+  });
+  assertEquals(await main(["setup", "--yes"], yes, new FakePrompter(false)), 0);
+  assertEquals(yes.files.has("package.json"), false);
+});
+
+test("main setup refuses an unknown runtime, from the flag and from the question", async () => {
+  const flagged = new FakeHost();
+  assertEquals(
+    await main(["setup", "--runtime=bun"], flagged, new FakePrompter(false)),
+    1,
+  );
+  assertEquals(flagged.logs.some((l) => l.includes('--runtime "bun"')), true);
+  const asked = new FakeHost();
+  const prompter = {
+    interactive: () => true,
+    ask: (q: string, fallback: string) =>
+      q.startsWith("Runtime") ? "bun" : fallback,
+    confirm: () => true,
+  };
+  assertEquals(await main(["setup"], asked, prompter), 1);
+  assertEquals(asked.logs.some((l) => l.includes('runtime "bun"')), true);
+  assertEquals(asked.files.size, 0);
+});
+
+test("main setup refuses --runtime node with --sdk", async () => {
+  const host = new FakeHost();
+  const code = await setupSdk(host, ["--runtime", "node"], RELEASES);
+  assertEquals(code, 1);
+  assertEquals(host.logs.some((l) => l.includes("--runtime")), true);
 });

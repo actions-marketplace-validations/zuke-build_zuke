@@ -20,8 +20,11 @@
  * @module
  */
 
+import { writeFile, writeStream } from "./fs.ts";
 import type { PathLike } from "./path.ts";
+import { limitBytes } from "./internal.ts";
 import { redactUrl } from "./redact_url.ts";
+import { streamOf } from "./web_stream.ts";
 
 /**
  * The environment variable that opts a deployment out of {@link
@@ -170,16 +173,9 @@ export async function httpDownload(
   options: HttpOptions = {},
 ): Promise<void> {
   const response = await request(url, options);
-  const file = await Deno.open(String(dest), {
-    write: true,
-    create: true,
-    truncate: true,
-  });
-  if (response.body === null) {
-    file.close();
-    return;
-  }
-  await response.body.pipeTo(file.writable); // closes the file when done
+  // A response with no body still leaves the file there, empty.
+  if (response.body === null) await writeFile(String(dest), "");
+  else await writeStream(String(dest), response.body);
 }
 
 /** Fetch `url` and return its body as text. Throws {@link HttpError} on non-2xx. */
@@ -198,4 +194,29 @@ export async function httpJson<T = unknown>(
 ): Promise<T> {
   const response = await request(url, options);
   return await response.json() as T;
+}
+
+/**
+ * The body of a fetched cache artifact as a stream bounded to `limit` bytes,
+ * or `null` for a `404`. Any other non-`2xx` status throws an
+ * {@link HttpError}. The bound is applied as the bytes arrive, so a store
+ * that answers with an endless body fails the read instead of filling memory
+ * or disk first.
+ */
+export async function artifactBody(
+  response: Response,
+  url: string,
+  limit: number,
+  tooLarge: () => Error,
+): Promise<ReadableStream<Uint8Array<ArrayBuffer>> | null> {
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return null;
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new HttpError(response.status, url);
+  }
+  return (response.body ?? streamOf<Uint8Array<ArrayBuffer>>([]))
+    .pipeThrough(limitBytes(limit, tooLarge));
 }

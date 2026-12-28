@@ -12,10 +12,12 @@
  * response out) so it is exercised without touching real stdio; the transport
  * loop lives in {@link serveStdio}.
  *
- * A run tool executes the target through {@link execute} with a buffering
- * reporter, so the captured output is returned to the client — and because that
- * output passes through the same reporter pipeline, `secret` parameter values
- * are redacted from it exactly as on the console.
+ * A run tool executes the target through {@link execute} inside a
+ * {@link RunOutput}, which captures both the reporter's lines and the target
+ * body's own output — its `$` commands' stdout and stderr and its console — so
+ * all of it is returned to the client, bounded, and masked with the run's
+ * redactor so `secret` parameter values never reach the caller. None of it is
+ * written to the process's stdout, which over stdio is the protocol channel.
  *
  * @module
  */
@@ -24,19 +26,26 @@ import type { Build, BuildResult } from "../build.ts";
 import { discoverTargets } from "../build.ts";
 import { type AnyParameter, discoverParameters } from "../params.ts";
 import { describeBuildSurface } from "../describe.ts";
-import { execute, type Reporter } from "../executor.ts";
+import { execute } from "../executor.ts";
 import { planGraph } from "../graph.ts";
 import type { TargetBuilder } from "../target.ts";
 import { Redactor } from "../redact.ts";
 import { resolveActor } from "../state/record.ts";
 import type { RunEvent, RunEventOutcome } from "../state/types.ts";
 import type { StateStore } from "../state/store.ts";
+import type { ByteWriter } from "../ambient_output.ts";
+import { RunOutput } from "./run_output.ts";
+import type { RunOutputSettings } from "./run_output_settings.ts";
+import type { Configure } from "../tooling.ts";
 import { AUDIT_SAFE_KEYS, auditText, AuditTrail } from "./audit.ts";
 import { operatorTokenDenial, targetMatcher } from "./authz.ts";
 import {
   callRunStateTool,
   isMutatingRunTool,
+  isWaitCall,
   runStateToolDefs,
+  type RunToolDeps,
+  type WaitCount,
 } from "./runtools.ts";
 import {
   EMPTY_CONTEXT,
@@ -106,10 +115,15 @@ export interface McpServerOptions {
    */
   confirmDestructive?: boolean;
   /**
+   * Where output that has no place in a tool result goes: a resume's, and a
+   * service's that outlives its run. Defaults to the process's stderr.
+   */
+  log?: ByteWriter;
+  /**
    * The durable {@link "../state/store.ts".StateStore}. When set, the
-   * store-backed run tools (`list_runs`/`show_run`, and — with {@link allowRun}
-   * — `signal_run`/`resume_check`) are exposed, and every mutating or denied
-   * tool call is written to the audit log.
+   * store-backed run tools (`list_runs`/`show_run`/`wait_run`, and — with
+   * {@link allowRun} — `signal_run`/`resume_check`) are exposed, and every
+   * mutating or denied tool call is written to the audit log.
    */
   stateStore?: StateStore;
   /** Who to attribute audited calls to (`--actor`); below {@link authenticator}. */
@@ -140,18 +154,6 @@ export interface McpServerOptions {
   readEnv?: (name: string) => string | undefined;
   /** The server version reported in `initialize`. Defaults to `"0.0.0"`. */
   version?: string;
-}
-
-/** A reporter that records every line, for returning a run's output. */
-function bufferingReporter(): { reporter: Reporter; text(): string } {
-  const lines: string[] = [];
-  return {
-    reporter: {
-      info: (line) => void lines.push(line),
-      error: (line) => void lines.push(line),
-    },
-    text: () => lines.join("\n"),
-  };
 }
 
 /** The JSON-Schema type keyword for a parameter's value kind. */
@@ -207,20 +209,31 @@ export class McpServer {
   readonly #operatorToken?: string;
   readonly #confirmDestructive: boolean;
   readonly #store?: StateStore;
+  /** The `wait_run` calls open now, across every transport and caller. */
+  readonly #waits: WaitCount = { active: 0 };
   readonly #actor?: string;
   readonly #authenticator?: McpAuthenticator;
   /** Whether the configured authenticator participates in the role policy. */
   readonly #enforceRoles: boolean;
   readonly #readEnv: (name: string) => string | undefined;
+  /** Where output with no place in a tool result goes. */
+  readonly #log: ByteWriter | undefined;
+  /** Sends a run's sealed output to {@link #log}, when the server was given one. */
+  readonly #logTo: Configure<RunOutputSettings> = (s) =>
+    this.#log === undefined ? s : s.log(this.#log);
   /** The connecting client's `initialize` name, a low-priority audit actor. */
   #clientLabel?: string;
   /** The audit trail, opened lazily on the first audited call. */
   #trail?: AuditTrail;
 
+  /** The build whose targets this server exposes. */
+  private readonly build: Build;
+
   constructor(
-    private readonly build: Build,
+    build: Build,
     options: McpServerOptions = {},
   ) {
+    this.build = build;
     this.#targets = discoverTargets(build);
     this.#params = discoverParameters(build);
     this.#allowRun = options.allowRun ?? false;
@@ -243,6 +256,7 @@ export class McpServer {
     this.#enforceRoles = options.enforceRoles ?? false;
     this.#readEnv = options.readEnv ?? (() => undefined);
     this.#version = options.version ?? "0.0.0";
+    this.#log = options.log;
   }
 
   /** Whether a `run:<name>` tool is exposed and runnable (allow-list gate). */
@@ -399,6 +413,15 @@ export class McpServer {
   }
 
   /**
+   * Whether a transport may handle `message` outside its queue: a `wait_run`,
+   * which only reads the store, when a store is there to read. Everything else
+   * this server handles one at a time, since a run mutates the shared build.
+   */
+  unqueued(message: unknown): boolean {
+    return this.#store !== undefined && isWaitCall(message);
+  }
+
+  /**
    * Handle one parsed JSON-RPC message. Returns the response to send, or `null`
    * for a notification (which takes no reply).
    */
@@ -411,7 +434,8 @@ export class McpServer {
       authenticator: this.#authenticator,
       initialize: (params) => this.#initialize(params),
       tools: () => this.tools(),
-      callTool: (id, params, caller) => this.#callTool(id, params, caller),
+      callTool: (id, params, caller) =>
+        this.#callTool(id, params, caller, ctx.signal),
     }, identity);
   }
 
@@ -433,6 +457,7 @@ export class McpServer {
     id: string | number | null,
     params: unknown,
     identity: ResolvedIdentity | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<JsonRpcResponse> {
     const call = toolCall(params);
     if ("error" in call) return err(id, INVALID_PARAMS, call.error);
@@ -472,7 +497,12 @@ export class McpServer {
     if (name.startsWith(RUN_PREFIX)) {
       return await this.#run(id, name.slice(RUN_PREFIX.length), args, identity);
     }
-    const runStateResult = await this.#callRunStateTool(name, args, identity);
+    const runStateResult = await this.#callRunStateTool(
+      name,
+      args,
+      identity,
+      signal,
+    );
     if (runStateResult !== null) return ok(id, runStateResult);
     // An unknown tool is reported through the result (isError), per MCP, so the
     // model sees it rather than a transport-level failure.
@@ -480,15 +510,17 @@ export class McpServer {
   }
 
   /**
-   * Dispatch a store-backed run tool (`list_runs`/`show_run`/`signal_run`/
-   * `resume_check`), or return `null` when `name` is not one. Mutating tools are
-   * gated behind `--allow-run` and audited; a call to a store tool with no store
-   * configured falls through to the "unknown tool" result.
+   * Dispatch a store-backed run tool (`list_runs`/`show_run`/`wait_run`/
+   * `signal_run`/`resume_check`), or return `null` when `name` is not one.
+   * Mutating tools are gated behind `--allow-run` and audited; a call to a
+   * store tool with no store configured falls through to the "unknown tool"
+   * result.
    */
   async #callRunStateTool(
     name: string,
     args: Record<string, unknown>,
     identity: ResolvedIdentity | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<Record<string, unknown> | null> {
     const store = this.#store;
     if (store === undefined) return null;
@@ -503,33 +535,36 @@ export class McpServer {
         true,
       );
     }
-    const result = await callRunStateTool(
-      {
-        store,
-        build: this.build,
-        actor,
-        readEnv: this.#readEnv,
-        authorize: (targetName, callArgs, run) => {
-          const denial = this.#authorizeTarget(targetName, callArgs) ??
-            this.#authorizePolicy(identity, callArgs, {
-              tool: name,
-              target: targetName,
-              // Resuming, signalling or forcing a run executes that run's plan,
-              // so the roles its targets declare apply here exactly as they do
-              // to `run:` — otherwise a caller refused `run:promote` could reach
-              // the same body through `signal_run`.
-              requiredRoles: this.#plannedRoles(targetName) ?? [],
-              ...(run === undefined ? {} : { run }),
-            });
-          // Remembered so the audit row can say this was a *denial* — and by
-          // which rule, and with which roles — rather than the generic "error"
-          // an unauthorized tool result would otherwise be recorded as.
-          if (denial !== null) refusal = denial;
-          return denial === null ? null : clientDenial(denial);
-        },
+    const deps: RunToolDeps = {
+      store,
+      build: this.build,
+      actor,
+      readEnv: this.#readEnv,
+      waits: this.#waits,
+      ...(signal === undefined ? {} : { signal }),
+      authorize: (targetName, callArgs, run) => {
+        const denial = this.#authorizeTarget(targetName, callArgs) ??
+          this.#authorizePolicy(identity, callArgs, {
+            tool: name,
+            target: targetName,
+            // Resuming, signalling or forcing a run executes that run's plan,
+            // so the roles its targets declare apply here exactly as they do
+            // to `run:` — otherwise a caller refused `run:promote` could reach
+            // the same body through `signal_run`.
+            requiredRoles: this.#plannedRoles(targetName) ?? [],
+            ...(run === undefined ? {} : { run }),
+          });
+        // Remembered so the audit row can say this was a *denial* — and by
+        // which rule, and with which roles — rather than the generic "error"
+        // an unauthorized tool result would otherwise be recorded as.
+        if (denial !== null) refusal = denial;
+        return denial === null ? null : clientDenial(denial);
       },
-      name,
-      args,
+    };
+    // A resume runs target code too. Its output has no place in these JSON
+    // results, but it must not reach stdout either: it goes to the log.
+    const result = await RunOutput.toLog(this.#logTo).run(() =>
+      callRunStateTool(deps, name, args)
     );
     if (result === null) return null;
     if (mutating || refusal !== undefined) {
@@ -651,7 +686,7 @@ export class McpServer {
         ),
       );
     }
-    const buffer = bufferingReporter();
+    const output = new RunOutput(this.#logTo);
     // Parameters resolve like the CLI: MCP arguments beat the environment beats
     // the declared default, so a value set in the server's environment still
     // applies unless the agent overrides it.
@@ -661,35 +696,44 @@ export class McpServer {
     // which bypassed the reporter's redaction.
     let result: BuildResult;
     try {
-      result = await execute(this.build, root, {
-        params: values,
-        reporter: buffer.reporter,
-        dryRun,
-        github: false,
-        actor,
-        // The caller's kind travels with their actor. Without it the run's
-        // initiator would take its kind from the *server process's*
-        // environment — recording a service token as a person, or every
-        // engineer as machinery on a host where ZUKE_ACTOR_KIND is set.
-        ...(identity?.kind === undefined ? {} : { actorKind: identity.kind }),
-        readEnv: this.#readEnv,
-      });
+      result = await output.run(() =>
+        execute(this.build, root, {
+          params: values,
+          reporter: output.reporter,
+          dryRun,
+          github: false,
+          actor,
+          // The caller's kind travels with their actor. Without it the run's
+          // initiator would take its kind from the *server process's*
+          // environment — recording a service token as a person, or every
+          // engineer as machinery on a host where ZUKE_ACTOR_KIND is set.
+          ...(identity?.kind === undefined ? {} : { actorKind: identity.kind }),
+          readEnv: this.#readEnv,
+        })
+      );
     } catch (error) {
+      const printed = output.finish();
       await this.#audit(runName, args, "error", actor, "execute_threw");
       const kind = error instanceof Error ? error.name : "Error";
       return ok(
         id,
         textResult(
-          `${buffer.text()}\n\n✘ ${targetName} errored during execution (${kind}).`,
+          `${printed}\n\n✘ ${targetName} errored during execution (${kind}).`,
           true,
         ),
       );
     }
+    // Taken before the audit write, so nothing the run's leftovers print
+    // while it awaits lands in the result after the fact.
+    const text = output.finish();
     await this.#audit(runName, args, result.ok ? "ok" : "error", actor);
-    const status = result.ok
-      ? `\n\n✔ ${targetName} succeeded.`
-      : `\n\n✘ ${targetName} failed.`;
-    return ok(id, textResult(buffer.text() + status, !result.ok));
+    return ok(
+      id,
+      textResult(
+        text + outcomeLine(targetName, result, this.#store !== undefined),
+        !result.ok,
+      ),
+    );
   }
 
   /**
@@ -892,4 +936,26 @@ export class McpServer {
  */
 function clientDenial(reason: string): string {
   return reason === "unresolved_plan" ? "not_allowed" : reason;
+}
+
+/**
+ * The line a `run:` result ends with. A suspended run is `ok` but has not
+ * finished, so it must not read as a success: an agent told the target
+ * succeeded stops, and the work after the wait is left to nobody. `wait_run`
+ * is offered only by a server with a store, so only such a server names it.
+ */
+function outcomeLine(
+  targetName: string,
+  result: BuildResult,
+  canWait: boolean,
+): string {
+  if (!result.ok) return `\n\n✘ ${targetName} failed.`;
+  if (result.suspended !== true) return `\n\n✔ ${targetName} succeeded.`;
+  const { runId } = result;
+  const run = runId === undefined ? "the run" : `run ${runId}`;
+  const suspended = `\n\n⏸ ${targetName} has not finished: ${run} is ` +
+    "suspended, and goes on when what it waits for is met.";
+  return canWait && runId !== undefined
+    ? `${suspended} Call wait_run with its runId to wait for it to finish.`
+    : suspended;
 }

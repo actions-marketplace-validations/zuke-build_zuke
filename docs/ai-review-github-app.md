@@ -19,9 +19,9 @@ An App adds two things:
 
 - **Resolved threads.** GitHub allows the mutation that resolves a review thread
   to repository _write_ access only, and refuses it to the Actions token on the
-  same scope that lets it post the reply. An App token minted with
-  `contents: write` may resolve, so a finding the reviewer dismisses or marks
-  fixed is closed, not left open for a human to tidy.
+  same scope that lets it post the reply. An App token minted with `contents:
+  write` may resolve, so a finding the reviewer dismisses or marks fixed is
+  closed, not left open for a human to tidy.
 - **A name of its own.** The reviews come from `acme-bot[bot]` rather than the
   generic Actions account, which is also the mention maintainers address
   commands to (`@acme-bot review`, `@acme-bot accept …`), so the thread reads as
@@ -91,15 +91,15 @@ themselves, and the App token carries the rest.
 
 ## 4. Wire the build
 
-This mirrors this repository's own `zuke.ts`: the credentials as parameters, the
-token source pinned to the repository and narrowed to what the review does, both
-reviewers posting with it and taking commands under the App's name, and the
+This mirrors this repository's own `build.ts`: the credentials as parameters,
+the token source pinned to the repository and narrowed to what the review does,
+both reviewers posting with it and taking commands under the App's name, and the
 workflow handing the credentials to both jobs with egress blocked.
 
 <!-- check -->
 
 ```ts
-import { Build, parameter, run, target } from "@zuke/core";
+import { Build, EnvTasks, parameter, run, target } from "@zuke/core";
 import {
   aiReviewWorkflow,
   budget,
@@ -138,7 +138,7 @@ class CI extends Build {
     r.provider("openai").apiKey(this.openaiKey).budget(this.aiBudget)
       .skipIfKeyMissing()
       .comment("append").commentToken(this.botToken)
-      .diff((d) => d.base(Deno.env.get("ZUKE_REVIEW_BASE") ?? "origin/main"))
+      .diff((d) => d.base(EnvTasks.get("ZUKE_REVIEW_BASE") ?? "origin/main"))
       .maxDiffTokens(20_000)
       .fileContext()
       .verify()
@@ -151,7 +151,7 @@ class CI extends Build {
     r.provider("openai").apiKey(this.openaiKey).budget(this.aiBudget)
       .skipIfKeyMissing()
       .comment("append").commentToken(this.botToken)
-      .diff((d) => d.base(Deno.env.get("ZUKE_REVIEW_BASE") ?? "origin/main"))
+      .diff((d) => d.base(EnvTasks.get("ZUKE_REVIEW_BASE") ?? "origin/main"))
       .maxDiffTokens(20_000)
       .fileContext()
       .verify()
@@ -177,9 +177,8 @@ class CI extends Build {
     // adds itself.
     egress: "block",
     allowedEndpoints: [
-      "deno.land:443",
-      "dl.deno.land:443",
-      "jsr.io:443",
+      "nodejs.org:443",
+      "registry.npmjs.org:443", // cspell:ignore npmjs
       "github.com:443",
       "api.github.com:443",
       "codeload.github.com:443",
@@ -192,12 +191,15 @@ class CI extends Build {
 await run(CI);
 ```
 
+A Deno project lists `deno.land:443`, `dl.deno.land:443` and `jsr.io:443` in
+place of the two npm hosts.
+
 Four things to adapt: the App's name in `commands(...)`, the repository in
 `.repository(...)`, the base branch, and the model key. The command job needs no
-declaring — a reviewer that takes commands is what generates it, with
-`@acme-bot review` and `@acme-bot accept` as its commands and push access as the
-default for who may start one (`command: (c) => c.role("triage")` or
-`.users("alice")` on the spec widen that).
+declaring — a reviewer that takes commands is what generates it, with `@acme-bot
+review` and `@acme-bot accept` as its commands and push access as the default
+for who may start one (`command: (c) => c.role("triage")` or `.users("alice")`
+on the spec widen that).
 
 Generate the workflow and commit it:
 
@@ -213,10 +215,11 @@ credentials, so:
 
 - each finding arrives as a review thread from `acme-bot[bot]` on the line it is
   about, with the summary comment carrying the Commands panel;
-- a maintainer who replies in a thread, or comments
-  `@acme-bot accept <id>
-  reason`, gets the answer on the next run — a push, or
-  `@acme-bot review`, which the App reacts 👍 to before it starts;
+- a maintainer who replies in a thread, or comments `@acme-bot accept <id>
+  reason`, gets the answer on the next run — a push, or `@acme-bot review`,
+  which gets a 👍 before it starts (from the App when the command job reviews
+  itself, from `github-actions[bot]` when it re-runs the pull request's own
+  review);
 - a finding the reviewer dismisses, accepts or marks fixed gets its thread
   **resolved**, which is the part `GITHUB_TOKEN` cannot do.
 
@@ -226,13 +229,21 @@ To check the identity took, look at the author of the summary comment: it is
 ## Security notes
 
 - **Who can read the key.** `secrets` on the spec hands the App's credentials to
-  the pull-request job, which executes the pull request's own `zuke.ts`. On a
+  the pull-request job, which executes the pull request's own `build.ts`. On a
   repository where everyone with push access is a maintainer, that is the right
   trade: it is what closes threads on ordinary pushes. Where it is not, put the
   credentials on `command: (c) => c.secrets(this.appId, this.appKey)` instead,
-  so only the comment-started job — which runs the default branch's build, never
-  the pull request's — holds them; push runs then post as `github-actions[bot]`
-  and leave threads for the next command run to resolve.
+  so only the comment-started job holds them. The trade-offs, including why such
+  a command reviews in its own job, are in
+  [Who the reviews post as](./ai-review.md#who-the-reviews-post-as).
+- **Approving on push.** `push: "trusted"` on the spec gives the push-started
+  review the command's credentials without ever running the pull request's code:
+  it runs on `pull_request_target` from the base branch's checkout, reviews the
+  pull request as data, and never runs for a fork's pull request. The push
+  review can then approve, so a fix round needs no command, as long as the pull
+  request's author and everyone who pushed its branch pass the command's role
+  check. See
+  [Approving on push](./ai-review.md#approving-on-push-a-trusted-push-review).
 - **Forks.** A fork's pull request receives no secrets from GitHub at all, and
   the pull-request job's gate skips it besides. The command job covers forks
   safely because the pull request is fetched as data and never executed.
@@ -251,4 +262,4 @@ To check the identity took, look at the author of the summary comment: it is
 | Reviews post as `github-actions[bot]`                                                  | The credentials did not reach the job or did not mint. Check the job log for `gh: could not mint the app token (…)` — a `401` means the id or key is wrong or the PEM was pasted incompletely; `is the app installed on …` means step 2 was skipped; `pinned to …` means `.repository(...)` names another repository. |
 | Replies land but threads stay open, Notes say `Resource not accessible by integration` | The token lacks `contents: write`: either the App was not granted Contents read and write in step 1, or the build's `.permission(...)` list omits it.                                                                                                                                                                 |
 | `@acme-bot review` does nothing                                                        | The commenter is below the command's role floor (push access by default), the comment does not _start_ with the mention, or the author is a bot account. The gate step's log says which; `command: (c) => c.role(...)` or `.users(...)` widens it.                                                                    |
-| No 👍 on the command comment                                                           | Issues read and write is missing on the App. Harmless — the review still runs — but it is the one visible sign the command was picked up.                                                                                                                                                                             |
+| No 👍 on the command comment                                                           | When the command job reviews itself, the App reacts, and Issues read and write is missing on the App; when it re-runs the pull request's own review, `GITHUB_TOKEN` reacts, so it is the re-run that did not start. Harmless — the review still runs — but it is the one visible sign the command was picked up.      |

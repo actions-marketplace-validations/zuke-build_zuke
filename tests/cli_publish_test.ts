@@ -9,13 +9,14 @@
  * @module
  */
 
+import { test } from "./_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../packages/core/tests/_assert.ts";
-import { withTemp } from "../packages/core/tests/_temp.ts";
-import { gzip, tar } from "@zuke/core";
+} from "./_assert.ts";
+import { withTemp } from "./_temp.ts";
+import { FileTasks, gzip, type HostOs, tar } from "@zuke/core";
 import { CommandOutput } from "@zuke/core/shell";
 import {
   type CodesignDisplay,
@@ -23,9 +24,16 @@ import {
   CodesignVerifySettings,
 } from "@zuke/apple";
 import { HomebrewVerifySettings } from "@zuke/homebrew";
-import { GhReleaseEditSettings, GhReleaseUploadSettings } from "@zuke/gh";
 import {
+  GhReleaseEditSettings,
+  type GhReleaseEntry,
+  GhReleaseListSettings,
+  GhReleaseUploadSettings,
+} from "@zuke/gh";
+import {
+  type DraftTools,
   publishCliFormula,
+  publishStrandedCliDrafts,
   type ReleaseTools,
   type SignatureTools,
   uploadCliRelease,
@@ -102,9 +110,9 @@ function recordingGh(
   };
 }
 
-Deno.test("uploadCliRelease attaches everything to the draft, then publishes it without moving Latest", async () => {
+test("uploadCliRelease attaches everything to the draft, then publishes it without moving Latest", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/bundle.json`, "{}");
+    await FileTasks.writeText(`${dir}/bundle.json`, "{}");
     const argvs: string[][] = [];
     await uploadCliRelease({
       version: VERSION,
@@ -134,7 +142,7 @@ Deno.test("uploadCliRelease attaches everything to the draft, then publishes it 
     assertEquals(upload[upload.indexOf("--repo") + 1], "zuke-build/zuke");
     // The bundle is attached under its published name.
     assertEquals(
-      await Deno.readTextFile(`${dir}/zuke-1.14.0.sigstore.json`),
+      await FileTasks.readText(`${dir}/zuke-1.14.0.sigstore.json`),
       "{}",
     );
     assertEquals(edit.slice(0, 3), ["release", "edit", "cli-v1.14.0"]);
@@ -145,9 +153,9 @@ Deno.test("uploadCliRelease attaches everything to the draft, then publishes it 
   });
 });
 
-Deno.test("uploadCliRelease leaves the release a draft when the upload fails", async () => {
+test("uploadCliRelease leaves the release a draft when the upload fails", async () => {
   await withTemp(async (dir) => {
-    await Deno.writeTextFile(`${dir}/bundle.json`, "{}");
+    await FileTasks.writeText(`${dir}/bundle.json`, "{}");
     const argvs: string[][] = [];
     await assertRejects(
       () =>
@@ -165,6 +173,103 @@ Deno.test("uploadCliRelease leaves the release a draft when the upload fails", a
   });
 });
 
+/** Edit settings that also record the environment each call is given. */
+class EnvEditSettings extends GhReleaseEditSettings {
+  /** The records passed to `env`, in order. */
+  envs: Record<string, string>[] = [];
+  /** Record, then merge as the base does. */
+  override env(record: Record<string, string>): this {
+    this.envs.push(record);
+    return super.env(record);
+  }
+}
+
+/** List settings that also record the environment each call is given. */
+class EnvListSettings extends GhReleaseListSettings {
+  /** The records passed to `env`, in order. */
+  envs: Record<string, string>[] = [];
+  /** Record, then merge as the base does. */
+  override env(record: Record<string, string>): this {
+    this.envs.push(record);
+    return super.env(record);
+  }
+}
+
+/** A {@link DraftTools} listing `releases` and recording every argv and env. */
+function draftsGh(
+  releases: GhReleaseEntry[],
+  argvs: string[][],
+  envs: Record<string, string>[][],
+): DraftTools {
+  return {
+    list: (configure) => {
+      const s = new EnvListSettings();
+      configure(s);
+      argvs.push(s.argv().slice(1));
+      envs.push(s.envs);
+      return Promise.resolve(releases);
+    },
+    edit: (configure) => {
+      const s = new EnvEditSettings();
+      configure(s);
+      argvs.push(s.argv().slice(1));
+      envs.push(s.envs);
+      return Promise.resolve();
+    },
+  };
+}
+
+test("publishStrandedCliDrafts publishes only the CLI drafts older than the current version", async () => {
+  const argvs: string[][] = [];
+  const envs: Record<string, string>[][] = [];
+  const published = await publishStrandedCliDrafts(
+    "2.2.0",
+    "app-token",
+    draftsGh(
+      [
+        { tagName: "cli-v2.2.0", isDraft: true },
+        { tagName: "cli-v2.1.1", isDraft: false },
+        { tagName: "cli-v1.16.0", isDraft: true },
+        { tagName: "cli-v3.0.0", isDraft: true },
+        { tagName: "core-v1.0.0", isDraft: true },
+        { tagName: "cli-v-latest", isDraft: true },
+        { isDraft: true },
+      ],
+      argvs,
+      envs,
+    ),
+  );
+  assertEquals(published, ["cli-v1.16.0"]);
+  const [list, edit, ...rest] = argvs;
+  assertEquals(rest, []);
+  assertEquals(list.slice(0, 2), ["release", "list"]);
+  assertEquals(list[list.indexOf("--limit") + 1], "1000");
+  assertEquals(list[list.indexOf("--repo") + 1], "zuke-build/zuke");
+  assertEquals(edit.slice(0, 3), ["release", "edit", "cli-v1.16.0"]);
+  for (const flag of ["--draft=false", "--latest=false"]) {
+    assertEquals(edit.includes(flag), true, flag);
+  }
+  assertEquals(edit[edit.indexOf("--repo") + 1], "zuke-build/zuke");
+  // Both calls run as the token that may create the tag.
+  assertEquals(envs, [
+    [{ GH_TOKEN: "app-token" }],
+    [{
+      GH_TOKEN: "app-token",
+    }],
+  ]);
+});
+
+test("publishStrandedCliDrafts edits nothing when no older CLI draft exists", async () => {
+  const argvs: string[][] = [];
+  const published = await publishStrandedCliDrafts(
+    "2.2.0",
+    "app-token",
+    draftsGh([{ tagName: "cli-v2.2.0", isDraft: true }], argvs, []),
+  );
+  assertEquals(published, []);
+  assertEquals(argvs.map((a) => a[1]), ["list"]);
+});
+
 /** A fetch serving the release's published manifest. */
 function serving(text: string, seen: Seen[] = []): typeof fetch {
   return fakeFetch(
@@ -176,18 +281,18 @@ function serving(text: string, seen: Seen[] = []): typeof fetch {
   );
 }
 
-Deno.test("writeCliFormula renders the formula from the published checksums", async () => {
+test("writeCliFormula renders the formula from the published checksums", async () => {
   await withTemp(async (dir) => {
     const path = `${dir}/zuke.rb`;
     const formula = await writeCliFormula(VERSION, path, serving(manifest()));
-    assertEquals(await Deno.readTextFile(path), formula);
+    assertEquals(await FileTasks.readText(path), formula);
     assertStringIncludes(formula, `sha256 "${"3".repeat(64)}"`);
   });
 });
 
-Deno.test("verifyCliFormula installs the published formula, checking signatures only on macOS", async () => {
+test("verifyCliFormula installs the published formula, checking signatures only on macOS", async () => {
   await withTemp(async (dir) => {
-    const systems: Array<typeof Deno.build.os> = ["linux", "darwin"];
+    const systems: Array<HostOs> = ["linux", "darwin"];
     for (const os of systems) {
       const verified: string[][] = [];
       const signatures: string[] = [];
@@ -262,7 +367,7 @@ async function servingArchives(): Promise<typeof fetch> {
   });
 }
 
-Deno.test("verifyMacSignature checks each published macOS binary's Developer ID signature", async () => {
+test("verifyMacSignature checks each published macOS binary's Developer ID signature", async () => {
   const verified: string[] = [];
   await verifyMacSignature(
     VERSION,
@@ -273,7 +378,7 @@ Deno.test("verifyMacSignature checks each published macOS binary's Developer ID 
   for (const line of verified) assertStringIncludes(line, "--verify --strict");
 });
 
-Deno.test("verifyMacSignature refuses a binary not signed with a Developer ID", async () => {
+test("verifyMacSignature refuses a binary not signed with a Developer ID", async () => {
   for (const authorities of [[], ["Apple Development: someone (ABC)"]]) {
     await assertRejects(
       () =>
@@ -298,7 +403,7 @@ Deno.test("verifyMacSignature refuses a binary not signed with a Developer ID", 
   }
 });
 
-Deno.test("verifyMacSignature refuses an archive without a zuke binary", async () => {
+test("verifyMacSignature refuses an archive without a zuke binary", async () => {
   const empty = new Uint8Array(await gzip(tar([])));
   await assertRejects(
     () =>
@@ -312,7 +417,7 @@ Deno.test("verifyMacSignature refuses an archive without a zuke binary", async (
   );
 });
 
-Deno.test("publishCliFormula writes Formula/zuke.rb to the tap's main branch", async () => {
+test("publishCliFormula writes Formula/zuke.rb to the tap's main branch", async () => {
   const seen: Seen[] = [];
   const github = fakeFetch((request) => {
     if (request.url === releaseAssetUrl(VERSION, CHECKSUMS)) {

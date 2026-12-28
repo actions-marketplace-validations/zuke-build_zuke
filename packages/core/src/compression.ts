@@ -27,8 +27,17 @@
  * @module
  */
 
+import { runProcess } from "./process.ts";
+import process from "node:process";
+import { mkdirRecursive, readFile, remove, symlink, writeFile } from "./fs.ts";
 import type { PathLike } from "./path.ts";
-import { crc32, lstatOrNull, readBytesBounded } from "./internal.ts";
+import {
+  crc32,
+  limitBytes,
+  lstatOrNull,
+  trimTrailingSlashes,
+} from "./internal.ts";
+import { streamOf } from "./web_stream.ts";
 import { unxz } from "./xz.ts";
 
 /**
@@ -121,24 +130,42 @@ export async function gunzip(data: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Gunzip-decompress `data`, or return `null` once the *decompressed* stream
- * exceeds `limit` bytes.
+ * Gunzip `source` as a stream that fails with `tooLarge()` once the
+ * *decompressed* bytes pass `limit`.
  *
  * {@link gunzip} buffers whatever the stream produces, so a small archive that
  * expands to gigabytes exhausts memory before anything can inspect it. Counting
  * while decompressing is the only point at which it can still be refused, and
  * it bounds what follows too: a tar entry costs at least its 512-byte header,
- * so a byte cap is also an entry-count cap.
+ * so a byte cap is also an entry-count cap. Nothing is buffered beyond the
+ * chunk in flight, so a reader that consumes as it goes holds one chunk.
  */
-export async function gunzipBounded(
-  data: Uint8Array,
+export function gunzipStreamBounded(
+  source: ReadableStream<Uint8Array<ArrayBuffer>>,
   limit: number,
-): Promise<Uint8Array | null> {
-  const stream = new Blob([new Uint8Array(data)]).stream().pipeThrough(
-    new DecompressionStream("gzip"),
-  );
-  return await readBytesBounded(stream, limit);
+  tooLarge: () => Error,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  return source.pipeThrough(new DecompressionStream("gzip"))
+    .pipeThrough(limitBytes(limit, tooLarge));
 }
+
+/**
+ * `data` as a stream, fed in slices: a slice owns a plain `ArrayBuffer`, which
+ * a decompressor requires, without copying the whole of `data` up front.
+ */
+export function byteStream(
+  data: Uint8Array,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  function* slices(): Generator<Uint8Array<ArrayBuffer>> {
+    for (let i = 0; i < data.length; i += STREAM_SLICE) {
+      yield data.slice(i, i + STREAM_SLICE);
+    }
+  }
+  return streamOf(slices());
+}
+
+/** How many bytes of an in-memory archive are fed to a stream at a time. */
+const STREAM_SLICE = 64 * 1024;
 
 /** A single entry within a tar archive — a regular file or a symbolic link. */
 export interface TarEntry {
@@ -198,7 +225,7 @@ function tarHeader(
   typeflag: number,
   mode: number,
   linkname: Uint8Array,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const header = new Uint8Array(BLOCK);
   header.set(name, 0);
   writeOctal(header, 100, 7, mode); // mode
@@ -242,69 +269,96 @@ function paxRecord(key: string, value: string): string {
  * `tar` read back.
  */
 export function tar(entries: TarEntry[]): Uint8Array {
-  const encoder = new TextEncoder();
-  const blocks: Uint8Array[] = [];
-  let total = 0;
-  const member = (header: Uint8Array, data: Uint8Array) => {
-    const body = new Uint8Array(padded(data.length));
-    body.set(data);
-    blocks.push(header, body);
-    total += BLOCK + body.length;
-  };
-  for (const entry of entries) {
-    const mode = entry.mode ?? 0o644;
-    if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
-      throw new Error(
-        `tar: mode for "${entry.name}" must be permission bits from 0 to ` +
-          `0o7777, got ${mode}`,
-      );
-    }
-    const name = encoder.encode(entry.name);
-    const link = encoder.encode(entry.linkname ?? "");
-    let records = "";
-    if (name.length > USTAR_FIELD) records += paxRecord("path", entry.name);
-    if (link.length > USTAR_FIELD) {
-      records += paxRecord("linkpath", entry.linkname ?? "");
-    }
-    if (records !== "") {
-      const data = encoder.encode(records);
-      member(
-        tarHeader(
-          encoder.encode("PaxHeader"),
-          data.length,
-          0x78, // typeflag 'x' (pax extended header)
-          0o644,
-          new Uint8Array(0),
-        ),
-        data,
-      );
-    }
-    const isLink = entry.linkname !== undefined;
-    // A symlink carries no data and is always 0o777.
-    const data = isLink ? new Uint8Array(0) : entry.data;
-    member(
-      tarHeader(
-        name.subarray(0, USTAR_FIELD),
-        data.length,
-        isLink ? 0x32 : 0x30, // typeflag '2' (symlink) | '0' (file)
-        isLink ? 0o777 : mode,
-        link.subarray(0, USTAR_FIELD),
-      ),
-      data,
-    );
-  }
-  // Two zero blocks terminate the archive.
-  const trailer = new Uint8Array(BLOCK * 2);
-  blocks.push(trailer);
-  total += trailer.length;
-
-  const out = new Uint8Array(total);
+  const blocks = [...entries.flatMap(tarMember), tarTrailer()];
+  const out = new Uint8Array(
+    blocks.reduce((total, block) => total + block.length, 0),
+  );
   let offset = 0;
   for (const block of blocks) {
     out.set(block, offset);
     offset += block.length;
   }
   return out;
+}
+
+/**
+ * Gzip a `ustar` archive of `entries` as a stream, pulling each entry only
+ * when the compressor is ready for it. Inflated, the bytes are those of
+ * {@link tar}, but only one member is uncompressed in memory at a time, so a
+ * source that reads each file as it is asked for keeps a large tree from being
+ * held whole — and a consumer that writes the stream out holds none of it.
+ */
+export function gzipTarStream(
+  entries: AsyncIterable<TarEntry>,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
+  // `BufferSource`, the compressor's input type, so it accepts the stream.
+  async function* blocks(): AsyncGenerator<BufferSource> {
+    for await (const entry of entries) yield* tarMember(entry);
+    yield tarTrailer();
+  }
+  return streamOf(blocks()).pipeThrough(
+    new CompressionStream("gzip"),
+  );
+}
+
+/** The two zero blocks that terminate an archive. */
+function tarTrailer(): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(BLOCK * 2);
+}
+
+/**
+ * The blocks of one archive member: a pax extended header first when its name
+ * or link target is past ustar's 100 bytes, then its header and padded data.
+ */
+function tarMember(entry: TarEntry): Uint8Array<ArrayBuffer>[] {
+  const encoder = new TextEncoder();
+  const blocks: Uint8Array<ArrayBuffer>[] = [];
+  const member = (header: Uint8Array<ArrayBuffer>, data: Uint8Array) => {
+    const body = new Uint8Array(padded(data.length));
+    body.set(data);
+    blocks.push(header, body);
+  };
+  const mode = entry.mode ?? 0o644;
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+    throw new Error(
+      `tar: mode for "${entry.name}" must be permission bits from 0 to ` +
+        `0o7777, got ${mode}`,
+    );
+  }
+  const name = encoder.encode(entry.name);
+  const link = encoder.encode(entry.linkname ?? "");
+  let records = "";
+  if (name.length > USTAR_FIELD) records += paxRecord("path", entry.name);
+  if (link.length > USTAR_FIELD) {
+    records += paxRecord("linkpath", entry.linkname ?? "");
+  }
+  if (records !== "") {
+    const data = encoder.encode(records);
+    member(
+      tarHeader(
+        encoder.encode("PaxHeader"),
+        data.length,
+        0x78, // typeflag 'x' (pax extended header)
+        0o644,
+        new Uint8Array(0),
+      ),
+      data,
+    );
+  }
+  const isLink = entry.linkname !== undefined;
+  // A symlink carries no data and is always 0o777.
+  const data = isLink ? new Uint8Array(0) : entry.data;
+  member(
+    tarHeader(
+      name.subarray(0, USTAR_FIELD),
+      data.length,
+      isLink ? 0x32 : 0x30, // typeflag '2' (symlink) | '0' (file)
+      isLink ? 0o777 : mode,
+      link.subarray(0, USTAR_FIELD),
+    ),
+    data,
+  );
+  return blocks;
 }
 
 /** Parse octal digits from a header field, ignoring NUL/space padding. */
@@ -325,16 +379,8 @@ function readString(block: Uint8Array, offset: number, width: number): string {
   return new TextDecoder().decode(block.subarray(offset, end));
 }
 
-/** Whether the 512-byte block at `offset` is entirely zero (archive trailer). */
-function isZeroBlock(archive: Uint8Array, offset: number): boolean {
-  for (let i = offset; i < offset + BLOCK; i++) {
-    if (archive[i] !== 0) return false;
-  }
-  return true;
-}
-
 /**
- * The full path of the `ustar` header at `offset`. A path longer than the
+ * The full path a `ustar` header names. A path longer than the
  * 100-byte `name` field is stored by POSIX tar **split** across a 155-byte
  * `prefix` field (bytes 345-499); the real path is `prefix + "/" + name`.
  * Reading only `name` — as this reader once did — truncated long paths to their
@@ -346,10 +392,10 @@ function isZeroBlock(archive: Uint8Array, offset: number): boolean {
  * `readString` there yields `"ustar "` (trailing space), not `"ustar"`, and the
  * prefix is skipped.
  */
-function entryName(archive: Uint8Array, offset: number): string {
-  const name = readString(archive, offset, 100);
-  if (readString(archive, offset + 257, 6) !== "ustar") return name;
-  const prefix = readString(archive, offset + 345, 155);
+function entryName(header: Uint8Array): string {
+  const name = readString(header, 0, 100);
+  if (readString(header, 257, 6) !== "ustar") return name;
+  const prefix = readString(header, 345, 155);
   return prefix === "" ? name : `${prefix}/${name}`;
 }
 
@@ -396,57 +442,214 @@ function parsePaxOverrides(
  * pseudo-entries accumulate onto the next real member, matching GNU/bsdtar, so a
  * mixed archive is read correctly; a pax record wins over a GNU long name, which
  * wins over the header's own fields.
+ *
+ * It reads an archive the way GNU tar and node-tar (npm's extractor) do, or
+ * refuses it, so what a caller inspects is what a real extractor produces: the
+ * archive ends at two zero blocks (or one at the end of the input), and members
+ * after a lone zero block throw; a header whose checksum is wrong throws; and a
+ * global pax header (`'g'`) that sets `path` or `linkpath` throws.
  */
 export function untar(archive: Uint8Array): TarEntry[] {
-  const entries: TarEntry[] = [];
-  let offset = 0;
-  let longName: string | undefined; // GNU 'L'
-  let longLinkname: string | undefined; // GNU 'K'
-  let paxPath: string | undefined; // pax 'x'/'g' path=
-  let paxLinkpath: string | undefined; // pax 'x'/'g' linkpath=
-  while (offset + BLOCK <= archive.length) {
-    if (isZeroBlock(archive, offset)) break;
-    const header = offset;
-    // Read the full 12-byte size field; the trailing byte is a NUL terminator.
-    const size = readOctal(archive, header + 124, 12);
-    const typeflag = archive[header + 156];
-    const dataStart = header + BLOCK;
-    // Clamp the data window so a malformed (huge) size can neither scan past the
-    // archive nor be used to slice out of bounds.
-    const dataLen = Math.min(size, Math.max(0, archive.length - dataStart));
-    offset = dataStart + padded(size);
+  const reader = new TarReader(true);
+  return [...reader.push(archive), ...reader.end()];
+}
+
+/**
+ * Read `stream`, a tar archive, entry by entry as its bytes arrive — the
+ * streaming form of {@link untar}, reading the same members the same way. With
+ * `keepData` false a regular file's bytes are skipped and its `data` is empty,
+ * so a pass that only inspects names and links holds no file contents at all;
+ * with it true, only the entry being read is in memory.
+ */
+export async function* untarStream(
+  stream: ReadableStream<Uint8Array>,
+  keepData: boolean,
+): AsyncGenerator<TarEntry> {
+  const reader = new TarReader(keepData);
+  for await (const chunk of stream) yield* reader.push(chunk);
+  yield* reader.end();
+}
+
+/** The member a {@link TarReader} is part-way through. */
+interface PendingMember {
+  /** Its 512-byte header. */
+  header: Uint8Array;
+  /** The data size its header declares. */
+  size: number;
+  /** How much of the data has arrived. */
+  received: number;
+  /** The padding still to skip once the data is in. */
+  padding: number;
+  /** The data received so far, when it is being kept. */
+  parts: Uint8Array[] | null;
+}
+
+/**
+ * A tar parser fed in chunks of any size: the one reader behind both
+ * {@link untar} (one chunk, the whole archive) and {@link untarStream}, so the
+ * long-name forms {@link untar} describes are handled in exactly one place.
+ */
+class TarReader {
+  readonly #keepData: boolean;
+  /** The bytes of a header still being assembled across chunks. */
+  #headerBytes: Uint8Array = new Uint8Array(0);
+  #member: PendingMember | null = null;
+  /** Set at the second zero block in a row: the archive's end. */
+  #done = false;
+  /** Set at a zero block, which ends the archive only if another follows. */
+  #zeroSeen = false;
+  #longName: string | undefined; // GNU 'L'
+  #longLinkname: string | undefined; // GNU 'K'
+  #paxPath: string | undefined; // pax 'x' path=
+  #paxLinkpath: string | undefined; // pax 'x' linkpath=
+
+  constructor(keepData: boolean) {
+    this.#keepData = keepData;
+  }
+
+  /** Feed the next bytes; returns the entries they completed, in order. */
+  push(chunk: Uint8Array): TarEntry[] {
+    const entries: TarEntry[] = [];
+    let pos = 0;
+    while (!this.#done) {
+      const member = this.#member;
+      if (member !== null) {
+        const take = Math.min(
+          member.size - member.received,
+          chunk.length - pos,
+        );
+        member.parts?.push(chunk.subarray(pos, pos + take));
+        member.received += take;
+        pos += take;
+        const skip = Math.min(member.padding, chunk.length - pos);
+        member.padding -= skip;
+        pos += skip;
+        if (member.received < member.size || member.padding > 0) break;
+        this.#finish(member, entries);
+        continue;
+      }
+      if (pos >= chunk.length) break;
+      const take = Math.min(
+        BLOCK - this.#headerBytes.length,
+        chunk.length - pos,
+      );
+      this.#headerBytes = concat([
+        this.#headerBytes,
+        chunk.subarray(pos, pos + take),
+      ]);
+      pos += take;
+      if (this.#headerBytes.length < BLOCK) break;
+      const header = this.#headerBytes;
+      this.#headerBytes = new Uint8Array(0);
+      if (header.every((byte) => byte === 0)) {
+        // The archive ends at two zero blocks (POSIX). One zero block followed
+        // by the end of the input is a common short trailer, and is accepted.
+        if (this.#zeroSeen) this.#done = true;
+        this.#zeroSeen = true;
+        continue;
+      }
+      if (this.#zeroSeen) {
+        // A lone zero block with members after it: GNU tar stops there while
+        // node-tar reads on, so the two would see different files.
+        throw new Error(
+          "tar: refusing an archive with members after a lone zero block.",
+        );
+      }
+      if (!checksumMatches(header)) {
+        // A conforming extractor skips such a member; reading it instead would
+        // show a caller files that npm or tar never extract.
+        throw new Error(
+          "tar: refusing a member whose header checksum is wrong.",
+        );
+      }
+      // Read the full 12-byte size field; the trailing byte is a NUL terminator.
+      const size = readOctal(header, 124, 12);
+      // A negative or non-numeric size would walk the reader backwards onto
+      // the same header forever, so a corrupt one ends the read instead.
+      if (!Number.isSafeInteger(size) || size < 0) {
+        throw new Error(
+          `tar: refusing a member whose size field is not a byte count.`,
+        );
+      }
+      const typeflag = header[156];
+      // A file's bytes are dropped unless asked for; the long-name
+      // pseudo-entries are always kept, because they name the next member.
+      const keep = this.#keepData || !isFileType(typeflag);
+      this.#member = {
+        header,
+        size,
+        received: 0,
+        padding: padded(size) - size,
+        parts: keep ? [] : null,
+      };
+    }
+    return entries;
+  }
+
+  /**
+   * Finish the archive. A member cut short by the end of the input is still
+   * returned with the data that did arrive, as a truncated archive always
+   * has been read; a partial header is ignored.
+   */
+  end(): TarEntry[] {
+    const entries: TarEntry[] = [];
+    if (this.#member !== null && !this.#done) {
+      this.#finish(this.#member, entries);
+    }
+    return entries;
+  }
+
+  /** Turn a fully read member into an entry, or into pending overrides. */
+  #finish(member: PendingMember, entries: TarEntry[]): void {
+    this.#member = null;
+    const { header } = member;
+    const data = member.parts === null
+      ? new Uint8Array(0)
+      : concat(member.parts);
+    const typeflag = header[156];
     if (typeflag === 0x4c || typeflag === 0x4b) {
       // GNU 'L'/'K': the data block is the next member's full, NUL-terminated
       // name / link target; the header's own name is the placeholder
       // "././@LongLink". An empty value is ignored, not stored (so it can't
       // blank the following name via the `??` below).
-      const value = readString(archive, dataStart, dataLen);
+      const value = readString(data, 0, data.length);
       if (value !== "") {
-        if (typeflag === 0x4c) longName = value;
-        else longLinkname = value;
+        if (typeflag === 0x4c) this.#longName = value;
+        else this.#longLinkname = value;
       }
-      continue;
+      return;
     }
-    if (typeflag === 0x78 || typeflag === 0x67) {
-      // pax 'x' (per-file) / 'g' (global) extended header. Accumulate its
-      // path/linkpath overrides WITHOUT clearing a pending GNU long name, so
-      // L/K/x headers stack onto the same member (as real tar does).
-      const p = parsePaxOverrides(
-        archive.subarray(dataStart, dataStart + dataLen),
-      );
-      if (p.path !== undefined) paxPath = p.path;
-      if (p.linkpath !== undefined) paxLinkpath = p.linkpath;
-      continue;
+    if (typeflag === 0x67) {
+      // pax 'g' (global) header. Extractors disagree on its path/linkpath:
+      // node-tar ignores path but applies linkpath to every later member, GNU
+      // tar applies both. No one reading is right, so such a header is
+      // refused; any other global record (git archive's comment=) is skipped.
+      const p = parsePaxOverrides(data);
+      if (p.path !== undefined || p.linkpath !== undefined) {
+        throw new Error(
+          "tar: refusing a global pax header that sets path or linkpath.",
+        );
+      }
+      return;
+    }
+    if (typeflag === 0x78) {
+      // pax 'x' (per-file) extended header. Accumulate its path/linkpath
+      // overrides WITHOUT clearing a pending GNU long name, so L/K/x headers
+      // stack onto the same member (as real tar does).
+      const p = parsePaxOverrides(data);
+      if (p.path !== undefined) this.#paxPath = p.path;
+      if (p.linkpath !== undefined) this.#paxLinkpath = p.linkpath;
+      return;
     }
     // A real member consumes every pending override (pax wins over GNU wins over
     // the header) and resets them, so nothing leaks onto a later member.
-    const name = paxPath ?? longName ?? entryName(archive, header);
-    const linkname = paxLinkpath ?? longLinkname ??
-      readString(archive, header + 157, 100);
-    longName =
-      longLinkname =
-      paxPath =
-      paxLinkpath =
+    const name = this.#paxPath ?? this.#longName ?? entryName(header);
+    const linkname = this.#paxLinkpath ?? this.#longLinkname ??
+      readString(header, 157, 100);
+    this.#longName =
+      this.#longLinkname =
+      this.#paxPath =
+      this.#paxLinkpath =
         undefined;
     if (typeflag === 0x32) {
       // '2' → a symbolic link: the target is the linkname; it carries no data.
@@ -458,18 +661,47 @@ export function untar(archive: Uint8Array): TarEntry[] {
         name: name.endsWith("/") ? name : `${name}/`,
         data: new Uint8Array(0),
       });
-    } else if (typeflag === 0x30 || typeflag === 0 || typeflag === 0x37) {
-      // Regular files ('0', legacy NUL, or '7' contiguous) carry data. The
-      // permission bits ride along so an extracted binary stays executable.
-      entries.push({
-        name,
-        data: archive.slice(dataStart, dataStart + dataLen),
-        mode: readOctal(archive, header + 100, 8) & 0o7777,
-      });
+    } else if (isFileType(typeflag)) {
+      // The permission bits ride along so an extracted binary stays executable.
+      entries.push({ name, data, mode: readOctal(header, 100, 8) & 0o7777 });
     }
     // Other typeflags (hardlink '1', device/fifo nodes) are not extractable.
   }
-  return entries;
+}
+
+/**
+ * Whether `header`'s stored checksum matches its bytes, summed with the
+ * checksum field read as eight spaces. Both the unsigned sum POSIX specifies
+ * and the signed one some old writers used are accepted, as GNU tar does.
+ */
+function checksumMatches(header: Uint8Array): boolean {
+  const stored = readOctal(header, 148, 8);
+  let unsigned = 0;
+  let signed = 0;
+  for (let i = 0; i < BLOCK; i++) {
+    const byte = i >= 148 && i < 156 ? 0x20 : header[i];
+    unsigned += byte;
+    signed += byte > 127 ? byte - 256 : byte;
+  }
+  return stored === unsigned || stored === signed;
+}
+
+/** Regular files: `'0'`, legacy NUL, or `'7'` contiguous — the ones carrying data. */
+function isFileType(typeflag: number): boolean {
+  return typeflag === 0x30 || typeflag === 0 || typeflag === 0x37;
+}
+
+/** Join `parts` into one fresh array. */
+function concat(parts: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(
+    parts.reduce((total, part) => total + part.length, 0),
+  );
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
 }
 
 /**
@@ -481,14 +713,14 @@ export async function createTarGzip(
   dest: PathLike,
   options: { cwd?: string } = {},
 ): Promise<void> {
-  const cwd = options.cwd ?? Deno.cwd();
+  const cwd = options.cwd ?? process.cwd();
   const entries: TarEntry[] = [];
   for (const file of files) {
     const name = String(file);
-    const data = await Deno.readFile(`${cwd}/${name}`);
+    const data = await readFile(`${cwd}/${name}`);
     entries.push({ name, data });
   }
-  await Deno.writeFile(String(dest), await gzip(tar(entries)));
+  await writeFile(String(dest), await gzip(tar(entries)));
 }
 
 /** Options common to {@link extractTarGzip}, {@link extractTarXz} and {@link extractZip}. */
@@ -513,7 +745,7 @@ export async function extractTarGzip(
   destDir: PathLike,
   options: ExtractOptions = {},
 ): Promise<void> {
-  const archive = untar(await gunzip(await Deno.readFile(String(src))));
+  const archive = untar(await gunzip(await readFile(String(src))));
   await writeEntries(archive, destDir, options);
 }
 
@@ -534,7 +766,7 @@ export async function extractTarXz(
   const path = String(src);
   // `-T0` decodes a multi-block archive on every core (xz 5.4+).
   const tarball = await decompressWith("xz", ["-dcT0", "--", path]) ??
-    await unxz(await Deno.readFile(path));
+    await unxz(await readFile(path));
   await writeEntries(untar(tarball), destDir, options);
 }
 
@@ -548,12 +780,12 @@ export async function decompressWith(
   args: string[],
 ): Promise<Uint8Array | null> {
   try {
-    const out = await new Deno.Command(cmd, {
+    const out = await runProcess(cmd, {
       args,
       stdin: "null",
       stdout: "piped",
       stderr: "null",
-    }).output();
+    });
     return out.success ? out.stdout : null;
   } catch {
     return null;
@@ -614,7 +846,7 @@ export async function findSymlinkAncestor(
   name: string,
   realDirs: Set<string>,
 ): Promise<string | null> {
-  const parts = name.replace(/\/+$/, "").split("/").slice(0, -1);
+  const parts = trimTrailingSlashes(name).split("/").slice(0, -1);
   let current = root;
   for (const part of parts) {
     current = `${current}/${part}`;
@@ -655,7 +887,7 @@ async function writeEntries(
   const strip = options.strip ?? 0;
   for (const entry of entries) assertSafeEntryName(entry.name);
   const root = String(destDir);
-  await Deno.mkdir(root, { recursive: true });
+  await mkdirRecursive(root);
   const realDirs = new Set<string>([root]);
   for (const entry of entries) {
     const name = stripComponents(entry.name, strip);
@@ -680,23 +912,23 @@ async function writeEntries(
       // slash for the filesystem ops, and replace a prior *non-directory* at the
       // path so a malformed duplicate is "last wins" (removing a populated
       // directory fails and is ignored, so its contents are kept).
-      const dirPath = path.replace(/\/+$/, "");
-      await Deno.remove(dirPath).catch(() => {});
-      await Deno.mkdir(dirPath, { recursive: true });
+      const dirPath = trimTrailingSlashes(path);
+      await remove(dirPath, false).catch(() => {});
+      await mkdirRecursive(dirPath);
       realDirs.add(dirPath);
       continue;
     }
     const slash = path.lastIndexOf("/");
     if (slash !== -1) {
-      await Deno.mkdir(path.slice(0, slash), { recursive: true });
+      await mkdirRecursive(path.slice(0, slash));
       realDirs.add(path.slice(0, slash));
     }
     // Remove any node already at the leaf before writing. This is not only
     // "last one wins" for a duplicate entry: it unlinks a symlink sitting at the
     // path — one this archive planted, or one left in a reused `destDir` — so
     // the write lands at the leaf itself and cannot follow the link outside
-    // `destDir`. `Deno.remove` on a symlink drops the link, not its target.
-    await Deno.remove(path).catch(() => {});
+    // `destDir`. Removing a symlink drops the link, not its target.
+    await remove(path, false).catch(() => {});
     // The path is about to become a file or symlink, so it is no longer a plain
     // directory the ancestor check may trust (an empty dir can be replaced here).
     realDirs.delete(path);
@@ -706,15 +938,15 @@ async function writeEntries(
       // (Node's bin/npm → npm-cli.js) are file symlinks.
       // caveat: assume "file"; a directory symlink in a tar unpacked on Windows
       // would get the wrong type — rare (runtimes ship .zip on Windows).
-      await Deno.symlink(entry.linkname, path, { type: "file" });
+      await symlink(entry.linkname, path, "file");
     } else {
       // The archive's permission bits, kept owner-readable and -writable and
       // never group- or world-writable; Windows ignores the mode.
-      await Deno.writeFile(path, entry.data, {
-        mode: entry.mode === undefined
-          ? undefined
-          : (entry.mode | 0o600) & 0o755,
-      });
+      await writeFile(
+        path,
+        entry.data,
+        entry.mode === undefined ? undefined : (entry.mode | 0o600) & 0o755,
+      );
     }
   }
 }
@@ -999,7 +1231,7 @@ export async function extractZip(
   options: ExtractOptions = {},
 ): Promise<void> {
   await writeEntries(
-    await unzip(await Deno.readFile(String(src))),
+    await unzip(await readFile(String(src))),
     destDir,
     options,
   );

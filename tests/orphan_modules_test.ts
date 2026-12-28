@@ -25,8 +25,10 @@
  * @module
  */
 
-import { assertEquals } from "../packages/core/tests/_assert.ts";
-import { withTemp } from "../packages/core/tests/_temp.ts";
+import { FileTasks } from "@zuke/core";
+import { test } from "./_testing.ts";
+import { assertEquals } from "./_assert.ts";
+import { withTemp } from "./_temp.ts";
 
 /** The fields of a package's `deno.json` this test reads. */
 interface PackageConfig {
@@ -53,9 +55,9 @@ const SKIP_DIRS: ReadonlySet<string> = new Set(["tests"]);
 /** A file's contents, or `undefined` when it does not exist. */
 async function readIfPresent(path: string): Promise<string | undefined> {
   try {
-    return await Deno.readTextFile(path);
+    return await FileTasks.readText(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return undefined;
+    if (FileTasks.isNotFound(error)) return undefined;
     throw error;
   }
 }
@@ -63,7 +65,7 @@ async function readIfPresent(path: string): Promise<string | undefined> {
 /** Every `.ts` file a package ships, recursively, skipping {@link SKIP_DIRS}. */
 async function tsFiles(dir: string): Promise<string[]> {
   const found: string[] = [];
-  for await (const entry of Deno.readDir(dir)) {
+  for (const entry of await FileTasks.readDirectory(dir)) {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory) {
       if (!SKIP_DIRS.has(entry.name)) found.push(...await tsFiles(path));
@@ -112,7 +114,7 @@ async function survey(
   const modules: string[] = [];
   const roots: Edge[] = [];
   const problems: string[] = [];
-  for await (const entry of Deno.readDir(packagesDir)) {
+  for (const entry of await FileTasks.readDirectory(packagesDir)) {
     if (!entry.isDirectory) continue;
     const dir = `${packagesDir}/${entry.name}`;
     const configPath = `${dir}/deno.json`;
@@ -174,7 +176,7 @@ async function problemsIn(packagesDir: string): Promise<string[]> {
   return problems.sort();
 }
 
-Deno.test("every shipped module is reachable from a package entrypoint", async () => {
+test("every shipped module is reachable from a package entrypoint", async () => {
   const problems = await problemsIn("packages");
   assertEquals(
     problems,
@@ -198,10 +200,8 @@ async function withFixture(
   await withTemp(async (root) => {
     for (const [path, contents] of Object.entries(files)) {
       const full = `${root}/${path}`;
-      await Deno.mkdir(full.slice(0, full.lastIndexOf("/")), {
-        recursive: true,
-      });
-      await Deno.writeTextFile(full, contents);
+      await FileTasks.createDirectory(full.slice(0, full.lastIndexOf("/")));
+      await FileTasks.writeText(full, contents);
     }
     await fn(root);
   }, { prefix: "zuke-orphan-" });
@@ -210,7 +210,7 @@ async function withFixture(
 /** The `deno.json` of a one-entrypoint fixture package. */
 const MOD_EXPORTS = `{"exports":{".":"./mod.ts"}}`;
 
-Deno.test("a module reached only through imports is not an orphan", async () => {
+test("a module reached only through imports is not an orphan", async () => {
   await withFixture({
     "fx/deno.json": MOD_EXPORTS,
     "fx/mod.ts": `export * from "./src/a.ts";`,
@@ -224,7 +224,7 @@ Deno.test("a module reached only through imports is not an orphan", async () => 
   });
 });
 
-Deno.test("a commented-out import does not make an orphan reachable", async () => {
+test("a commented-out import does not make an orphan reachable", async () => {
   // The regression this guard exists for: parking a module behind a TODO is
   // how orphans are created, so the note must not also hide the orphan.
   await withFixture({
@@ -239,7 +239,7 @@ Deno.test("a commented-out import does not make an orphan reachable", async () =
   });
 });
 
-Deno.test("a module reached only from a test is an orphan", async () => {
+test("a module reached only from a test is an orphan", async () => {
   await withFixture({
     "fx/deno.json": MOD_EXPORTS,
     "fx/mod.ts": `export const live = 1;`,
@@ -252,7 +252,7 @@ Deno.test("a module reached only from a test is an orphan", async () => {
   });
 });
 
-Deno.test("a specifier pointing at nothing names the file that pointed at it", async () => {
+test("a specifier pointing at nothing names the file that pointed at it", async () => {
   await withFixture({
     "fx/deno.json": `{"exports":{".":"./mod.ts","./gone":"./src/gone.ts"}}`,
     "fx/mod.ts": `import "./src/missing.ts";`,
@@ -264,7 +264,7 @@ Deno.test("a specifier pointing at nothing names the file that pointed at it", a
   });
 });
 
-Deno.test("a package with no deno.json or no exports is named, not skipped", async () => {
+test("a package with no deno.json or no exports is named, not skipped", async () => {
   await withFixture({
     "no-config/mod.ts": `export const x = 1;`,
     "no-exports/deno.json": `{"name":"@zuke/no-exports"}`,
@@ -276,7 +276,7 @@ Deno.test("a package with no deno.json or no exports is named, not skipped", asy
   });
 });
 
-Deno.test("a single-string exports field names one entrypoint", async () => {
+test("a single-string exports field names one entrypoint", async () => {
   await withFixture({
     "fx/deno.json": `{"exports":"./mod.ts"}`,
     "fx/mod.ts": `export const x = 1;`,
@@ -285,20 +285,22 @@ Deno.test("a single-string exports field names one entrypoint", async () => {
   });
 });
 
-Deno.test("a read failure that is not a missing file is not swallowed", async () => {
+test("a read failure that is not a missing file is not swallowed", async () => {
   // A directory named like a module: readTextFile fails with something other
   // than NotFound, which must surface rather than be reported as "missing".
   await withFixture(
     { "fx/deno.json": `{"exports":"./mod.ts"}` },
     async (root) => {
-      await Deno.mkdir(`${root}/fx/mod.ts`);
+      await FileTasks.createDirectory(`${root}/fx/mod.ts`, {
+        recursive: false,
+      });
       let raised: Error | undefined;
       try {
         await problemsIn(root);
       } catch (error) {
         raised = error instanceof Error ? error : new Error(String(error));
       }
-      assertEquals(raised instanceof Deno.errors.NotFound, false);
+      assertEquals(FileTasks.isNotFound(raised), false);
       assertEquals(raised !== undefined, true);
     },
   );

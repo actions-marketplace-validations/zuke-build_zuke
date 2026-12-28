@@ -16,6 +16,8 @@
  * @module
  */
 
+import { mainModule, runtimeFacts } from "../runtime.ts";
+import process from "node:process";
 import type { Build } from "../build.ts";
 import { defaultReadEnv } from "../internal.ts";
 import { describeCli } from "../describe.ts";
@@ -62,7 +64,7 @@ function resolveRegisterRegistry(
     readEnv,
     host: defaultStateHost,
     defaultDir: absolutePath(
-      findConfigDir(Deno.cwd(), pathExists) ?? Deno.cwd(),
+      findConfigDir(process.cwd(), pathExists) ?? process.cwd(),
     )(".zuke", "builds").path,
     enableDefault: true,
   });
@@ -99,8 +101,9 @@ function deriveLocation(
   const repo = readEnv("GITHUB_REPOSITORY");
   const location: BuildLocation = {
     kind: "module",
-    module: redactModuleUrl(Deno.mainModule),
-    cwd: Deno.cwd(),
+    module: redactModuleUrl(mainModule()),
+    cwd: process.cwd(),
+    runtime: runtimeFacts().name,
   };
   if (repo !== undefined && repo !== "") location.repo = repo;
   return location;

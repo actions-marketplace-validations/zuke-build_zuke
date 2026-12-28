@@ -4,7 +4,7 @@
 /**
  * Zuke's own GitHub workflows, declared as targets to run.
  *
- * These live here rather than in `zuke.ts` so the build file stays a list of
+ * These live here rather than in `build.ts` so the build file stays a list of
  * targets. Each workflow names the targets it invokes and the jobs are derived
  * from the build graph — ids and names from the targets, `needs:` edges from
  * their `dependsOn`, `./zuke <target>` as the command, and a hardened runner and
@@ -20,11 +20,14 @@
  * @module
  */
 
-import { cicd, type CiFile, type TargetBuilder } from "@zuke/core";
+import { cicd, type CiFile, type CiStep, type TargetBuilder } from "@zuke/core";
 import { ChocolateyTasks } from "@zuke/chocolatey";
 import { HomebrewTasks } from "@zuke/homebrew";
 import { actionPin } from "./action_pins.ts";
+import { NPM_ENVIRONMENT } from "./npm_publish.ts";
 import { ACTION_PIN } from "./action_release.ts";
+import { NODE_PIN } from "../packages/cli/src/node_pin.ts";
+import { DENO_PIN, denoReleaseTag } from "../packages/cli/src/deno_pin.ts";
 
 /**
  * Share the build's cacheable outputs (the provisioned toolchain) through the
@@ -51,14 +54,18 @@ export interface WorkflowTargets {
   ci: TargetBuilder;
   /** The declared-core-floor check, which needs the network. */
   coreFloorCheck: TargetBuilder;
-  /** The test suite, run through each platform's launcher. */
-  test: TargetBuilder;
+  /** The Deno lane: the suite, and on Linux its coverage gate, through each launcher. */
+  coverage: TargetBuilder;
   /** release-please: maintains the release PR and cuts releases. */
   release: TargetBuilder;
   /** Cuts the composite action release and proposes its pin. */
   actionRelease: TargetBuilder;
   /** Publishes new package versions to JSR over OIDC. */
   publishJsr: TargetBuilder;
+  /** Publishes new package versions to npm as `@zuke-build/*`. */
+  publishNpm: TargetBuilder;
+  /** Verifies every published npm package against a rebuild of the commit. */
+  npmVerify: TargetBuilder;
   /** Opens and merges the website documentation sync PR. */
   syncWebsite: TargetBuilder;
   /** Decides what the CLI's binary release owes, and compiles if anything. */
@@ -73,6 +80,8 @@ export interface WorkflowTargets {
   cliFormulaVerify: TargetBuilder;
   /** Publishes the CLI's formula to the Homebrew tap. */
   cliTap: TargetBuilder;
+  /** Starts the Python SDK's engine sync once a CLI release is published. */
+  pythonSync: TargetBuilder;
   /** Verifies the CLI's Chocolatey package with the real choco. */
   cliChocolateyVerify: TargetBuilder;
   /** Pushes the CLI's Chocolatey package to the community repository. */
@@ -99,15 +108,19 @@ export interface WorkflowTargets {
  * shape of a compromised build-time dependency.
  *
  * Each entry is traceable to something the build does — the Deno bootstrap,
- * module resolution (JSR, plus npm for the cspell tooling), the OpenAI API for
- * the lint fixer, GitHub for the fixer's comment and push, and Codecov's CDN,
- * API, and upload bucket.
+ * module resolution (JSR, plus npm for the cspell tooling, and JSR's npm
+ * registry for the `@jsr`-scoped development dependencies that installing
+ * `package.json` brings, such as `@std/yaml`), the OpenAI API for
+ * the lint fixer, GitHub for the fixer's comment and push, Codecov's CDN,
+ * API, and upload bucket, Sigstore's TUF repository for the npm attestation
+ * check, and dprint's plugin host for the formatter.
  */
 const GATE_ENDPOINTS = [
   "deno.land:443",
   "dl.deno.land:443",
   "jsr.io:443",
   "registry.npmjs.org:443",
+  "npm.jsr.io:443",
   "api.openai.com:443",
   "api.github.com:443",
   "github.com:443",
@@ -118,7 +131,26 @@ const GATE_ENDPOINTS = [
   "api.codecov.io:443",
   "ingest.codecov.io:443",
   "storage.googleapis.com:443",
+  // Sigstore's trusted root, over TUF: `npmSigstoreCheck` verifies a recorded
+  // attestation with sigstore-js, which contacts only this host.
+  "tuf-repo-cdn.sigstore.dev:443", // dprint's formatting plugins, which `format` and the generators fetch on
+  // first use and then cache, each pinned by its checksum in dprint.json.
+  "plugins.dprint.dev:443",
+  // setup-node's download of the pinned Node, when the runner image lacks it.
+  "nodejs.org:443",
 ];
+
+/**
+ * The gate's steps on Node: install the npm workspace, which is where the
+ * build's own `@zuke/*` imports resolve from, then run `ci` with Node and
+ * `env`. Custom steps take no invocation `env`, so it rides on the step.
+ */
+function gateOnNode(env: Record<string, string>): CiStep[] {
+  return [
+    { name: "Install the npm workspace", run: "npm ci --ignore-scripts" },
+    { name: "Run ci on Node", run: "node build.ts ci", env },
+  ];
+}
 
 /**
  * What a job that only bootstraps Deno, resolves modules and talks to GitHub
@@ -135,6 +167,15 @@ export const BOOTSTRAP_ENDPOINTS = [
   "objects.githubusercontent.com:443",
   "release-assets.githubusercontent.com:443",
 ];
+
+/** The CLI archives' build-provenance attestation, attempted and retried alike. */
+const ATTEST_ARCHIVES = {
+  uses: actionPin("actions/attest-build-provenance"),
+  with: {
+    "subject-path": "dist/cli/release/*.tar.gz\ndist/cli/release/*.zip\n" +
+      "dist/cli/release/SHA256SUMS",
+  },
+};
 
 /**
  * What a job that pushes a branch and opens a pull request needs. Checked
@@ -159,7 +200,8 @@ const REPO_WRITE_ENDPOINTS = [
 ];
 
 /**
- * The website sync's hosts: {@link REPO_WRITE_ENDPOINTS} plus the npm registry.
+ * The website sync's hosts: {@link REPO_WRITE_ENDPOINTS} plus the npm registry,
+ * and JSR's npm registry, which serves the `@jsr` scope of `package.json`.
  *
  * Separate because the npm registry is not in the action release's module
  * graph — the only `npm:` specifiers in this build are runtime strings in the
@@ -170,6 +212,7 @@ const REPO_WRITE_ENDPOINTS = [
 const WEBSITE_SYNC_ENDPOINTS = [
   ...REPO_WRITE_ENDPOINTS,
   "registry.npmjs.org:443",
+  "npm.jsr.io:443",
 ];
 
 /** The artifact the compiled CLI binaries travel in, unsigned. */
@@ -225,6 +268,13 @@ export function githubWorkflows(
         {
           target: targets.ci,
           name: "Build & verify with Zuke",
+          // The gate runs on Node (#993): the job installs the pinned Node and no
+          // Deno, so a step that quietly needs Deno fails here. Its Deno steps
+          // fetch the pinned Deno themselves (build/deno_tool.ts).
+          bootstrap: {
+            actionsCache: ACTIONS_CACHE,
+            nodeVersion: NODE_PIN.version,
+          },
           // The lint fixer pushes its fix to the PR branch and comments, so this
           // job needs both scopes. On a fork PR the key is absent, the token is
           // read-only whatever is asked for, and the fixer skips.
@@ -248,7 +298,7 @@ export function githubWorkflows(
             // reported itself skipped on every run — honestly, and invisibly.
             fetchDepth: 0,
           },
-          env: {
+          steps: gateOnNode({
             OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}",
             GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}",
             CODECOV_TOKEN: "${{ secrets.CODECOV_TOKEN }}",
@@ -266,7 +316,7 @@ export function githubWorkflows(
             // Empty on a pull request, which leaves the default resolution.
             ZUKE_PLUGIN_BASE_REF:
               "${{ github.event_name == 'push' && 'HEAD^' || '' }}",
-          },
+          }),
         },
         {
           target: targets.coreFloorCheck,
@@ -280,9 +330,31 @@ export function githubWorkflows(
           harden: { egress: "block", allowedEndpoints: BOOTSTRAP_ENDPOINTS },
         },
         {
-          target: targets.test,
-          name: "Tests (${{ matrix.os }})",
+          // The same gate on the other two operating systems. No secrets and a
+          // read-only token, so the lint fixer and the Codecov upload skip, as
+          // they do on a fork PR; the Linux job above is the one that holds them.
+          target: targets.ci,
+          id: "gate",
+          name: "Gate on Node (${{ matrix.os }})",
           matrix: { os: ["macos-latest", "windows-latest"] },
+          failFast: false,
+          bootstrap: { nodeVersion: NODE_PIN.version },
+          checkout: { fetchDepth: 0 },
+          steps: gateOnNode({
+            PR_BODY:
+              "${{ github.event_name == 'pull_request' && github.event.pull_request.body || '' }}",
+          }),
+        },
+        {
+          // The Deno lane (#993): `deno check` and the whole suite on Deno, on
+          // all three operating systems, through the launchers users run. Linux
+          // adds Deno's coverage gate, whose per-file floor holds build/: the
+          // suite skips some files' tests on macOS and Windows, so a floor there
+          // would measure the platform, not the tests.
+          target: targets.coverage,
+          id: "test",
+          name: "Tests (${{ matrix.os }})",
+          matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] },
           // Let both platforms report: cancelling the sibling hides whether a
           // failure is platform-specific, which is what this job exists to answer.
           failFast: false,
@@ -294,10 +366,16 @@ export function githubWorkflows(
           // derived command.
           steps: [
             {
+              name: "Run tests and the coverage gate with the bash launcher",
+              if: "runner.os == 'Linux'",
+              run: "./zuke coverage",
+              env: { DENO_VERSION: denoReleaseTag(DENO_PIN) },
+            },
+            {
               name: "Run tests with the bash launcher",
-              if: "runner.os != 'Windows'",
+              if: "runner.os == 'macOS'",
               run: "./zuke test",
-              env: { DENO_VERSION: "v2.8.3" },
+              env: { DENO_VERSION: denoReleaseTag(DENO_PIN) },
             },
             {
               name: "Run tests with the PowerShell launcher",
@@ -415,6 +493,93 @@ export function githubWorkflows(
           timeoutMinutes: 90,
         },
         {
+          target: targets.publishNpm,
+          name: "Publish to npm",
+          after: [targets.release],
+          // The npm trusted publisher is bound to this environment, and a new
+          // package's one-off `NPM_TOKEN` lives in it, so a job outside it (a
+          // branch's, say) can neither publish by OIDC nor read the token.
+          // Its deployment branches are limited to master (RELEASING.md).
+          environment: NPM_ENVIRONMENT,
+          // Inert until a maintainer sets the NPM_PUBLISH repository variable
+          // (RELEASING.md): the packages must exist on npm, and trust this
+          // workflow, before a publish from here can work.
+          if: "${{ vars.NPM_PUBLISH == 'true' }}",
+          // As publishJsr: the OIDC identity npm trusts, no GITHUB_TOKEN.
+          permissions: { contents: "read", "id-token": "write" },
+          // Compiling every package takes minutes; each publish is one upload.
+          timeoutMinutes: 60,
+          // Full history and tags: a version is published only when its
+          // package is unchanged since its release tag (`publishNpm`).
+          checkout: { fetchDepth: 0 },
+          // Egress is audited, not blocked, because the full list is not
+          // established: besides the registry, the sigstore hosts and the
+          // Deno bootstrap, the OIDC token request goes to a per-run
+          // `*.actions.githubusercontent.com` host, and setup-node's Node
+          // download host depends on the runner image. A wrong block would
+          // fail a release. Block it once a real run's audit log gives the set.
+          // `npm publish` needs Node 24's npm for trusted publishing.
+          steps: [
+            {
+              name: "Set up Node",
+              uses: actionPin("actions/setup-node"),
+              with: {
+                "node-version": "24",
+                "registry-url": "https://registry.npmjs.org",
+              },
+            },
+            {
+              name: "Publish to npm",
+              run: "./zuke publishNpm",
+              // Empty except while a new package's first release needs a
+              // token (RELEASING.md); with a trusted publisher and `id-token`,
+              // npm authenticates by OIDC.
+              env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" },
+            },
+          ],
+        },
+        {
+          target: targets.npmVerify,
+          name: "Verify npm packages (${{ matrix.os }})",
+          after: [targets.publishNpm],
+          // The same switch as the publish. A skipped publish skips this too.
+          if: "${{ vars.NPM_PUBLISH == 'true' }}",
+          // Public on purpose: anyone can read this job's log and rerun the
+          // same check locally. It reads the registry and the checkout only,
+          // so it holds no secret, no environment and no token but read.
+          permissions: { contents: "read" },
+          matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] },
+          // A platform that differs is the finding, so let every one report.
+          failFast: false,
+          // As the Tests matrix: macOS and Windows runners, which the Linux
+          // hardening agent does not cover.
+          harden: false,
+          // Full history: each version is rebuilt from the commit its signed
+          // provenance names, in a worktree, which must be in the clone.
+          checkout: { fetchDepth: 0 },
+          // One compile of every package per distinct provenance commit, and
+          // up to ten minutes waiting for the registry to show the publish.
+          timeoutMinutes: 60,
+          steps: [
+            {
+              name: "Set up Node",
+              uses: actionPin("actions/setup-node"),
+              with: { "node-version": "24" },
+            },
+            {
+              name: "Verify npm packages",
+              if: "runner.os != 'Windows'",
+              run: "./zuke npmVerify",
+            },
+            {
+              name: "Verify npm packages (PowerShell)",
+              if: "runner.os == 'Windows'",
+              shell: "pwsh",
+              run: "./zuke.ps1 npmVerify",
+            },
+          ],
+        },
+        {
           target: targets.syncWebsite,
           name: "Sync website docs + API reference",
           after: [targets.publishJsr],
@@ -445,6 +610,9 @@ export function githubWorkflows(
           name: "CLI binaries: plan and compile",
           // The binaries are compiled from the version JSR just published.
           after: [targets.publishJsr],
+          // Each binary is a Node single executable, which only a Node with
+          // `--build-sea` builds: the pinned one the launchers run.
+          bootstrap: { nodeVersion: NODE_PIN.version },
           permissions: { contents: "read" },
           timeoutMinutes: 30,
           outputs: {
@@ -535,23 +703,33 @@ export function githubWorkflows(
               with: { name: CLI_SIGNED_ARTIFACT, path: "dist/cli/bin" },
             },
             { name: "Package the archives", run: "./zuke cliPackage" },
+            // Sigstore's transparency log can briefly 404 an entry it has
+            // just written (release run 791), so a failed attempt waits and
+            // attests once more; a second failure fails the job.
             {
               id: "attest",
               name: "Attest the archives' build provenance",
-              uses: actionPin("actions/attest-build-provenance"),
-              with: {
-                "subject-path":
-                  "dist/cli/release/*.tar.gz\ndist/cli/release/*.zip\n" +
-                  "dist/cli/release/SHA256SUMS",
-              },
+              continueOnError: true,
+              ...ATTEST_ARCHIVES,
+            },
+            {
+              name: "Wait before attesting again",
+              if: "steps.attest.outcome == 'failure'",
+              run: "sleep 30",
+            },
+            {
+              id: "attest_retry",
+              name: "Attest the archives' build provenance (retry)",
+              if: "steps.attest.outcome == 'failure'",
+              ...ATTEST_ARCHIVES,
             },
             {
               name: "Upload to the release",
               run: "./zuke cliUpload",
               env: {
                 GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}",
-                CLI_ATTESTATION_BUNDLE:
-                  "${{ steps.attest.outputs.bundle-path }}",
+                CLI_ATTESTATION_BUNDLE: "${{ steps.attest.outputs.bundle-path" +
+                  " || steps.attest_retry.outputs.bundle-path }}",
               },
             },
           ],
@@ -575,6 +753,24 @@ export function githubWorkflows(
           // repository at all.
           permissions: { contents: "read" },
           timeoutMinutes: 15,
+          harden: { egress: "block", allowedEndpoints: REPO_WRITE_ENDPOINTS },
+          env: {
+            ZUKE_BUILD_APP_ID: "${{ secrets.ZUKE_BUILD_APP_ID }}",
+            ZUKE_BUILD_APP_KEY: "${{ secrets.ZUKE_BUILD_APP_KEY }}",
+          },
+        },
+        {
+          target: targets.pythonSync,
+          name: "Start the Python SDK's engine sync",
+          after: [targets.cliBinaries, targets.cliUpload],
+          // Only once this run published a CLI release: that release's tag
+          // is what the SDK's sync follows, and it exists from the upload on.
+          if: `\${{ !cancelled() && ${CLI_PLAN}.build == 'true' && ` +
+            "needs.cliUpload.result == 'success' }}",
+          // The dispatch is made with an app token minted inside the target,
+          // scoped to the SDK's actions; GITHUB_TOKEN cannot reach it.
+          permissions: { contents: "read" },
+          timeoutMinutes: 10,
           harden: { egress: "block", allowedEndpoints: REPO_WRITE_ENDPOINTS },
           env: {
             ZUKE_BUILD_APP_ID: "${{ secrets.ZUKE_BUILD_APP_ID }}",
@@ -773,7 +969,18 @@ export function githubWorkflows(
         target: targets.integration,
         id: "e2e",
         name: "E2E (${{ matrix.os }})",
-        matrix: { os: ["ubuntu-latest", "macos-latest", "windows-latest"] },
+        // Every release target the zuke binary ships for: the latest images
+        // are x64 Linux, arm64 macOS and x64 Windows, and the two labelled
+        // images add arm64 Linux and x64 macOS.
+        matrix: {
+          os: [
+            "ubuntu-latest",
+            "ubuntu-24.04-arm",
+            "macos-latest",
+            "macos-15-intel",
+            "windows-latest",
+          ],
+        },
         // Deno rather than the ./zuke launcher: a generated step has no per-OS
         // shell to switch on, and `deno` is identical everywhere. Pinned to the
         // version the launchers bootstrap, so this runs the exact Deno the repo
@@ -781,12 +988,17 @@ export function githubWorkflows(
         // prelude action, which installs it — so this job's opening is one step
         // like every other, and `setup-deno`'s pin lives in `action.yml` with
         // the rest rather than being named here.
-        bootstrap: { denoVersion: "v2.8.3" },
+        // The pinned Node too: the single executable e2e test needs a Node with
+        // `--build-sea`, which no runner image ships yet.
+        bootstrap: {
+          denoVersion: denoReleaseTag(DENO_PIN),
+          nodeVersion: NODE_PIN.version,
+        },
         // Runs `deno` directly for the same reason. `--frozen` fails the run if
         // the e2e suite's resolution would diverge from the committed lock.
         steps: [{
           name: "Run the subprocess e2e suite",
-          run: "deno run -A --frozen zuke.ts integration",
+          run: "deno run -A --frozen build.ts integration",
         }],
       }],
     }),

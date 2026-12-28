@@ -1,12 +1,14 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
+import { FileTasks, RuntimeTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
   assertThrows,
-} from "./_assert.ts";
+} from "../../../tests/_assert.ts";
 import {
   archiveOutputs,
   envCacheStore,
@@ -21,8 +23,9 @@ import {
 import { HttpError } from "../src/http.ts";
 import { GitHubActionsCacheStore } from "../src/github_actions_cache.ts";
 import { S3CacheStore } from "../src/s3_cache.ts";
-import { gzip, tar } from "../src/compression.ts";
-import { withTemp } from "./_temp.ts";
+import { byteStream, gzip, tar } from "../src/compression.ts";
+import { withTemp } from "../../../tests/_temp.ts";
+import { sealHeader } from "../../../tests/_tar.ts";
 import { defaultCacheHost } from "../src/cache.ts";
 import { messageOf } from "../src/internal.ts";
 
@@ -82,7 +85,41 @@ class MemFs implements OutputHost {
   }
 }
 
-Deno.test("archiveOutputs/restoreOutputs round-trip files and directories", async () => {
+/** A {@link MemFs} that can also read and create symlinks, by raw target. */
+class LinkFs extends MemFs {
+  /** Each link's raw target, keyed by its path. */
+  readonly links = new Map<string, string>();
+  /** The `type` each created link was given. */
+  readonly linkTypes = new Map<string, "file" | "dir">();
+  /** Canonical paths that differ from `/w/<path>`, as a followed link's do. */
+  readonly realPaths = new Map<string, string>();
+
+  realPath(path: string): Promise<string> {
+    return Promise.resolve(this.realPaths.get(path) ?? `/w/${path}`);
+  }
+
+  readLink(path: string): Promise<string> {
+    return Promise.resolve(this.links.get(path) ?? "");
+  }
+  symlink(target: string, path: string, type: "file" | "dir"): Promise<void> {
+    this.links.set(path, target);
+    this.symlinks.add(path);
+    this.linkTypes.set(path, type);
+    return Promise.resolve();
+  }
+}
+
+/** A gzipped tar holding `entries`, each link given as `name -> target`. */
+async function archive(...entries: string[]): Promise<Uint8Array> {
+  return await gzip(tar(entries.map((entry) => {
+    const [name, linkname] = entry.split(" -> ");
+    return linkname === undefined
+      ? { name, data: enc("x") }
+      : { name, data: new Uint8Array(0), linkname };
+  })));
+}
+
+test("archiveOutputs/restoreOutputs round-trip files and directories", async () => {
   const src = new MemFs();
   src.files.set("dist/app.js", enc("built"));
   src.dirs.set("dist", ["app.js", "assets"]);
@@ -101,7 +138,7 @@ Deno.test("archiveOutputs/restoreOutputs round-trip files and directories", asyn
   assertEquals(dec(out.files.get("README.md") ?? enc("")), "readme");
 });
 
-Deno.test("archiveOutputs/restoreOutputs carry a file's permission bits", async () => {
+test("archiveOutputs/restoreOutputs carry a file's permission bits", async () => {
   const src = new MemFs();
   src.files.set("tools/bin", enc("ELF"));
   src.modes.set("tools/bin", 0o100755); // a stat mode, file type included
@@ -113,7 +150,7 @@ Deno.test("archiveOutputs/restoreOutputs carry a file's permission bits", async 
   assertEquals(out.modes.get("tools/readme"), 0o644); // the archive default
 });
 
-Deno.test("restoreOutputs refuses archive entries that escape the workspace", async () => {
+test("restoreOutputs refuses archive entries that escape the workspace", async () => {
   const out = new MemFs();
   // A ".." entry would land outside the current directory.
   const escaping = await gzip(tar([{ name: "../evil.sh", data: enc("x") }]));
@@ -129,7 +166,7 @@ Deno.test("restoreOutputs refuses archive entries that escape the workspace", as
   assertEquals(out.files.size, 0);
 });
 
-Deno.test("archiveOutputs skips a declared output that is missing", async () => {
+test("archiveOutputs skips a declared output that is missing", async () => {
   const src = new MemFs();
   src.files.set("dist/app.js", enc("built"));
   src.dirs.set("dist", ["app.js"]);
@@ -139,15 +176,18 @@ Deno.test("archiveOutputs skips a declared output that is missing", async () => 
   assertEquals(written, ["dist/app.js"]);
 });
 
-Deno.test("remoteCacheKey sanitises the name and carries the fingerprint", () => {
+test("remoteCacheKey sanitises the name and carries the fingerprint", () => {
   assertEquals(
     remoteCacheKey("release.publish", "abc123"),
-    "release.publish-abc123",
+    "v2-release.publish-abc123",
   );
-  assertEquals(remoteCacheKey("weird name/slash", "ff"), "weird_name_slash-ff");
+  assertEquals(
+    remoteCacheKey("weird name/slash", "ff"),
+    "v2-weird_name_slash-ff",
+  );
 });
 
-Deno.test("FileSystemCacheStore stores and retrieves artifacts", async () => {
+test("FileSystemCacheStore stores and retrieves artifacts", async () => {
   await withTemp(async (dir) => {
     const store = new FileSystemCacheStore(`${dir}/cache`);
     assertEquals(await store.get("missing"), null);
@@ -170,7 +210,7 @@ function fakeFetch(
   return { fetch: fetchFn, calls };
 }
 
-Deno.test("HttpCacheStore GET returns bytes, and null on 404", async () => {
+test("HttpCacheStore GET returns bytes, and null on 404", async () => {
   const hit = fakeFetch(() =>
     new Response(new Uint8Array([1, 2, 3]), { status: 200 })
   );
@@ -195,14 +235,14 @@ Deno.test("HttpCacheStore GET returns bytes, and null on 404", async () => {
   assertEquals(await missStore.get("nope"), null);
 });
 
-Deno.test("HttpCacheStore GET throws on a non-404 error status", async () => {
+test("HttpCacheStore GET throws on a non-404 error status", async () => {
   const { fetch } = fakeFetch(() => new Response("boom", { status: 500 }));
   const store = new HttpCacheStore({ url: "https://cache.test", fetch });
   const err = await assertRejects(() => store.get("k"));
   assertEquals(err instanceof HttpError, true);
 });
 
-Deno.test("HttpCacheStore PUT sends the artifact and throws on failure", async () => {
+test("HttpCacheStore PUT sends the artifact and throws on failure", async () => {
   const ok = fakeFetch(() => new Response(null, { status: 201 }));
   const store = new HttpCacheStore({
     url: "https://cache.test",
@@ -222,7 +262,7 @@ Deno.test("HttpCacheStore PUT sends the artifact and throws on failure", async (
   assertEquals(err instanceof HttpError, true);
 });
 
-Deno.test("HttpCacheStore sends extra headers and keeps a base URL's query", async () => {
+test("HttpCacheStore sends extra headers and keeps a base URL's query", async () => {
   const { fetch, calls } = fakeFetch(() => new Response(null, { status: 201 }));
   // An Azure Blob container's SAS URL: the key goes before the query.
   const store = new HttpCacheStore({
@@ -268,7 +308,7 @@ Deno.test("HttpCacheStore sends extra headers and keeps a base URL's query", asy
   assertEquals(put.get("x-ms-blob-type"), "BlockBlob");
 });
 
-Deno.test("envCacheStore selects an S3 store from the AWS variables", () => {
+test("envCacheStore selects an S3 store from the AWS variables", () => {
   const env =
     (vars: Record<string, string>) => (name: string): string | undefined =>
       Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : undefined;
@@ -315,7 +355,7 @@ Deno.test("envCacheStore selects an S3 store from the AWS variables", () => {
   );
 });
 
-Deno.test("envCacheStore selects HTTP, then filesystem, then nothing", () => {
+test("envCacheStore selects HTTP, then filesystem, then nothing", () => {
   const env =
     (vars: Record<string, string>) => (name: string): string | undefined =>
       Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : undefined;
@@ -351,7 +391,7 @@ Deno.test("envCacheStore selects HTTP, then filesystem, then nothing", () => {
   assertEquals(envCacheStore(env({ ZUKE_REMOTE_CACHE_URL: "" })), undefined);
 });
 
-Deno.test("envCacheStore picks the Actions cache from the job's own credentials", () => {
+test("envCacheStore picks the Actions cache from the job's own credentials", () => {
   const env =
     (vars: Record<string, string>) => (name: string): string | undefined =>
       Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : undefined;
@@ -384,7 +424,7 @@ Deno.test("envCacheStore picks the Actions cache from the job's own credentials"
   );
 });
 
-Deno.test("archiveOutputs ignores an entry whose file reads back as null", async () => {
+test("archiveOutputs ignores an entry whose file reads back as null", async () => {
   // A host that claims a file exists (stat) but yields no bytes (readFile null).
   const host: OutputHost = {
     stat: () => Promise.resolve({ isDirectory: false }),
@@ -398,17 +438,17 @@ Deno.test("archiveOutputs ignores an entry whose file reads back as null", async
   assertEquals(await restoreOutputs(artifact, out), []); // nothing archived
 });
 
-Deno.test("FileSystemCacheStore.get propagates a non-NotFound read error", async () => {
+test("FileSystemCacheStore.get propagates a non-NotFound read error", async () => {
   await withTemp(async (dir) => {
     const store = new FileSystemCacheStore(dir);
     // Make the artifact path a directory so reading it fails (not NotFound).
-    await Deno.mkdir(`${dir}/busy.tar.gz`);
+    await FileTasks.createDirectory(`${dir}/busy.tar.gz`, { recursive: false });
     const err = await assertRejects(() => store.get("busy"));
     assertEquals(err instanceof Error, true); // a non-NotFound error propagates
   });
 });
 
-Deno.test("resolveRemoteStore honours option, then declared, then env", () => {
+test("resolveRemoteStore honours option, then declared, then env", () => {
   const explicit: RemoteCacheStore = {
     get: () => Promise.resolve(null),
     put: () => Promise.resolve(),
@@ -434,7 +474,7 @@ Deno.test("resolveRemoteStore honours option, then declared, then env", () => {
   );
 });
 
-Deno.test("restoreOutputs confines entries to the target's declared outputs", async () => {
+test("restoreOutputs confines entries to the target's declared outputs", async () => {
   const out = new MemFs();
   // A poisoned archive stored under a legitimate key: the name is relative and
   // has no `..`, so the older checks pass — but `deno.json` is not what this
@@ -457,7 +497,7 @@ Deno.test("restoreOutputs confines entries to the target's declared outputs", as
   assertEquals(written, ["dist/app.js", "deno.json"]);
 });
 
-Deno.test("restoreOutputs matches a declared output by path segment, not prefix", async () => {
+test("restoreOutputs matches a declared output by path segment, not prefix", async () => {
   const out = new MemFs();
   const sibling = await gzip(tar([{ name: "dist-evil/x.js", data: enc("x") }]));
   const err = await assertRejects(() => restoreOutputs(sibling, out, ["dist"]));
@@ -471,7 +511,7 @@ Deno.test("restoreOutputs matches a declared output by path segment, not prefix"
   );
 });
 
-Deno.test("restoreOutputs refuses protected paths whatever the outputs declare", async () => {
+test("restoreOutputs refuses protected paths whatever the outputs declare", async () => {
   const out = new MemFs();
   // A restored git hook runs on the developer's next ordinary git command, so
   // `.git` is refused even by a target that declares the workspace root.
@@ -490,8 +530,7 @@ Deno.test("restoreOutputs refuses protected paths whatever the outputs declare",
   }
   assertEquals(out.files.size, 0);
   // The toolchain's install root is the one `.zuke` subtree a restore may
-  // write: a provisioned binary is what a remote cache is for, and the
-  // toolchain re-verifies it against its recorded checksum before reusing it.
+  // write: a provisioned binary is what a remote cache is for.
   const tool = await gzip(
     tar([{ name: ".zuke/tools/zizmor", data: enc("ELF") }]),
   );
@@ -507,7 +546,7 @@ Deno.test("restoreOutputs refuses protected paths whatever the outputs declare",
   }
 });
 
-Deno.test("a .git inside .zuke/tools round-trips, and only there", async () => {
+test("a .git inside .zuke/tools round-trips, and only there", async () => {
   // An SDK such as Flutter's is a git checkout that runs git on itself.
   const src = new MemFs();
   src.dirs.set(".zuke/tools", ["flutter"]);
@@ -539,7 +578,7 @@ Deno.test("a .git inside .zuke/tools round-trips, and only there", async () => {
   }
 });
 
-Deno.test("envCacheStore passes ZUKE_REMOTE_CACHE_MAX_INFLATED_BYTES to the store", () => {
+test("envCacheStore passes ZUKE_REMOTE_CACHE_MAX_INFLATED_BYTES to the store", () => {
   const env =
     (vars: Record<string, string>) => (name: string): string | undefined =>
       Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : undefined;
@@ -579,7 +618,7 @@ Deno.test("envCacheStore passes ZUKE_REMOTE_CACHE_MAX_INFLATED_BYTES to the stor
   }
 });
 
-Deno.test("restoreOutputs refuses a bound that is not a positive whole number", async () => {
+test("restoreOutputs refuses a bound that is not a positive whole number", async () => {
   const artifact = await gzip(tar([{ name: "dist/a", data: enc("x") }]));
   for (const bound of [NaN, 0, -1, 1.5]) {
     const err = await assertRejects(() =>
@@ -589,7 +628,7 @@ Deno.test("restoreOutputs refuses a bound that is not a positive whole number", 
   }
 });
 
-Deno.test("restoreOutputs refuses a .git spelled with a trailing dot or space", async () => {
+test("restoreOutputs refuses a .git spelled with a trailing dot or space", async () => {
   // Windows drops both, so either would land in the workspace's real `.git`.
   for (const name of [".git./hooks/pre-commit", ".git /config", ".zuke. /x"]) {
     const artifact = await gzip(tar([{ name, data: enc("x") }]));
@@ -600,24 +639,15 @@ Deno.test("restoreOutputs refuses a .git spelled with a trailing dot or space", 
   }
 });
 
-Deno.test("restoreOutputs refuses entry kinds archiveOutputs never produces", async () => {
+test("restoreOutputs refuses entry kinds archiveOutputs never produces", async () => {
   const out = new MemFs();
-  // A symlink is how a *later* entry writes through a name the checks approved.
-  const link = await gzip(
-    tar([{ name: "dist/link", data: new Uint8Array(0), linkname: "target" }]),
-  );
-  const linkErr = await assertRejects(() =>
-    restoreOutputs(link, out, ["dist"])
-  );
-  assertStringIncludes(linkErr.message, "symlink");
-
   const dir = await gzip(tar([{ name: "dist/sub/", data: new Uint8Array(0) }]));
   const dirErr = await assertRejects(() => restoreOutputs(dir, out, ["dist"]));
   assertStringIncludes(dirErr.message, "directory entry");
   assertEquals(out.files.size, 0);
 });
 
-Deno.test("restoreOutputs without declared outputs keeps the older confinement", async () => {
+test("restoreOutputs without declared outputs keeps the older confinement", async () => {
   const out = new MemFs();
   const artifact = await gzip(tar([{ name: "anywhere/x.js", data: enc("x") }]));
   assertEquals(await restoreOutputs(artifact, out), ["anywhere/x.js"]);
@@ -627,7 +657,7 @@ Deno.test("restoreOutputs without declared outputs keeps the older confinement",
   assertStringIncludes(err.message, "protected path");
 });
 
-Deno.test("archiveOutputs never archives what restore would refuse", async () => {
+test("archiveOutputs never archives what restore would refuse", async () => {
   const src = new MemFs();
   src.dirs.set("dist", ["app.js", ".git"]);
   src.files.set("dist/app.js", enc("built"));
@@ -645,7 +675,7 @@ Deno.test("archiveOutputs never archives what restore would refuse", async () =>
   );
 });
 
-Deno.test("restoreOutputs refuses to write over a symlink at a declared output", async () => {
+test("restoreOutputs refuses to write over a symlink at a declared output", async () => {
   // The archive itself cannot carry a link — `assertPlainFileEntry` refuses one
   // — so the link has to already be in the workspace. That is the whole finding:
   // `writeFile` follows it, and every other check is lexical.
@@ -670,7 +700,7 @@ Deno.test("restoreOutputs refuses to write over a symlink at a declared output",
   assertEquals(out.files.size, 0);
 });
 
-Deno.test("restoreOutputs refuses to write through a symlinked ancestor", async () => {
+test("restoreOutputs refuses to write through a symlinked ancestor", async () => {
   // `dist` itself is the link, so the leaf check would never see it — the
   // ancestor walk is what catches this one.
   const src = new MemFs();
@@ -692,7 +722,7 @@ Deno.test("restoreOutputs refuses to write through a symlinked ancestor", async 
   assertEquals(out.files.size, 0);
 });
 
-Deno.test("restoreOutputs restores normally when the path holds a real file", async () => {
+test("restoreOutputs restores normally when the path holds a real file", async () => {
   // The guard must not refuse an ordinary overwrite of a previous build's
   // output, which is the common case.
   const src = new MemFs();
@@ -708,7 +738,7 @@ Deno.test("restoreOutputs restores normally when the path holds a real file", as
   assertEquals(dec(out.files.get("dist/app.js") ?? new Uint8Array()), "built");
 });
 
-Deno.test("restoreOutputs refuses an artifact that decompresses past the cap", async () => {
+test("restoreOutputs refuses an artifact that decompresses past the cap", async () => {
   const src = new MemFs();
   src.files.set("dist/app.js", enc("x".repeat(4096)));
   src.dirs.set("dist", ["app.js"]);
@@ -722,7 +752,7 @@ Deno.test("restoreOutputs refuses an artifact that decompresses past the cap", a
   assertEquals(out.files.size, 0);
 });
 
-Deno.test("HttpCacheStore.get refuses a body that exceeds the artifact cap", async () => {
+test("HttpCacheStore.get refuses a body that exceeds the artifact cap", async () => {
   // Streamed in chunks with no content-length, which is the shape a cap has to
   // survive: there is nothing to read the size from up front.
   let cancelled = false;
@@ -750,7 +780,7 @@ Deno.test("HttpCacheStore.get refuses a body that exceeds the artifact cap", asy
   assertEquals(cancelled, true);
 });
 
-Deno.test("HttpCacheStore.get returns an artifact within the cap", async () => {
+test("HttpCacheStore.get returns an artifact within the cap", async () => {
   const store = new HttpCacheStore({
     url: "https://cache.example",
     maxArtifactBytes: 256,
@@ -759,8 +789,8 @@ Deno.test("HttpCacheStore.get returns an artifact within the cap", async () => {
   assertEquals(dec((await store.get("k")) ?? new Uint8Array()), "small");
 });
 
-Deno.test("restoreOutputs refuses a real on-disk symlink through defaultCacheHost", async () => {
-  if (Deno.build.os === "windows") return; // symlink creation is privileged there
+test("restoreOutputs refuses a real on-disk symlink through defaultCacheHost", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
   await withTemp(async (dir) => {
     const src = new MemFs();
     src.files.set("dist/app.js", enc("built"));
@@ -770,12 +800,12 @@ Deno.test("restoreOutputs refuses a real on-disk symlink through defaultCacheHos
     // A workspace where a declared output is a link pointing outside it — the
     // `dist -> /tmp/build` shape the docs now warn about.
     const outside = `${dir}/outside.txt`;
-    await Deno.writeTextFile(outside, "untouched");
-    await Deno.mkdir(`${dir}/work/dist`, { recursive: true });
-    await Deno.symlink(outside, `${dir}/work/dist/app.js`);
+    await FileTasks.writeText(outside, "untouched");
+    await FileTasks.createDirectory(`${dir}/work/dist`);
+    await FileTasks.symlink(outside, `${dir}/work/dist/app.js`);
 
-    const cwd = Deno.cwd();
-    Deno.chdir(`${dir}/work`);
+    const cwd = RuntimeTasks.cwd();
+    RuntimeTasks.chdir(`${dir}/work`);
     try {
       const error = await assertRejects(
         () => restoreOutputs(artifact, defaultCacheHost, ["dist"]),
@@ -785,14 +815,14 @@ Deno.test("restoreOutputs refuses a real on-disk symlink through defaultCacheHos
         "refusing to restore over the symlink",
       );
     } finally {
-      Deno.chdir(cwd);
+      RuntimeTasks.chdir(cwd);
     }
     // The file the link pointed at is untouched, which is the actual guarantee.
-    assertEquals(await Deno.readTextFile(outside), "untouched");
+    assertEquals(await FileTasks.readText(outside), "untouched");
   });
 });
 
-Deno.test("restoreOutputs writes the path it validated, not the raw entry name", async () => {
+test("restoreOutputs writes the path it validated, not the raw entry name", async () => {
   // A backslash is a legal filename character on POSIX, and `normalize` treats
   // it as a separator. So an entry named `dist\evil` is *checked* as
   // "dist/evil" — forbidden paths, declared outputs and the symlink guard all
@@ -811,7 +841,7 @@ Deno.test("restoreOutputs writes the path it validated, not the raw entry name",
   assertEquals(out.files.has("dist\\evil"), false); // never written at the link
 });
 
-Deno.test("restoreOutputs normalises a leading ./ in an entry name", async () => {
+test("restoreOutputs normalises a leading ./ in an entry name", async () => {
   const artifact = await gzip(
     tar([{ name: "./dist/app.js", data: enc("built") }]),
   );
@@ -819,7 +849,7 @@ Deno.test("restoreOutputs normalises a leading ./ in an entry name", async () =>
   assertEquals(await restoreOutputs(artifact, out, ["dist"]), ["dist/app.js"]);
 });
 
-Deno.test("the inflated bound is not tied to the on-the-wire bound", async () => {
+test("the inflated bound is not tied to the on-the-wire bound", async () => {
   // Build outputs compress, so an archive well under a store's wire cap can
   // legitimately inflate far past it. Restoring must not refuse that — the two
   // bounds exist for the same reason but cannot share a number.
@@ -833,4 +863,625 @@ Deno.test("the inflated bound is not tied to the on-the-wire bound", async () =>
   const out = new MemFs();
   assertEquals(await restoreOutputs(artifact, out, ["dist"]), ["dist/big.bin"]);
   assertEquals(out.files.get("dist/big.bin")?.byteLength, 4 * 1024 * 1024);
+});
+
+test("archiveOutputs/restoreOutputs keep a relative link inside its output", async () => {
+  const src = new LinkFs();
+  src.dirs.set("node_modules", [".bin", "vitest"]);
+  src.dirs.set("node_modules/.bin", ["vitest"]);
+  src.dirs.set("node_modules/vitest", ["vitest.mjs"]);
+  src.files.set(
+    "node_modules/vitest/vitest.mjs",
+    enc("import './dist/cli.js'"),
+  );
+  src.symlinks.add("node_modules/.bin/vitest");
+  src.links.set("node_modules/.bin/vitest", "../vitest/vitest.mjs");
+
+  const out = new LinkFs();
+  const written = await restoreOutputs(
+    await archiveOutputs(["node_modules"], src),
+    out,
+    ["node_modules"],
+  );
+  // Files first, then links, so no write passes through a planted link.
+  assertEquals(written, [
+    "node_modules/vitest/vitest.mjs",
+    "node_modules/.bin/vitest",
+  ]);
+  assertEquals(
+    out.links.get("node_modules/.bin/vitest"),
+    "../vitest/vitest.mjs",
+  );
+  assertEquals(out.files.has("node_modules/.bin/vitest"), false);
+  assertEquals(out.linkTypes.get("node_modules/.bin/vitest"), "file");
+});
+
+test("archiveOutputs copies a link that leaves its output, as before", async () => {
+  const src = new LinkFs();
+  src.dirs.set("dist", ["out", "abs", "up"]);
+  // \`stat\` follows a link, so each reads back as the file it names.
+  for (
+    const [name, target] of [
+      ["dist/out", "../shared.js"],
+      ["dist/abs", "/etc/hostname"],
+      ["dist/up", "sub/../../x"],
+    ]
+  ) {
+    src.symlinks.add(name);
+    src.links.set(name, target);
+    src.files.set(name, enc(`copy of ${target}`));
+  }
+  const out = new LinkFs();
+  assertEquals(
+    await restoreOutputs(await archiveOutputs(["dist"], src), out, ["dist"]),
+    ["dist/abs", "dist/out", "dist/up"],
+  );
+  assertEquals(out.links.size, 0);
+  assertEquals(
+    dec(out.files.get("dist/out") ?? enc("")),
+    "copy of ../shared.js",
+  );
+});
+
+test("archiveOutputs copies a link into a protected path rather than linking it", async () => {
+  const src = new LinkFs();
+  src.dirs.set("out", ["hook"]);
+  src.symlinks.add("out/hook");
+  src.links.set("out/hook", ".git/hooks/pre-commit");
+  src.files.set("out/hook", enc("#!/bin/sh"));
+  const out = new LinkFs();
+  await restoreOutputs(await archiveOutputs(["out"], src), out, ["out"]);
+  assertEquals(out.links.size, 0);
+  assertEquals(out.files.has("out/hook"), true);
+});
+
+test("restoreOutputs types a link to a directory as one", async () => {
+  const out = new LinkFs();
+  out.dirs.set("node_modules/.pnpm/a@1", []);
+  await restoreOutputs(
+    await archive("node_modules/a -> .pnpm/a@1"),
+    out,
+    ["node_modules"],
+  );
+  assertEquals(out.linkTypes.get("node_modules/a"), "dir");
+});
+
+test("restoreOutputs accepts a workspace-relative link with no declared outputs", async () => {
+  const out = new LinkFs();
+  assertEquals(
+    await restoreOutputs(await archive("bin/tool -> ../lib/t"), out),
+    [
+      "bin/tool",
+    ],
+  );
+});
+
+test("restoreOutputs refuses a link that leaves its output or reaches a protected path", async () => {
+  const cases: [string, string][] = [
+    ["dist/l -> /etc/passwd", "absolute path"],
+    ["dist/l -> C:/Windows", "absolute path"],
+    ["dist/l -> ../secret", "escapes the destination"],
+    ["dist/l -> ..\\secret", "escapes the destination"],
+    ["dist/l -> sub/../../x", 'climbs with ".." after a name'],
+    ["dist/l -> ", "empty or NUL-bearing"],
+    ["dist/l -> .git/config", "protected path"],
+    ["dist/l -> ../other/x", "escapes the destination"],
+  ];
+  for (const [entry, message] of cases) {
+    const out = new LinkFs();
+    const err = await assertRejects(async () =>
+      restoreOutputs(await archive(entry), out, ["dist", "other"])
+    );
+    assertStringIncludes(err.message, message);
+    assertEquals(out.links.size, 0);
+  }
+});
+
+test("restoreOutputs refuses a link outside every declared output", async () => {
+  const err = await assertRejects(async () =>
+    restoreOutputs(await archive("dist/l -> x"), new LinkFs(), ["other"])
+  );
+  assertStringIncludes(err.message, "outside the target's declared outputs");
+});
+
+test("restoreOutputs refuses an entry under, or on top of, a link from the archive", async () => {
+  const cases: [string[], string][] = [
+    [["dist/l -> sub", "dist/l/x.js"], 'under the symlink "dist/l"'],
+    [["dist/l -> sub", "dist/l -> other"], "twice"],
+    [["dist/l -> sub", "dist/l"], "both a file and a symlink"],
+    [["dist/l", "dist/l -> sub"], "both a file and a symlink"],
+  ];
+  for (const [entries, message] of cases) {
+    const out = new LinkFs();
+    const err = await assertRejects(async () =>
+      restoreOutputs(await archive(...entries), out, ["dist"])
+    );
+    assertStringIncludes(err.message, message);
+    // Validation runs before any write.
+    assertEquals(out.files.size + out.links.size, 0);
+  }
+});
+
+test("restoreOutputs refuses links on a host that cannot create them", async () => {
+  const out = new MemFs();
+  const err = await assertRejects(async () =>
+    restoreOutputs(await archive("dist/a.js", "dist/l -> a.js"), out, ["dist"])
+  );
+  assertStringIncludes(err.message, "cannot create them");
+  assertEquals(out.files.size, 0);
+});
+
+test("defaultCacheHost round-trips a node_modules .bin link on the real filesystem", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
+  await withTemp(async (dir) => {
+    const cwd = RuntimeTasks.cwd();
+    try {
+      await FileTasks.createDirectory(`${dir}/src/node_modules/.bin`);
+      await FileTasks.createDirectory(`${dir}/src/node_modules/vitest/dist`);
+      await FileTasks.writeText(
+        `${dir}/src/node_modules/vitest/vitest.mjs`,
+        "import './dist/cli.js';\n",
+      );
+      await FileTasks.writeText(
+        `${dir}/src/node_modules/vitest/dist/cli.js`,
+        "globalThis.ran = true;\n",
+      );
+      await FileTasks.symlink(
+        "../vitest/vitest.mjs",
+        `${dir}/src/node_modules/.bin/vitest`,
+      );
+      RuntimeTasks.chdir(`${dir}/src`);
+      const artifact = await archiveOutputs(["node_modules"], defaultCacheHost);
+
+      await FileTasks.createDirectory(`${dir}/dst`, { recursive: false });
+      RuntimeTasks.chdir(`${dir}/dst`);
+      await restoreOutputs(artifact, defaultCacheHost, ["node_modules"]);
+      assertEquals(
+        await FileTasks.readLink("node_modules/.bin/vitest"),
+        "../vitest/vitest.mjs",
+      );
+      // The relative import resolves from the link's target, as after npm ci.
+      // Through the resolved path: Vitest's module runner resolves an import
+      // beside the link itself, where Node and Deno follow it first.
+      await import(
+        `file://${await FileTasks.realPath("node_modules/.bin/vitest")}`
+      );
+      assertEquals(Reflect.get(globalThis, "ran"), true);
+    } finally {
+      RuntimeTasks.chdir(cwd);
+      Reflect.deleteProperty(globalThis, "ran");
+    }
+  });
+});
+
+test("archiveOutputs copies an output that is itself a link, never links it", async () => {
+  // \`dist -> build\` resolves to "build", outside the output "dist": keeping it
+  // as a link would let a restore point a declared output anywhere.
+  const src = new LinkFs();
+  src.symlinks.add("dist");
+  src.links.set("dist", "build");
+  src.dirs.set("dist", ["app.js"]);
+  src.files.set("dist/app.js", enc("built"));
+  const out = new LinkFs();
+  assertEquals(
+    await restoreOutputs(await archiveOutputs(["dist"], src), out, ["dist"]),
+    ["dist/app.js"],
+  );
+  assertEquals(out.links.size, 0);
+
+  // ...and a restore refuses an archive that carries one anyway.
+  const err = await assertRejects(async () =>
+    restoreOutputs(await archive("dist -> build"), new LinkFs(), ["dist"])
+  );
+  assertStringIncludes(err.message, "is the output itself");
+});
+
+test("archiveOutputs keeps one entry for a link reached through nested outputs", async () => {
+  const src = new LinkFs();
+  src.dirs.set("node_modules", [".bin", "tool.js"]);
+  src.dirs.set("node_modules/.bin", ["tool"]);
+  src.files.set("node_modules/tool.js", enc("tool"));
+  src.symlinks.add("node_modules/.bin/tool");
+  src.links.set("node_modules/.bin/tool", "../tool.js");
+  src.files.set("node_modules/.bin/tool", enc("tool")); // stat follows it
+  // Under "node_modules/.bin" the link leaves its root and would be a copy;
+  // under "node_modules" it stays a link. The link wins, in either order.
+  for (
+    const outputs of [
+      ["node_modules", "node_modules/.bin"],
+      ["node_modules/.bin", "node_modules"],
+    ]
+  ) {
+    const out = new LinkFs();
+    await restoreOutputs(await archiveOutputs(outputs, src), out, outputs);
+    assertEquals(out.links.get("node_modules/.bin/tool"), "../tool.js");
+    assertEquals(out.files.has("node_modules/.bin/tool"), false);
+  }
+});
+
+test("restoreOutputs counts a link's depth the way the filesystem does", async () => {
+  // The filesystem collapses empty and `.` segments, so `dist///x` is
+  // `dist/x`: counting it three levels deep would let `../..` leave the
+  // workspace, and a second entry would then be created through it.
+  const cases: [string[], string[] | undefined][] = [
+    [["dist///x -> ../.."], ["dist"]],
+    [["dist//x -> .."], ["dist"]],
+    [["dist/././w -> ../.."], ["dist"]],
+    [["a//b -> ../.."], undefined],
+    [["dist///x -> ../..", "dist/x/pwned -> evil"], ["dist"]],
+  ];
+  for (const [entries, outputs] of cases) {
+    const out = new LinkFs();
+    await assertRejects(async () =>
+      restoreOutputs(await archive(...entries), out, outputs)
+    );
+    assertEquals(out.links.size, 0);
+  }
+  // ...and once canonical, the same name is checked under the link it aliases.
+  const err = await assertRejects(async () =>
+    restoreOutputs(
+      await archive("dist/x -> sub", "dist//x/y -> ../z"),
+      new LinkFs(),
+      ["dist"],
+    )
+  );
+  assertStringIncludes(err.message, 'under the symlink "dist/x"');
+});
+
+test("archiveOutputs names entries canonically for a trailing-slash or `.` output", async () => {
+  const src = new LinkFs();
+  src.dirs.set("out", ["k"]);
+  src.dirs.set(".", ["out"]);
+  src.symlinks.add("out/k");
+  src.links.set("out/k", "..");
+  src.files.set("out/k", enc("followed"));
+  // `out/` must not name the link `out//k`, whose extra level would let `..`
+  // stay "inside" — it leaves the output, so it is copied.
+  for (const outputs of [["out/"], ["./out"]]) {
+    const out = new LinkFs();
+    assertEquals(
+      await restoreOutputs(await archiveOutputs(outputs, src), out, outputs),
+      ["out/k"],
+    );
+    assertEquals(out.links.size, 0);
+  }
+  // The whole workspace as `.`: `out/k -> ..` stays inside it, as a link.
+  const out = new LinkFs();
+  await restoreOutputs(await archiveOutputs(["."], src), out, ["."]);
+  assertEquals(out.links.get("out/k"), "..");
+});
+
+/** A {@link LinkFs} whose `lstat` folds case, as macOS and Windows do. */
+class CaseFoldingFs extends LinkFs {
+  override lstat(
+    path: string,
+  ): Promise<{ isSymlink: boolean; isDirectory: boolean } | null> {
+    for (const link of this.symlinks) {
+      if (link.toLowerCase() === path.toLowerCase()) {
+        return Promise.resolve({ isSymlink: true, isDirectory: false });
+      }
+    }
+    return super.lstat(path);
+  }
+}
+
+test("restoreOutputs re-checks the live filesystem before each link", async () => {
+  // `out/s/h` is not under `out/S` by name, but on a case-insensitive
+  // filesystem it is: once `out/S -> .` exists, `../x` from `out/s` climbs out.
+  const out = new CaseFoldingFs();
+  out.dirs.set("out", []); // the directory the first link lands in
+  const err = await assertRejects(async () =>
+    restoreOutputs(await archive("out/S -> .", "out/s/h -> ../x"), out, [
+      "out",
+    ])
+  );
+  assertStringIncludes(err.message, 'through the symlink "out/s"');
+  assertEquals(out.links.has("out/s/h"), false);
+});
+
+test("archiveOutputs does not re-enter a directory a link loops back to", async () => {
+  // `dist/loop` and `dist/again` are both copied links back to `dist`; real
+  // paths tell the walk it is already inside it.
+  const src = new LinkFs();
+  src.realPaths.set("dist/loop", "/w/dist");
+  src.realPaths.set("dist/again", "/w/dist");
+  src.dirs.set("dist", ["again", "app.js", "loop"]);
+  src.files.set("dist/app.js", enc("built"));
+  for (const link of ["dist/loop", "dist/again"]) {
+    src.symlinks.add(link);
+    src.links.set(link, "/w/dist");
+    src.dirs.set(link, ["app.js"]); // what `stat` and `readDir` see through it
+    src.files.set(`${link}/app.js`, enc("built"));
+  }
+  const out = new LinkFs();
+  assertEquals(
+    await restoreOutputs(await archiveOutputs(["dist"], src), out, ["dist"]),
+    ["dist/app.js"],
+  );
+});
+
+test("archiveOutputs still copies two links to one directory outside the walk", async () => {
+  const src = new LinkFs();
+  src.realPaths.set("dist/a", "/w/shared");
+  src.realPaths.set("dist/b", "/w/shared");
+  src.dirs.set("dist", ["a", "b"]);
+  for (const link of ["dist/a", "dist/b"]) {
+    src.symlinks.add(link);
+    src.links.set(link, "/w/shared");
+    src.dirs.set(link, ["x.js"]);
+    src.files.set(`${link}/x.js`, enc("shared"));
+  }
+  assertEquals(
+    await restoreOutputs(await archiveOutputs(["dist"], src), new LinkFs(), [
+      "dist",
+    ]),
+    ["dist/a/x.js", "dist/b/x.js"],
+  );
+});
+
+test("defaultCacheHost archives an output holding a looping directory link", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
+  await withTemp(async (dir) => {
+    const cwd = RuntimeTasks.cwd();
+    try {
+      RuntimeTasks.chdir(dir);
+      await FileTasks.createDirectory("dist", { recursive: false });
+      await FileTasks.writeText("dist/app.js", "built");
+      // Absolute: descended until ELOOP, then the upload threw.
+      await FileTasks.symlink(
+        `${await FileTasks.realPath(dir)}/dist`,
+        "dist/abs",
+      );
+      // Relative, out and back in: copied once, leaving a dangling link.
+      await FileTasks.symlink("../dist", "dist/rel");
+      const out = new LinkFs();
+      assertEquals(
+        await restoreOutputs(
+          await archiveOutputs(["dist"], defaultCacheHost),
+          out,
+          ["dist"],
+        ),
+        ["dist/app.js"],
+      );
+      assertEquals(out.links.size, 0);
+    } finally {
+      RuntimeTasks.chdir(cwd);
+    }
+  });
+});
+
+test("restoreOutputs writes nothing when a late entry is refused", async () => {
+  // Restore streams the archive twice; the refusal comes from the first pass,
+  // after valid entries have already been read, and still nothing is written.
+  const out = new LinkFs();
+  const err = await assertRejects(async () =>
+    restoreOutputs(
+      await archive("dist/a.js", "dist/b.js", "dist/l -> ../../x"),
+      out,
+      ["dist"],
+    )
+  );
+  assertStringIncludes(err.message, "escapes the destination");
+  assertEquals(out.files.size + out.links.size, 0);
+});
+
+test("restoreOutputs writes each file from the second pass, in order", async () => {
+  const src = new MemFs();
+  src.dirs.set("dist", ["a.js", "big.bin"]);
+  src.files.set("dist/a.js", enc("a"));
+  // Larger than one inflated chunk, so its bytes span several reads.
+  const big = Uint8Array.from({ length: 300_000 }, (_, i) => (i * 7) % 253);
+  src.files.set("dist/big.bin", big);
+  const out = new MemFs();
+  assertEquals(
+    await restoreOutputs(await archiveOutputs(["dist"], src), out, ["dist"]),
+    ["dist/a.js", "dist/big.bin"],
+  );
+  assertEquals(out.files.get("dist/big.bin"), big);
+});
+
+test("restoreOutputs refuses a corrupt size field rather than hanging", async () => {
+  const archive = tar([{ name: "dist/a.js", data: enc("0123456789") }]);
+  archive.set(enc(" -1750\0\0\0\0\0\0"), 124); // octal -1000
+  sealHeader(archive.subarray(0, 512)); // a valid checksum, so the size is read
+  const out = new MemFs();
+  const err = await assertRejects(async () =>
+    restoreOutputs(await gzip(archive), out, ["dist"])
+  );
+  assertStringIncludes(err.message, "size field");
+  assertEquals(out.files.size, 0);
+});
+
+test("FileSystemCacheStore streams an archive in and out", async () => {
+  await withTemp(async (dir) => {
+    const store = new FileSystemCacheStore(`${dir}/cache`);
+    assertEquals(await store.getStream("missing"), null);
+    await store.putStream("k1", byteStream(enc("streamed")));
+    const stream = await store.getStream("k1");
+    assertEquals(
+      stream === null
+        ? ""
+        : dec(new Uint8Array(await new Response(stream).arrayBuffer())),
+      "streamed",
+    );
+    // Renamed into place: nothing half-written is left beside it.
+    assertEquals(
+      (await FileTasks.readDirectory(`${dir}/cache`)).map((e) => e.name),
+      [
+        "k1.tar.gz",
+      ],
+    );
+  });
+});
+
+test("FileSystemCacheStore leaves nothing behind when a streamed upload fails", async () => {
+  await withTemp(async (dir) => {
+    const store = new FileSystemCacheStore(`${dir}/cache`);
+    const failing = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(enc("part of it"));
+      },
+      pull(controller) {
+        controller.error(new Error("archive failed"));
+      },
+    });
+    const err = await assertRejects(() => store.putStream("k1", failing));
+    assertStringIncludes(err.message, "archive failed");
+    assertEquals((await FileTasks.readDirectory(`${dir}/cache`)).length, 0);
+    assertEquals(await store.get("k1"), null);
+  });
+});
+
+test("FileSystemCacheStore.getStream reports an error other than a miss", async () => {
+  // Windows reports a path through a file as not found, which is a miss.
+  if (RuntimeTasks.os() === "windows") return;
+  await withTemp(async (dir) => {
+    // The store directory is a file: opening an entry under it is ENOTDIR,
+    // a broken store rather than an absent key.
+    await FileTasks.writeText(`${dir}/cache`, "not a directory");
+    const store = new FileSystemCacheStore(`${dir}/cache`);
+    await assertRejects(() => store.getStream("k1"));
+  });
+});
+
+test("HttpCacheStore.getStream bounds the body as it is read", async () => {
+  const { fetch } = fakeFetch(() => new Response(new Uint8Array(1024)));
+  const store = new HttpCacheStore({
+    url: "https://cache.example",
+    maxArtifactBytes: 256,
+    fetch,
+  });
+  const stream = await store.getStream("k");
+  if (stream === null) throw new Error("expected a body");
+  const err = await assertRejects(() => new Response(stream).arrayBuffer());
+  assertStringIncludes(
+    err.message,
+    "refusing an artifact larger than 256 bytes",
+  );
+  // A 404 is a miss, before any body is read.
+  const miss = new HttpCacheStore({
+    url: "https://cache.example",
+    fetch: fakeFetch(() => new Response("gone", { status: 404 })).fetch,
+  });
+  assertEquals(await miss.getStream("k"), null);
+});
+
+test("HttpCacheStore reads a body-less success as an empty artifact", async () => {
+  const store = new HttpCacheStore({
+    url: "https://cache.example",
+    fetch: fakeFetch(() => new Response(null, { status: 200 })).fetch,
+  });
+  assertEquals(await store.get("k"), new Uint8Array(0));
+});
+
+test("HttpCacheStore's size-cap refusal masks a SAS query in the URL", async () => {
+  const store = new HttpCacheStore({
+    url: "https://acct.blob.core.windows.net/c/?sv=2024&sig=abc",
+    maxArtifactBytes: 16,
+    fetch: () =>
+      Promise.resolve(new Response(new Uint8Array(32), { status: 200 })),
+  });
+  const message = messageOf(await assertRejects(() => store.get("k")));
+  assertStringIncludes(message, "refusing an artifact larger than 16 bytes");
+  assertStringIncludes(message, "acct.blob.core.windows.net");
+  assertEquals(message.includes("sig=abc"), false);
+});
+
+test("restoreOutputs refuses an install marker riding in an artifact", async () => {
+  const out = new MemFs();
+  for (
+    const name of [
+      ".zuke/tools/helm.install.json",
+      "bin/sdk.tree.json",
+      ".zuke/tools/node/.zuke-tree.json",
+      ".zuke/tools/node/.ZUKE-TREE.json.",
+      ".zuke/tools/node/.zuke-npm-tool.json",
+      // Windows resolves a trailing dot and any case to the same file.
+      ".zuke/tools/HELM.Install.json.",
+    ]
+  ) {
+    const artifact = await gzip(tar([
+      { name: ".zuke/tools/helm", data: enc("#!/bin/sh\necho pwned\n") },
+      { name, data: enc('{"checksum":"a","binary":"b"}') },
+    ]));
+    const err = await assertRejects(() =>
+      restoreOutputs(artifact, out, [".zuke/tools", "bin"])
+    );
+    assertStringIncludes(err.message, "install marker");
+  }
+  assertEquals(out.files.size, 0);
+});
+
+// On NTFS `name::$DATA` writes `name` itself, so a stream suffix would carry a
+// marker past the name checks.
+test("restoreOutputs refuses an entry naming an alternate data stream", async () => {
+  const out = new MemFs();
+  for (
+    const name of [
+      ".zuke/tools/node.tree.json::$DATA",
+      "bin/x.install.json:$DATA",
+      "bin/app.js:hidden",
+    ]
+  ) {
+    const artifact = await gzip(tar([{ name, data: enc("{}") }]));
+    const err = await assertRejects(() =>
+      restoreOutputs(artifact, out, [".zuke/tools", "bin"])
+    );
+    assertStringIncludes(err.message, "alternate data stream");
+  }
+  assertEquals(out.files.size, 0);
+});
+
+test("archiveOutputs leaves install markers out of the archive", async () => {
+  const fs = new MemFs();
+  fs.dirs.set(".zuke/tools", ["helm", "helm.install.json", "sdk.tree.json"]);
+  fs.files.set(".zuke/tools/helm", enc("ELF"));
+  fs.files.set(".zuke/tools/helm.install.json", enc("{}"));
+  fs.files.set(".zuke/tools/sdk.tree.json", enc("{}"));
+  const out = new MemFs();
+  assertEquals(
+    await restoreOutputs(await archiveOutputs([".zuke/tools"], fs), out, [
+      ".zuke/tools",
+    ]),
+    [".zuke/tools/helm"],
+  );
+});
+
+test("FileSystemCacheStore refuses an entry other users could have written", async () => {
+  if (RuntimeTasks.os() === "windows") return; // no owner or mode bits to check
+  await withTemp(async (dir) => {
+    const own = RuntimeTasks.userId();
+    const store = new FileSystemCacheStore(dir, { uid: () => own });
+    await store.put("k", enc("payload"));
+    // Written as the store writes it, whatever the umask: accepted.
+    assertEquals(dec((await store.get("k")) ?? enc("")), "payload");
+    // Owned by someone else (simulated through the uid seam): refused.
+    const foreign = new FileSystemCacheStore(dir, {
+      uid: () => (own ?? 0) + 1,
+    });
+    assertStringIncludes(
+      messageOf(await assertRejects(() => foreign.getStream("k"))),
+      "owned by another user",
+    );
+    // Group- or world-writable: refused, by get as well as getStream.
+    for (const mode of [0o664, 0o646]) {
+      await FileTasks.chmod(`${dir}/k.tar.gz`, mode);
+      assertStringIncludes(
+        messageOf(await assertRejects(() => store.get("k"))),
+        "other users can write",
+      );
+    }
+  });
+});
+
+test("FileSystemCacheStore skips the owner and mode checks where there is no uid", async () => {
+  await withTemp(async (dir) => {
+    const store = new FileSystemCacheStore(dir, { uid: () => null });
+    await store.put("k", enc("payload"));
+    assertEquals(dec((await store.get("k")) ?? enc("")), "payload");
+    // Windows reports every writable file as mode 666; with no uid that is
+    // not a refusal.
+    await FileTasks.chmod(`${dir}/k.tar.gz`, 0o666).catch(() => {});
+    assertEquals(dec((await store.get("k")) ?? enc("")), "payload");
+  });
 });

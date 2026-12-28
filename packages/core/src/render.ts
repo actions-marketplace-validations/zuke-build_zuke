@@ -18,6 +18,8 @@
  * @module
  */
 
+import process from "node:process";
+
 /**
  * Escape a value interpolated into the body of a GitHub Actions workflow
  * command (`::error::<data>`).
@@ -167,7 +169,7 @@ export function stylize(
 
 /** Matches every ANSI SGR escape sequence, so width can ignore colour codes. */
 // deno-lint-ignore no-control-regex
-const ANSI_PATTERN = /\x1b\[[0-9;]*m/g;
+const ANSI_PATTERN = /\x1b\[[0-9;]*m/g; // oxlint-disable-line no-control-regex
 
 /** Strip ANSI escape sequences, leaving the visible text. */
 export function stripAnsi(text: string): string {
@@ -203,12 +205,10 @@ const MIN_WIDTH = 40;
 
 /** Read the terminal width if available, clamped to a sane range. */
 export function detectWidth(): number {
-  try {
-    const size = Deno.consoleSize();
-    return Math.max(MIN_WIDTH, Math.min(size.columns, DEFAULT_WIDTH));
-  } catch {
-    return DEFAULT_WIDTH;
-  }
+  // Only a stream that is a terminal has a width.
+  const columns = process.stdout.columns ?? process.stderr.columns ??
+    DEFAULT_WIDTH;
+  return Math.max(MIN_WIDTH, Math.min(columns, DEFAULT_WIDTH));
 }
 
 /** Options for {@link line}. */

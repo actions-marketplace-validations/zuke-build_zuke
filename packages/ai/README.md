@@ -48,19 +48,28 @@ project-specific notes (e.g. "strict TypeScript, no `any`") above the diff.
 
 ## Providers
 
-`"claude"` (default model `claude-opus-4-8`), `"openai"`, and `"gemini"`. The
+`"claude"` (default model `claude-opus-5-5`), `"openai"`, and `"gemini"`. The
 API key comes from a `parameter().secret()` (masked in CI) or a string. The
 assessment JSON shape is enforced **server-side** via each provider's
 structured-output mode (Claude `output_config.format`, OpenAI strict
 `json_schema`, Gemini `responseSchema`), not merely requested in the prompt.
 
+`"claude-code"` reviews on a **Claude subscription** instead of API credits: its
+key is the token `claude setup-token` prints (`CLAUDE_CODE_OAUTH_TOKEN`), and it
+runs the Claude Code CLI (`claude --print`) with the reviewer's own system
+prompt, the same JSON schema (`--json-schema`), no tools, and none of the
+checkout's customizations (`--safe-mode`). `aiReviewWorkflow` installs the
+pinned CLI for it. Pair it with `.fallback((f) => f.provider("openai")
+.apiKey(key))`, so a usage limit or a missing token moves the review to an API
+provider rather than losing it. The report says when that happened.
+
 ## Options (all optional, with defaults)
 
 `.model(...)`, `.effort(...)`, `.diff((d) => d.base("origin/main"))`,
-`.include(...)`/`.exclude(...)`, `.maxDiffTokens(n)`,
-`.failWhen((g) => g.scoreAbove(7) / g.severityAtLeast("high"))`,
-`.onError("fail" | "warn")`, `.retry({ attempts: 3 })`, `.skipIfKeyMissing()`,
-`.comment()`, `.commentToken(...)`, `.quiet()`.
+`.include(...)`/`.exclude(...)`, `.maxDiffTokens(n)`, `.failWhen((g) =>
+g.scoreAbove(7) / g.severityAtLeast("high"))`, `.onError("fail" | "warn")`,
+`.retry({ attempts: 3 })`, `.skipIfKeyMissing()`, `.comment()`,
+`.commentToken(...)`, `.quiet()`.
 
 The v2 depth-and-discussion settings: `.conventionsFile("AGENTS.md")` (judge
 against the project's conventions document, read from the diff base so the
@@ -86,10 +95,10 @@ console and in the job summary so the gap is visible rather than silent.
 `.retry(...)` controls transient-failure retries (`HTTP 408/429/500/502/503/504`
 and network errors) and a per-attempt timeout. The default is **on** — three
 attempts with exponential backoff (1s, 2s, …), `Retry-After` honoured, and a 60s
-timeout per attempt so a stuck connection can't hang the build. Pass
-`{ attempts: 5 }` to retry more, `{ attempts: 1 }` to disable,
-`{ timeoutMs: 0 }` to drop the timeout. Helps absorb provider hiccups — notably
-Gemini's frequent 503 "model overloaded" responses.
+timeout per attempt so a stuck connection can't hang the build. Pass `{
+attempts: 5 }` to retry more, `{ attempts: 1 }` to disable, `{ timeoutMs: 0 }`
+to drop the timeout. Helps absorb provider hiccups — notably Gemini's frequent
+503 "model overloaded" responses.
 
 Each review prints a **start line** echoing its settings (provider/model, gate)
 and a **notice on every retry**, so a slow run reads as progress rather than a
@@ -121,6 +130,29 @@ allows that mutation only to a token with repository write access, which the
 Actions token is not; such a job should also set `egress` to block, with
 `allowedEndpoints` for the launcher, and the generator adds each reviewer's
 provider host itself.
+
+`push: "trusted"` on `aiReviewWorkflow` lets the review a push starts approve.
+It runs on `pull_request_target` for same-repository pull requests only, checks
+out the base branch, never the pull request's head, reviews the pull request as
+data through `ZUKE_REVIEW_PR`, and holds the command's secrets. A fork's pull
+request is never reviewed on push. It approves only when the pull request's
+author and everyone who pushed its branch pass the command's role check; a bot
+never does. A command's review then cancels a review of the same pull request
+that is running or queued, so one model run per pull request is in flight at a
+time. See
+[Approving on push](https://github.com/zuke-build/zuke/blob/master/docs/ai-review.md#approving-on-push-a-trusted-push-review).
+
+## From another SDK: `AiTasks`
+
+A build another SDK hosts, the Python SDK say, cannot plug a validation into a
+target; it calls a wrapper's task through the engine's `tool.call`. `AiTasks` is
+that entry: `AiTasks.review((r) => r.security((s) => …).generic((s) => …))` runs
+the configured reviewers as peers of one target, exactly as
+`.validateBefore(security, generic)` would, so they post one combined comment; a
+tripped gate throws, which fails the call. `AiTasks.preflight(...)` runs their
+preflight for a comment-started run. `ReviewSettings` names the target (`review`
+by default) and adds a reviewer per assessment kind through the same factories a
+TypeScript build uses.
 
 ## Token usage
 
@@ -247,6 +279,9 @@ function suppressions(configure?: Configure<Suppressions>): Suppressions
   Construct a {@link Suppressions}, applying an optional configure lambda so the
   file and inline fingerprints can be set inline — e.g.
   `suppressions((s) => s.file(".zuke/suppress.json").add("abc"))`.
+
+const AiTasks: AiTasksApi
+  Typed task functions over the reviewers, for a build that calls rather than declares them.
 
 class AgentFixer implements Remediation
   A fluent agent fixer. Construct one via {@link agentFixer} with a runner, and
@@ -497,6 +532,16 @@ class AiReviewError extends Error
   override name: string
     The error name.
 
+class ApprovalSettings
+  Fluent settings for `Reviewer.approve`.
+
+  requestChanges(enabled: boolean): this
+    Also request changes while the review has open findings — any finding,
+    gating or not — so the pull request shows "changes requested" until a
+    clean review replaces it with an approval.
+  requestChanges_(): boolean
+    Whether `.requestChanges()` is set.
+
 class Budget
   A running token and cost budget for AI provider calls. Build one with
   {@link budget}, set caps with the fluent setters, then fold each call's usage
@@ -613,6 +658,25 @@ class DiscussionSettings
   threads_(): boolean
     INTERNAL: whether findings are also anchored to review threads.
 
+class FallbackSettings
+  Settings for a reviewer's fallback, configured through
+  `Reviewer.fallback((f) => …)`. `.provider(...)` and `.apiKey(...)` are
+  required for the fallback to be used; the model defaults to the provider's
+  recommended one.
+
+  get provider_(): Provider | undefined
+    The fallback's provider, once `.provider(...)` has been called.
+  get apiKey_(): AnyParameter | string | undefined
+    The fallback's key (a parameter — for its env var — or a literal).
+  provider(provider: Provider): this
+    Set the fallback's provider.
+  apiKey(apiKey: AnyParameter | string): this
+    Set the fallback's key, from a secret parameter or a literal string.
+  model(model: string): this
+    Override the fallback's model (default: the provider's recommended).
+  get model_(): string | undefined
+    INTERNAL: the configured model, if `.model(...)` was called.
+
 class GateSettings
   Fluent gate configuration passed to {@link "./reviewer.ts".Reviewer.failWhen}.
 
@@ -682,11 +746,23 @@ class ReviewCommandSettings
     Other comment commands that also start a run, matched like {@link text}.
     Same alphabet.
   secrets(...secrets: ReviewSecret[]): this
-    Pass these repository secrets to the command job's review step as env vars
-    — the build's parameters, whose env names the workflow reads off them, or
-    plain names. Only the command job receives them; the `pull_request` job is
-    unchanged. Secrets both jobs should hold go on
-    {@link AiReviewWorkflowSpec.secrets} instead.
+    Pass these repository secrets to the command's review step as env vars —
+    the build's parameters, whose env names the workflow reads off them, or
+    plain names. Only the command's review job receives them; the
+    `pull_request` job is unchanged. Secrets both jobs should hold go on
+    {@link AiReviewWorkflowSpec.secrets} instead. With
+    {@link AiReviewWorkflowSpec.push} set to `"trusted"` the push job runs the
+    base branch's code, not the pull request's, and receives these too.
+
+    A command that adds a secret the `pull_request` job lacks reviews in its
+    own job on every pull request, and that job holds no `actions: write`.
+    Only when every secret it names is also on the `pull_request` job does it
+    re-run that job's review: the re-run would otherwise drop what the secret
+    enables. Then the commenter check and the re-run get a job of their own,
+    `commandPreflight`, the only one granted `actions: write`, and it holds
+    the workflow token alone, none of these secrets. GitHub grants
+    permissions per job, so the review job that holds them, `commandReview`,
+    runs after it without that scope.
   role(role: CommandRole): this
     The least repository role a commenter needs to start a run — `"read"`,
     `"triage"`, `"write"` (the default: push access), `"maintain"` or
@@ -698,6 +774,27 @@ class ReviewCommandSettings
     Logins admitted to start a run whatever their role — an outside
     contributor the project trusts, say. Checked before the collaborators API
     is asked.
+
+class ReviewSettings
+  The reviewers one `AiTasks.review` runs, as `.validateBefore(a, b)` would
+  run them, and the target they review for.
+
+  target(name: string): this
+    The target the reviewers are attached to, named in their output; `review` by default.
+  generic(configure?: Configure<Reviewer>): this
+    Add a code-quality reviewer, as {@link genericReviewer} makes it.
+  security(configure?: Configure<Reviewer>): this
+    Add a security reviewer, as {@link securityReviewer} makes it.
+  secrets(configure?: Configure<Reviewer>): this
+    Add a leaked-secrets reviewer, as {@link secretsReviewer} makes it.
+  correctness(configure?: Configure<Reviewer>): this
+    Add a correctness reviewer, as {@link correctnessReviewer} makes it.
+  license(configure?: Configure<Reviewer>): this
+    Add a license reviewer, as {@link licenseReviewer} makes it.
+  get target_(): string
+    The target name.
+  get reviewers_(): readonly Reviewer[]
+    The reviewers, in the order they were added.
 
 class Reviewer implements Validation
   A fluent AI reviewer. Construct one via {@link securityReviewer} (and the
@@ -713,6 +810,8 @@ class Reviewer implements Validation
     The model provider, once `.provider(...)` has been called.
   get apiKey_(): AnyParameter | string | undefined
     The configured API key (a parameter — for its env var — or a literal).
+  get fallback_(): FallbackSettings | undefined
+    The fallback route, once `.fallback(...)` has been called.
   get commentEnabled_(): boolean
     Whether `.comment()` is set — i.e. this reviewer posts to the PR.
   get commentToken_(): CommentTokenSource | undefined
@@ -726,6 +825,22 @@ class Reviewer implements Validation
     Set the API key, from a secret parameter or a literal string (required).
   model(model: string): this
     Override the model (default: the provider's recommended model).
+  fallback(configure: Configure<FallbackSettings>): this
+    Where to send the review when the primary provider cannot: its key is
+    missing, or its call fails — a subscription out of quota, a CLI that is
+    missing or errors, an API still failing after its retries. Every call of
+    the review (the assessment, verify, adjudication, the reworded-finding
+    check) falls back the same way, and the report says when one did, and
+    why, so a stand-in review is never mistaken for the primary's.
+
+    ```ts
+    r.provider("claude-code").apiKey(this.claudeToken)
+      .fallback((f) => f.provider("openai").apiKey(this.openaiKey));
+    ```
+
+    Pairs with `claude-code`: a subscription's usage limit is a failure an API
+    key does not share. With `.skipIfKeyMissing()`, the review skips only when
+    neither key is set.
   effort(effort: Effort): this
     Set the thinking-effort hint (honoured by Claude; ignored elsewhere).
   criteria(criteria: string): this
@@ -803,6 +918,13 @@ class Reviewer implements Validation
     remember its result, since a review posts more than once. The generated
     workflow cannot name a secret for a function, so it passes the host's
     default token alongside, for the function to fall back to.
+  withholdEnv(...secrets: (AnyParameter | string)[]): this
+    Secrets a CLI provider's tool must not see, as the parameters that read
+    them or as variable names — the build's other credentials, such as a
+    GitHub App's private key a {@link commentToken} function mints with. The
+    CLI is handed the subscription token alone: the runner's own tokens, the
+    fallback's key and a parameter comment token are withheld without being
+    named here. Repeated calls add to the list.
   githubToken(token: CommentTokenSource): this
     Backwards-compatible alias for {@link commentToken}.
   reactions(enabled: boolean): this
@@ -818,6 +940,28 @@ class Reviewer implements Validation
     GitLab have the reactions; on Azure DevOps and Bitbucket this is a no-op.
     `false` turns all of it off, as does `.quiet()`, under which the reviewer
     does not speak on the pull request.
+  approve(configure?: Configure<ApprovalSettings>): this
+    Submit a review decision on the pull request as the comment token: approve
+    it when the review is clean, and withdraw that approval when a later run
+    is not. Clean means the whole diff reviewed (nothing truncated, no changed
+    file left out by the globs), a gate that passed, and no finding left open
+    or accepted by a maintainer — an accepted finding is a known issue kept on
+    purpose, so a person approves. A finding fixed, refuted, or dismissed on
+    a rebuttal is resolved. With `.requestChanges()` in `configure`, also
+    request changes while findings are open; the next review with nothing
+    open lifts the request, and replaces it with an approval when it can.
+
+    The decision is the run's: in a panel (see {@link comment}) it covers
+    every member once any of them sets this, approves only when every member
+    is clean, and requests changes for any member's open finding. It is pinned
+    to the head behind the pull request's merge commit and submitted only
+    while that commit is still the head; approvals on older commits are
+    withdrawn as each run starts. A literal `.diff((d) => d.text(...))` never
+    decides, and nor does a pull request opened by the account the review
+    posts as, which the host would refuse. Needs `.comment()`. GitHub only
+    for now; elsewhere it warns and does nothing. Best-effort: a decision
+    that does not go through is never a failed review; the review comment
+    says why, under its verdict.
   badge(emoji: string): this
     The emoji that marks this reviewer's findings — in the combined comment
     the reviewers of one target share (see {@link comment}), and on the review
@@ -829,6 +973,11 @@ class Reviewer implements Validation
     Suppress the findings printout and the job-summary section.
   fetch(impl: typeof fetch): this
     The `fetch` implementation for the API call (test seam).
+  runTool(impl: ToolRunner): this
+    How a CLI provider's tool is run, e.g. `claude-code`'s (test seam).
+  installCli(impl: CliInstaller): this
+    How a CLI provider's tool is installed, resolving to its path (test seam;
+    `claude-code` installs its pinned release otherwise).
   exec(run: (argv: string[]) => Promise<string>): this
     The `git` runner used to produce the diff (test seam).
   env(reader: EnvReader): this
@@ -923,7 +1072,10 @@ class Reviewer implements Validation
   async preflight(context: ValidationContext): Promise<void>
     The run's preflight: on a comment-started run, refuse a commenter who may
     not start a review before any target — a dependency included — has
-    started (see {@link Validation.preflight}). A no-op on any other run.
+    started (see {@link Validation.preflight}), and, for an admitted command
+    the generated workflow lets stand in for the pull request's own review,
+    re-run that review and set the step's `rerun=true` output. A no-op on any
+    other run.
   async validate(context: ValidationContext): Promise<void>
     Run the review and gate the build. Throws an {@link AiReviewError} when the
     gate trips (or on a configuration/API error with `onError: "fail"`).
@@ -1014,15 +1166,17 @@ interface AiReviewWorkflowSpec
   secrets?: readonly ReviewSecret[]
     Repository secrets every review step receives as env vars of the same
     name, beyond the reviewers' own keys and the host token — on the
-    pull-request job and, with a {@link command}, the command job alike. The
-    case for it is a GitHub App the build mints its `.commentToken(...)`
-    from: the Actions token may post a review and reply in its threads, but
+    pull-request job and, with a {@link command}, the command's review job
+    alike. The command's preflight job, which checks the commenter and is the
+    only job granted `actions: write`, never receives them. The case for it
+    is a GitHub App the build mints its `.commentToken(...)` from: the
+    Actions token may post a review and reply in its threads, but
     GitHub refuses it the mutation that resolves a thread, so a review
     that closes the threads it answers needs the App's token on the job that
     answers most of them, the pull-request job. Name secrets here only for a
     repository whose pull-request job you would hand them to: it executes the
     pull request's own build, so everyone who can push a branch can read what
-    it holds. Secrets for the command job alone go on
+    it holds. Secrets for the command's review job alone go on
     {@link ReviewCommandSettings.secrets}.
 
     Each is the build's parameter — its env name is read off it, so a rename
@@ -1057,6 +1211,53 @@ interface AiReviewWorkflowSpec
       command: (c) => c.text("@zuke-build review"),
     });
     ```
+  push?: ReviewPushMode
+    Which code the review a push starts runs — see {@link ReviewPushMode}.
+    Defaults to `"untrusted"`, the pull request's own checkout. GitHub only.
+
+    `"trusted"` makes the push-started review the one that can approve. It
+    listens on `pull_request_target` (opened, synchronize, reopened,
+    ready_for_review) and runs only for a pull request whose head is a branch
+    of this repository. It checks out the base branch — never the pull
+    request's head — runs that build, and reviews the pull request as data
+    through `ZUKE_REVIEW_PR`, exactly as the command's review does; so
+    {@link fetchBase} and {@link baseBranch} do not apply to it. It holds the
+    command's secrets too, the App key `.approve(...)` needs included. A fork's
+    pull request gets no push review; a maintainer's command reviews it.
+
+    It approves only when the command would admit both the pull request's
+    author and everyone who pushed to its branch: the same
+    {@link ReviewCommandSettings.role} and
+    {@link ReviewCommandSettings.users}, `"write"` without a command. For
+    anyone else, a bot included, the review still runs and reports, and the
+    approval waits for a command from someone the command admits.
+
+    It also makes a command's review the newest-wins run: an admitted command
+    that arrives while a review of the pull request is running or queued
+    cancels that review instead of queueing a second model run behind it, and
+    a push still cancels whatever review is in flight. The commenter is
+    checked in a job of its own first, outside the concurrency group, so a
+    refused command cancels nothing.
+
+    ```ts
+    aiReviewWorkflow({
+      reviewers: [this.security],
+      push: "trusted",
+      command: (c) => c.secrets(this.appId, this.appKey),
+    });
+    ```
+
+interface AiTasksApi
+  The tasks of {@link AiTasks}.
+
+  review(configure: Configure<ReviewSettings>): Promise<void>
+    Run the configured reviewers as peers of one target, in order. Throws when
+    a reviewer's gate trips, as the target it guards would fail.
+  preflight(configure: Configure<ReviewSettings>): Promise<void>
+    Run the reviewers' preflight: on a comment-started run, refuse a commenter
+    who may not start a review, and for an admitted command the generated
+    workflow lets stand in for the pull request's own review, re-run that
+    review and set the step's `rerun=true` output. A no-op on any other run.
 
 interface Assessment
   The structured result of a review.
@@ -1231,6 +1432,11 @@ type AgentRunner = (context: AgentContext) => Promise<AgentResult> | AgentResult
 type AssessmentType = "generic" | "security" | "secrets" | "correctness" | "license"
   The kind of review an assessment performs.
 
+type CliInstaller = () => Promise<string>
+  Installs the Claude Code CLI and resolves to the binary's path:
+  {@link ClaudeTasks.install} of the pinned release in production, a fake in
+  tests.
+
 type CommandRole = "read" | "triage" | "write" | "maintain" | "admin"
   A repository role a commenter may hold, as GitHub's collaborators API
   reports it (`role_name`) — see `ReviewCommandSettings.role`.
@@ -1253,8 +1459,24 @@ type EnvReader = (name: string) => string | undefined
 type GateRule = { kind: "score"; value: number; } | { kind: "severity"; value: Severity; }
   A configured rule for {@link "./reviewer.ts".Reviewer.failWhen}.
 
-type Provider = "claude" | "openai" | "gemini"
-  A supported model provider.
+type Provider = "claude" | "openai" | "gemini" | "claude-code"
+  A supported model provider. `claude`, `openai` and `gemini` call the vendor's
+  HTTP API with an API key; `claude-code` runs the Claude Code CLI with a
+  Claude subscription's token (`claude setup-token`) instead of API credits.
+
+type ReviewPushMode = "untrusted" | "trusted"
+  Which code the GitHub review a push starts runs, set by
+  {@link AiReviewWorkflowSpec.push}:
+
+  - `"untrusted"` (the default) — a `pull_request` job that runs the pull
+    request's own checkout and build. It holds the reviewers' keys and
+    {@link AiReviewWorkflowSpec.secrets}, never the command's own secrets,
+    so it cannot hold a GitHub App key and cannot approve.
+  - `"trusted"` — a `pull_request_target` job that runs the base branch's
+    checkout and build, never the pull request's, reviews the pull request
+    as data through `ZUKE_REVIEW_PR`, and holds the same secrets as the
+    command's review job, so a reviewer's `.approve(...)` applies on push.
+    Same-repository pull requests only: a fork's is never reviewed on push.
 
 type ReviewSecret = AnyParameter | string
   A repository secret named to a workflow: the build's parameter, or its name.
@@ -1283,6 +1505,10 @@ type RunScope = "local" | "ci" | "both"
 
 type Severity = "none" | "low" | "medium" | "high" | "critical"
   A severity level, ordered `none` < `low` < `medium` < `high` < `critical`.
+
+type ToolRunner = (settings: ToolSettings) => Promise<CommandOutput>
+  Runs a configured tool and returns its output: `settings.run()` in
+  production, a fake in tests (the seam that keeps them hermetic).
 ````
 
 </details>

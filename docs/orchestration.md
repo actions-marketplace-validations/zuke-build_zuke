@@ -127,11 +127,10 @@ class Release extends Build {
   instead of eating the whole `.timeout()` — so a workflow that silently never
   echoes the marker surfaces in ~a minute. The deadline is measured from the
   persisted dispatch time, so it holds across a suspend/resume.
-- **Result.** On completion the per-job conclusions
-  (`{ passed, jobs: [{ name,
-  conclusion, url }] }`) are written to the gate
-  target's state; a dependent reads them with
-  `readWorkflowResult(ctx.stateOf("<gate>"))` and branches on a failed suite.
+- **Result.** On completion the per-job conclusions (`{ passed, jobs: [{ name,
+  conclusion, url }] }`) are written to the gate target's state; a dependent
+  reads them with `readWorkflowResult(ctx.stateOf("<gate>"))` and branches on a
+  failed suite.
 - **Auth** uses `GH_TOKEN` / `GITHUB_TOKEN`; the GitHub API is an injectable
   transport, so it is testable without a real GitHub.
 
@@ -164,11 +163,11 @@ run-name: ${{ inputs.zuke_marker }} # the ENTIRE run-name; equality, not substri
   defined and has **no access to run state** (`ctx.state`) — it can read params
   but not a value an earlier target recorded in run state, so an input whose
   value is produced at run time needs a custom `WaitTrigger`.
-- **Strict run-name equality.** Marker correlation matches
-  `display_title === marker` — **exact equality, not substring**. A decorated
-  run-name like `run-name: E2E [${{ inputs.zuke_marker }}]` dispatches fine and
-  then never correlates, so the gate just times out. Echo the marker as the
-  workflow's _entire_ `run-name:`, or switch to `.correlate("created-window")`.
+- **Strict run-name equality.** Marker correlation matches `display_title ===
+  marker` — **exact equality, not substring**. A decorated run-name like
+  `run-name: E2E [${{ inputs.zuke_marker }}]` dispatches fine and then never
+  correlates, so the gate just times out. Echo the marker as the workflow's
+  _entire_ `run-name:`, or switch to `.correlate("created-window")`.
 
 ## What suspend does
 
@@ -213,15 +212,14 @@ Resuming:
 
 1. **Delivers the signal** (if any) into the record and transitions the run
    `suspended → running` with a **compare-and-swap, so exactly one resumer
-   wins**. A loser gets a clean `AlreadyResumedError`
-   (`run X was already
-   resumed by …`) and exits non-zero — safe to run the
-   same resume from a retrying cron.
+   wins**. A loser gets a clean `AlreadyResumedError` (`run X was already
+   resumed by …`) and exits non-zero — safe to run the same resume from a
+   retrying cron.
 2. **Re-instantiates the build**, re-resolves parameters from the record (CLI
-   may override non-secret ones; secrets re-resolve from the environment), and
-   **verifies the graph still matches** the suspended run — a changed graph
-   (added/removed/re-wired targets) is a hard error unless you pass
-   `--force-graph`.
+   may override non-secret ones; secrets re-resolve from the environment, and a
+   record's value for a secret parameter is ignored), and **verifies the graph
+   still matches** the suspended run — a changed graph (added/removed/re-wired
+   targets) is a hard error unless you pass `--force-graph`.
 3. **Re-runs only what hadn't succeeded.** Targets recorded `succeeded` are
    seeded as done and skipped; the wait re-evaluates its trigger (now satisfied)
    and the run continues — possibly suspending again at a later wait.
@@ -293,7 +291,7 @@ than it sounds: recovery does not merely _read_ a foreign run. A reap hands it
 back to `suspended`, a resume then runs **this** build's target bodies against
 that record, and a settlement runs this build's compensations.
 
-The dangerous case is not two unrelated builds — it is one `zuke.ts` templated
+The dangerous case is not two unrelated builds — it is one `build.ts` templated
 across a dozen services. Same class name, same target names, same graph, and
 only the bodies differ. Every shape-based check passes.
 
@@ -467,10 +465,14 @@ What a cancellation does:
   that never ran reads `undefined`. `ctx.plan()` is the whole run's plan, so a
   compensation appears in it exactly when it is also a target in the graph.
 - **A live run stops.** Cancelling a run another process is executing flips it
-  to `cancelling`; the owner observes that on its next state write and aborts —
-  its in-flight `$` commands get SIGTERM through the ambient signal, releasing
-  the locks they held. (A body that ignores its `ctx.signal` runs to completion,
-  so pass `ctx.signal` to long shell commands.)
+  to `cancelling`; the owner notices within one
+  [status poll](./run-context.md#cancellation) of its own record (sooner if it
+  writes state first), and aborts — its in-flight `$` commands, and what they
+  started, get SIGTERM through the ambient signal; a `catch` in the body that
+  cleans up runs there, and the run's locks are released once the bodies have
+  stopped. `zuke cancel` and `cancel_run` say so when they leave that work to
+  the owner. (A body that ignores its `ctx.signal` runs to completion, so pass
+  `ctx.signal` to long shell commands.)
 - **Cleanup is maximal.** A compensation that throws is recorded but does
   **not** stop the walk — every other compensation still runs. The failures are
   reported and land in the run's audit trail.
@@ -510,13 +512,13 @@ its inner items' `.onCancel()` run, matched by the same nested
 
 > **In-flight items and out-of-process cancel.** An out-of-process `zuke cancel`
 > compensates an item that was still **running** from the run record's snapshot.
-> The owning process aborts a live body only when it next writes state (a
-> `ctx.state.set(...)` checkpoint, or a `.lock()` heartbeat), so a body doing
-> one long uninterrupted command may keep running while its compensation begins
-> — the two can briefly overlap. Have item bodies **checkpoint via
-> `ctx.state.set(...)`** (or hold a `.lock()`) so a cancel propagates promptly
-> and closes that window; an in-process cancel (Ctrl-C) has no such window,
-> since bodies are aborted and settled before the walk runs.
+> The owning process re-reads its record on the
+> [status poll](./run-context.md#cancellation), so a live body's `$` commands
+> are aborted within one interval of the cancel, and its compensation can
+> overlap the body's tail for up to that long. A `ctx.state.set(...)` checkpoint
+> notices the cancel at once and narrows the window further; an in-process
+> cancel (Ctrl-C) has no window at all, since bodies are aborted and settled
+> before the walk runs.
 
 ### A failure that rolls back — `.onFailure()`
 
@@ -582,9 +584,9 @@ What it guarantees:
 - **It works across a resume.** A check that fails after `zuke resume` rolls
   back targets an earlier process ran, from the state they recorded.
 - **A dry run never cancels.** It has no record, so there is nothing to undo.
-- **The audit trail names the cause.** The run's `cancel` event reads
-  `…; cancelled because verify failed`, so it is never mistaken for an
-  operator's cancel.
+- **The audit trail names the cause.** The run's `cancel` event reads `…;
+  cancelled because verify failed`, so it is never mistaken for an operator's
+  cancel.
 - **Every failure counts.** A `LockConflictError`, an `onlyWhen` or `cacheKey`
   that throws, and a failed validation are all the target failing. On a
   cancelling target, losing a lock race therefore rolls back what ran before it.

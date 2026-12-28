@@ -11,10 +11,8 @@
  * is needed.
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import { Build, target } from "../../packages/core/mod.ts";
 import { CommandOutput } from "../../packages/core/src/shell.ts";
 import {
@@ -23,7 +21,7 @@ import {
   azureMonitor,
 } from "../../packages/az/mod.ts";
 import { canary } from "../../packages/canary/mod.ts";
-import { FakePlatform } from "../../packages/canary/tests/_platform.ts";
+import { FakePlatform } from "../support/canary/_platform.ts";
 import { runCli, withoutMaskDirectives, withStateDir } from "./_harness.ts";
 
 /** The per-minute totals the fake Azure Monitor answers with; set per test. */
@@ -77,7 +75,7 @@ class Gate extends Build {
     });
 }
 
-Deno.test("a build gates on an Azure Monitor metric read through AzTasks", async () => {
+test("a build gates on an Azure Monitor metric read through AzTasks", async () => {
   calls = [];
   // The fake answers under `total` whatever was asked, so the gate reads
   // Count from a key the answer does not carry: no data, which is 0.
@@ -102,7 +100,7 @@ class TotalGate extends Build {
     });
 }
 
-Deno.test("the metric gate fails a build over its limit", async () => {
+test("the metric gate fails a build over its limit", async () => {
   totals = [1, 0, 1];
   const passed = await runCli(TotalGate, ["gate"]);
   assertEquals(passed.code, 0, passed.err);
@@ -126,13 +124,14 @@ class Leaky extends Build {
     });
 }
 
-Deno.test("a secret read through AzTasks is masked in the build's output", async () => {
+test("a secret read through AzTasks is masked in the build's output", async () => {
   calls = [];
   const { code, out, err } = await runCli(Leaky, ["leak"]);
   assertEquals(code, 1);
   assertStringIncludes(out + err, "could not connect with");
-  // Under Actions the raw value is printed in `::add-mask::` on purpose, so
-  // the runner censors it; everything else must not carry it.
+  // Under Actions the run's redactor prints the raw value in `::add-mask::`
+  // as the wrapper registers it, on purpose, so the runner censors it in a
+  // child's own output too; everything else must not carry it.
   assertEquals(withoutMaskDirectives(out + err).includes(SECRET), false);
   assertEquals(calls[0].slice(1, 4), ["keyvault", "secret", "show"]);
 });
@@ -151,16 +150,18 @@ class Deploy extends Build {
       abort: (ctx) => platform.abort(ctx),
     })
       .steps(10)
-      .analysis(azureMonitor((m) =>
-        m.name("canary failures").resource(APP).metric("requests/failed")
-          .aggregation("Total").dimension("cloud/roleName", "api-canary")
-          .window("5m").max(5).missingDataAs(0)
-          .az((a) => a.subscription("prod").runner(fakeAz))
-      ))
+      .analysis(
+        azureMonitor((m) =>
+          m.name("canary failures").resource(APP).metric("requests/failed")
+            .aggregation("Total").dimension("cloud/roleName", "api-canary")
+            .window("5m").max(5).missingDataAs(0)
+            .az((a) => a.subscription("prod").runner(fakeAz))
+        ),
+      )
   );
 }
 
-Deno.test("canary's azureMonitor analysis promotes a healthy candidate", async () => {
+test("canary's azureMonitor analysis promotes a healthy candidate", async () => {
   platform = new FakePlatform();
   calls = [];
   totals = [0, 1, 0];
@@ -177,7 +178,7 @@ Deno.test("canary's azureMonitor analysis promotes a healthy candidate", async (
   });
 });
 
-Deno.test("canary's azureMonitor analysis rolls an unhealthy candidate back", async () => {
+test("canary's azureMonitor analysis rolls an unhealthy candidate back", async () => {
   platform = new FakePlatform();
   totals = [9];
   await withStateDir(async () => {

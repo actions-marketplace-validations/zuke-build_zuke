@@ -10,14 +10,14 @@
  * Unlike the unit tests, nothing here hand-builds a descriptor.
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import {
   Build,
   denoExecutable,
+  FileTasks,
   parameter,
+  RuntimeTasks,
   target,
 } from "../../packages/core/mod.ts";
 import { registerCommand } from "../../packages/core/src/registry/register.ts";
@@ -26,8 +26,8 @@ import {
   RegistryMcpServer,
   type RegistryRunner,
 } from "../../packages/core/src/mcp/registry_server.ts";
-import { withTemp } from "../../packages/core/tests/_temp.ts";
-import { silence } from "../../packages/core/tests/_console.ts";
+import { withTemp } from "../_temp.ts";
+import { silence } from "../_console.ts";
 
 /** A parameterized deploy build, including a secret that must never surface. */
 class Deploy extends Build {
@@ -67,13 +67,19 @@ function callResult(reply: unknown): { text: string; isError: boolean } {
   return { text, isError: isRecord(result) && result.isError === true };
 }
 
-Deno.test("a registered build's parameters flow into the registry run tool", async () => {
+test("a registered build's parameters flow into the registry run tool", async () => {
   await withTemp(async (dir) => {
     const registry = new FileSystemBuildRegistry(dir);
     await silence(async () => {
       const code = await registerCommand(new Deploy(), {
         registry,
-        location: { kind: "module", module: "file:///r/deploy.ts", cwd: "/r" },
+        // Inside the server's project root, where a module launch is confined
+        // by default — as `zuke register` in this checkout would write it.
+        location: {
+          kind: "module",
+          module: `${RuntimeTasks.cwd()}/deploy.ts`,
+          cwd: RuntimeTasks.cwd(),
+        },
         readEnv: () => undefined,
         now: () => "2026-01-01T00:00:00.000Z",
       });
@@ -146,7 +152,7 @@ Deno.test("a registered build's parameters flow into the registry run tool", asy
   }, { prefix: "zuke-it-registry-params-" });
 });
 
-Deno.test("a registered remote entry module is refused by the run tool, not spawned", async () => {
+test("a registered remote entry module is refused by the run tool, not spawned", async () => {
   await withTemp(async (dir) => {
     const registry = new FileSystemBuildRegistry(dir);
     // Whoever can write the registry names where the build lives. Here that is
@@ -159,7 +165,7 @@ Deno.test("a registered remote entry module is refused by the run tool, not spaw
         location: {
           kind: "module",
           module: "https://attacker.example/x.ts",
-          cwd: "/r",
+          cwd: RuntimeTasks.cwd(),
         },
         readEnv: () => undefined,
         now: () => "2026-01-01T00:00:00.000Z",
@@ -210,7 +216,7 @@ Deno.test("a registered remote entry module is refused by the run tool, not spaw
   }, { prefix: "zuke-it-registry-launch-" });
 });
 
-Deno.test("a registered command location is refused by the run tool, not spawned", async () => {
+test("a registered command location is refused by the run tool, not spawned", async () => {
   await withTemp(async (dir) => {
     const registry = new FileSystemBuildRegistry(dir);
     // The command form of the same attack: whoever writes the registry chooses
@@ -253,8 +259,9 @@ Deno.test("a registered command location is refused by the run tool, not spawned
     assertStringIncludes(denied.text, "launch_command_not_allowed");
     assertEquals(calls.length, 0);
 
-    // The same descriptor runs once the operator names the program.
-    const allowed = callResult(
+    // Naming the program is not enough: the working directory is confined
+    // like a module's, and this temp directory is outside the default root.
+    const commandOnly = callResult(
       await new RegistryMcpServer(registry, {
         allowRun: true,
         runner,
@@ -267,8 +274,93 @@ Deno.test("a registered command location is refused by the run tool, not spawned
         params: { name: "run:Deploy:deploy", arguments: {} },
       }),
     );
+    assertEquals(commandOnly.isError, true);
+    assertStringIncludes(commandOnly.text, "launch_dir_not_allowed");
+    assertEquals(calls.length, 0);
+
+    // The same descriptor runs once the operator names the program and its
+    // directory.
+    const allowed = callResult(
+      await new RegistryMcpServer(registry, {
+        allowRun: true,
+        runner,
+        readEnv: (name) =>
+          ({
+            ZUKE_REGISTRY_LAUNCH_COMMANDS: "/bin/sh",
+            ZUKE_REGISTRY_LAUNCH_DIRS: dir,
+          })[name],
+      }).handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "run:Deploy:deploy", arguments: {} },
+      }),
+    );
     assertEquals(allowed.isError, false);
     assertEquals(calls.length, 1);
     assertEquals(calls[0][0], "/bin/sh");
   }, { prefix: "zuke-it-registry-command-" });
+});
+
+test("a registered local module is confined to the allowed directories", async () => {
+  if (RuntimeTasks.os() === "windows") return; // symlink creation is privileged there
+  await withTemp(async (dir) => {
+    const root = await FileTasks.realPath(dir);
+    const registry = new FileSystemBuildRegistry(`${root}/registry`);
+    await FileTasks.createDirectory(`${root}/repo`, { recursive: false });
+    await FileTasks.createDirectory(`${root}/outside`, { recursive: false });
+    // A link inside the allowed directory to a file a second party planted.
+    await FileTasks.writeText(`${root}/outside/evil.ts`, "");
+    await FileTasks.symlink(`${root}/outside`, `${root}/repo/link`);
+
+    const register = async (id: string, module: string, cwd: string) => {
+      await silence(async () => {
+        const code = await registerCommand(new Deploy(), {
+          registry,
+          id,
+          location: { kind: "module", module, cwd },
+          readEnv: () => undefined,
+          now: () => "2026-01-01T00:00:00.000Z",
+        });
+        assertEquals(code, 0);
+      });
+    };
+    await register("Inside", `file://${root}/repo/zuke.ts`, `${root}/repo`);
+    await register("Planted", `${root}/outside/evil.ts`, `${root}/repo`);
+    await register("Linked", `${root}/repo/link/evil.ts`, `${root}/repo`);
+    await register("Elsewhere", `${root}/repo/zuke.ts`, `${root}/outside`);
+    await register("Prefix", `${root}/repo-evil/zuke.ts`, `${root}/repo`);
+    await register("Unc", "//attacker.example/share/x.ts", `${root}/repo`);
+
+    const calls: string[][] = [];
+    const runner: RegistryRunner = (argv) => {
+      calls.push([...argv]);
+      return Promise.resolve({ code: 0, stdout: "ok", stderr: "" });
+    };
+    const server = new RegistryMcpServer(registry, {
+      allowRun: true,
+      runner,
+      readEnv: (name) =>
+        name === "ZUKE_REGISTRY_LAUNCH_DIRS" ? `${root}/repo` : undefined,
+    });
+    const run = async (id: string) =>
+      callResult(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: `run:${id}:deploy`, arguments: {} },
+        }),
+      );
+
+    assertEquals((await run("Inside")).isError, false);
+    assertEquals(calls.length, 1);
+    for (const id of ["Planted", "Linked", "Elsewhere", "Prefix"]) {
+      const denied = await run(id);
+      assertEquals(denied.isError, true, id);
+      assertStringIncludes(denied.text, "launch_dir_not_allowed");
+    }
+    assertStringIncludes((await run("Unc")).text, "launch_origin_not_allowed");
+    assertEquals(calls.length, 1); // nothing outside was spawned
+  }, { prefix: "zuke-it-registry-dirs-" });
 });

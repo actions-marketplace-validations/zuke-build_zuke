@@ -22,12 +22,17 @@
  * @module
  */
 
+import process from "node:process";
+import { isFileSync, statSync } from "./fs.ts";
 import { Command, CommandError, type CommandOutput } from "./shell.ts";
 import { checkMaxCapturedBytes } from "./capture.ts";
+import type { WriteSettings } from "./file_settings.ts";
 import { ambientRedactor } from "./ambient_redactor.ts";
 import { type AbsolutePath, absolutePath, type PathLike } from "./path.ts";
 import { secretsInOutput } from "./secret_output.ts";
 import { SecretOutputSettings } from "./secret_output_settings.ts";
+import { isNotFound } from "./internal.ts";
+import { type HostOs, hostOs } from "./host.ts";
 
 export type { PathLike };
 export { SecretOutputSettings };
@@ -59,20 +64,11 @@ interface NodeBinLookup {
 function envResolution(): ToolResolution | null {
   let value: string | undefined;
   try {
-    value = Deno.env.get("ZUKE_TOOL_RESOLUTION");
+    value = process.env.ZUKE_TOOL_RESOLUTION;
   } catch {
     return null; // no --allow-env: behave as if unset
   }
   return value === "node_modules" || value === "path" ? value : null;
-}
-
-/** Whether `path` names an existing file (following symlinks). */
-function isFile(path: string): boolean {
-  try {
-    return Deno.statSync(path).isFile;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -85,7 +81,7 @@ function isFile(path: string): boolean {
 function findNodeModulesBin(
   tool: string,
   cwd: string,
-  os: typeof Deno.build.os,
+  os: HostOs,
 ): NodeBinLookup {
   const key = `${os}\0${tool}\0${cwd}`;
   const cached = NODE_BIN_MEMO.get(key);
@@ -97,14 +93,14 @@ function findNodeModulesBin(
   const names = os === "windows" ? [`${tool}.cmd`, `${tool}.bat`] : [tool];
   let dir = /^(\/|[A-Za-z]:)/.test(cwd)
     ? absolutePath(cwd)
-    : absolutePath(Deno.cwd(), cwd);
+    : absolutePath(process.cwd(), cwd);
   let sawNodeModules = false;
   while (true) {
     const binDir = dir("node_modules", ".bin");
     if (existsDir(dir("node_modules").path)) sawNodeModules = true;
     for (const name of names) {
       const candidate = binDir(name);
-      if (isFile(candidate.path)) {
+      if (isFileSync(candidate.path)) {
         return remember(key, { bin: candidate.path, sawNodeModules: true });
       }
     }
@@ -117,7 +113,7 @@ function findNodeModulesBin(
 /** Whether `path` names an existing directory. */
 function existsDir(path: string): boolean {
   try {
-    return Deno.statSync(path).isDirectory;
+    return statSync(path).isDirectory;
   } catch {
     return false;
   }
@@ -133,10 +129,11 @@ function remember(key: string, lookup: NodeBinLookup): NodeBinLookup {
 export class ToolNotFoundError extends Error {
   /** The error name. */
   override name = "ToolNotFoundError";
+  /** The binary that could not be resolved. */
+  readonly tool: string;
   /** Build the error naming the tool binary that could not be found. */
   constructor(
-    /** The binary that could not be resolved. */
-    readonly tool: string,
+    tool: string,
     /**
      * Whether a `node_modules` directory was seen during resolution but lacked
      * the binary — when `true`, the message suggests `npm ci` / `toolchain()`.
@@ -151,6 +148,7 @@ export class ToolNotFoundError extends Error {
             `"${tool}" — run \`npm ci\`, or provision it via toolchain().`
           : ""),
     );
+    this.tool = tool;
   }
 }
 
@@ -168,7 +166,7 @@ export class ToolNotFoundError extends Error {
  */
 export function shimFallbackArgv(
   argv: ReadonlyArray<string>,
-  os: typeof Deno.build.os,
+  os: HostOs,
 ): string[] | null {
   return os === "windows" ? ["cmd", "/c", ...argv] : null;
 }
@@ -186,7 +184,7 @@ export function shimFallbackArgv(
  */
 export function windowsCmdShim(
   argv: ReadonlyArray<string>,
-  os: typeof Deno.build.os,
+  os: HostOs,
 ): string[] {
   const first = argv[0];
   return os === "windows" && first !== undefined && /\.(cmd|bat)$/i.test(first)
@@ -208,8 +206,8 @@ export abstract class ToolSettings {
    * which on Windows means looking for the `.cmd` shim rather than the bare
    * name.
    *
-   * In production this is always `Deno.build.os`. It is exposed as a public
-   * field — rather than read from `Deno.build.os` inline — so that tests can
+   * In production this is always the running host's. It is exposed as a public
+   * field — rather than read inline — so that tests can
    * pin a specific platform without spawning a subprocess or touching the
    * environment:
    *
@@ -221,7 +219,7 @@ export abstract class ToolSettings {
    * The trailing underscore signals an internal test seam: do not rely on this
    * field in production code.
    */
-  os_: typeof Deno.build.os = Deno.build.os;
+  os_: HostOs = hostOs();
 
   /**
    * Register `value` with the run's redactor, so every rendered form of this
@@ -237,6 +235,9 @@ export abstract class ToolSettings {
    * settings — the wrapper is what knows which of its fields is a credential.
    * A build marks its own values by declaring them with
    * {@link "./params.ts".parameter} and `.secret()`, which is the same redactor.
+   * Under GitHub Actions, on the real console, registering a value also prints
+   * `::add-mask::` for it, as a `.secret()` parameter's value is, so the runner
+   * masks it in a later command's own output as well.
    *
    * Does nothing outside a run, where there is no redactor to register with —
    * a wrapper used standalone in a script still works, it simply has nothing
@@ -315,6 +316,10 @@ export abstract class ToolSettings {
   #toolPath?: string;
   #resolution?: ToolResolution;
   #extraArgs: string[] = [];
+  #stdoutFile?: {
+    readonly path: PathLike;
+    readonly configure?: Configure<WriteSettings>;
+  };
 
   /** The binary to spawn when {@link toolPath} is not set. */
   protected abstract defaultTool(): string;
@@ -429,6 +434,24 @@ export abstract class ToolSettings {
     return this;
   }
 
+  /**
+   * Write the tool's stdout to the file at `path`, as the shell's `tool >
+   * path` does: byte for byte, neither echoed nor captured, so the output's
+   * `stdout` is empty. `(s) => s.append()` adds to the file, as `>>` does. The
+   * file is opened before the tool starts; a relative `path` resolves against
+   * the build's working directory, not {@link cwd}. See
+   * {@link "./shell.ts".Command.stdoutToFile}.
+   *
+   * ```ts
+   * await CmdTasks.exec("marked-man", (s) =>
+   *   s.args("man/marked.1.md").stdoutToFile("man/marked.1"));
+   * ```
+   */
+  stdoutToFile(path: PathLike, configure?: Configure<WriteSettings>): this {
+    this.#stdoutFile = { path, configure };
+    return this;
+  }
+
   /** Override the binary to run (e.g. an absolute path to the tool). */
   toolPath(path: PathLike): this {
     this.#toolPath = String(path);
@@ -496,7 +519,7 @@ export abstract class ToolSettings {
     if (this.#effectiveResolution() !== "node_modules") {
       return { argv: base, sawNodeModules: false };
     }
-    const cwd = this.#cwd ?? Deno.cwd();
+    const cwd = this.#cwd ?? process.cwd();
     const { bin, sawNodeModules } = findNodeModulesBin(
       this.defaultTool(),
       cwd,
@@ -519,6 +542,9 @@ export abstract class ToolSettings {
     }
     const input = this.stdinInput();
     if (input !== undefined) command.stdin(input);
+    if (this.#stdoutFile !== undefined) {
+      command.stdoutToFile(this.#stdoutFile.path, this.#stdoutFile.configure);
+    }
     return command;
   }
 
@@ -553,7 +579,7 @@ export abstract class ToolSettings {
     try {
       return await this.#execute(argv);
     } catch (error) {
-      if (error instanceof Deno.errors.NotFound) {
+      if (isNotFound(error)) {
         throw new ToolNotFoundError(tool, sawNodeModules);
       }
       throw error;

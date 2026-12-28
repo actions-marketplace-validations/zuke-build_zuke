@@ -34,6 +34,12 @@
  * @module
  */
 
+import { assertBuildFileName, BUILD_FILE } from "./build_file.ts";
+import {
+  bashFetchVerified,
+  LICENSE_HEADER,
+  pwshFetchVerified,
+} from "./launcher_shared.ts";
 import {
   DENO_PIN,
   type DenoPin,
@@ -56,21 +62,40 @@ export function noLockNotice(dash: string): string {
     "verification so Deno can write one.";
 }
 
+/**
+ * The line a build on Deno prints from its launcher, or from the CLI when it
+ * runs the build itself: how long Deno support is confirmed, and the command
+ * that moves the project to Node. `dash` as for {@link noLockNotice}.
+ */
+export function denoSupportNotice(dash: string): string {
+  return `zuke: builds on Deno are supported until October 2027 ${dash} run ` +
+    "zuke setup --runtime node to move this project to Node.";
+}
+
 export interface LauncherOptions {
   /**
    * Bootstrap a pinned, checksum-verified Deno when none is on `PATH`
    * (`true`), or require one and fail closed when it is missing (`false`).
    */
   bootstrapDeno: boolean;
+  /**
+   * The build file the launcher runs, when the project's `zuke.json` names
+   * one. Omitted: `zuke.ts`.
+   */
+  buildFile?: string;
 }
+
+/** The build file a launcher with `options` runs, checked before it is written into a script. */
+function buildFileOf(options: LauncherOptions): string {
+  return assertBuildFileName(options.buildFile ?? BUILD_FILE);
+}
+
+/** The line a plain Deno launcher carries, which `zuke upgrade --engine` keeps a launcher plain by. */
+export const PLAIN_DENO_LAUNCHER = "# Requires Deno:";
 
 /** The URL the plain launchers point at when Deno is missing. */
 export const DENO_INSTALL_DOCS =
   "https://docs.deno.com/runtime/getting_started/installation/";
-
-/** The MIT notice every generated launcher opens with (after its shebang). */
-const LICENSE_HEADER = `# Copyright (c) 2026 the Zuke contributors
-# SPDX-License-Identifier: MIT`;
 
 /* cspell:disable */
 
@@ -86,8 +111,8 @@ function bootstrapEnvDocs(pin: DenoPin, dash: string): string {
 #                  known-good version (see below) for reproducible and more
 #                  predictable installs. An override must name an exact release
 #                  tag (e.g. ${
-    denoReleaseTag(pin)
-  }) ${dash} "latest" is rejected, because a moving
+  denoReleaseTag(pin)
+}) ${dash} "latest" is rejected, because a moving
 #                  target has no checksum to pin ${dash} and is only installed if
 #                  DENO_SHA256 also supplies the matching per-platform checksum
 #                  (see below); this launcher never downloads an unverified
@@ -101,8 +126,8 @@ function bootstrapEnvDocs(pin: DenoPin, dash: string): string {
 function checksumProvenance(pin: DenoPin, versionVar: string): string {
   return `# SHA-256 of each \`deno-<target>.zip\` release asset, from
 # https://github.com/denoland/deno/releases/tag/${
-    denoReleaseTag(pin)
-  } (GitHub's own reported
+  denoReleaseTag(pin)
+} (GitHub's own reported
 # asset \`digest\`, cross-checked by downloading and hashing the artifact).
 # Bump *together* with ${versionVar}: this file is generated from
 # @zuke/cli's deno_pin.ts, so change the pin there and regenerate.`;
@@ -142,8 +167,8 @@ else
       echo "zuke: DENO_VERSION=latest is not supported: this launcher verifies the" >&2
       echo "      download against a pinned SHA-256, and \\"latest\\" has no fixed hash." >&2
       echo "      Set DENO_VERSION to an exact release tag (e.g. ${
-    denoReleaseTag(pin)
-  }) plus DENO_SHA256" >&2
+        denoReleaseTag(pin)
+      }) plus DENO_SHA256" >&2
       echo "      with that release's deno-<target>.zip hash, or unset DENO_VERSION to" >&2
       echo "      install the verified default $DEFAULT_DENO_VERSION." >&2
       exit 1
@@ -192,43 +217,7 @@ else
 
   asset="deno-\${target}.zip"
   download_url="https://github.com/denoland/deno/releases/download/\${deno_version}/\${asset}"
-  work_dir="$(mktemp -d)"
-  trap 'rm -rf "$work_dir"' EXIT
-  archive="$work_dir/$asset"
-
-  # The download fetches over the network, which is occasionally flaky (e.g. a
-  # transient 5xx from the CDN). Retry a few times with backoff so a blip
-  # doesn't fail the whole run.
-  download_deno() {
-    curl -fsSL -o "$archive" "$download_url"
-  }
-  attempt=1
-  max_attempts=4
-  until download_deno; do
-    if [ "$attempt" -ge "$max_attempts" ]; then
-      echo "zuke: failed to download Deno after $max_attempts attempts." >&2
-      exit 1
-    fi
-    delay=$((attempt * 3))
-    echo "zuke: Deno download failed (attempt $attempt/$max_attempts); retrying in \${delay}s..." >&2
-    sleep "$delay"
-    attempt=$((attempt + 1))
-  done
-
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha256="$(sha256sum "$archive" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual_sha256="$(shasum -a 256 "$archive" | awk '{print $1}')"
-  else
-    echo "zuke: neither sha256sum nor shasum is available to verify the download." >&2
-    exit 1
-  fi
-  if [ "$actual_sha256" != "$expected_sha256" ]; then
-    echo "zuke: checksum mismatch for $asset:" >&2
-    echo "      expected $expected_sha256" >&2
-    echo "      got      $actual_sha256" >&2
-    exit 1
-  fi
+${bashFetchVerified("Deno")}
 
   mkdir -p "$deno_install/bin"
   unzip -oq "$archive" -d "$deno_install/bin"
@@ -265,13 +254,14 @@ ${arms}
 }
 
 /**
- * The bash launcher (`./zuke`). Runs `zuke.ts` with the Deno on `PATH`, or
+ * The bash launcher (`./zuke`). Runs the build file with the Deno on `PATH`, or
  * with the one it bootstraps first (see the module docs for the variants).
  */
 export function launcherBash(
   options: LauncherOptions,
   pin: DenoPin = DENO_PIN,
 ): string {
+  const build = buildFileOf(options);
   const purpose = options.bootstrapDeno
     ? `# Zuke bootstrap launcher — a \`./build.sh\`-style entry point for Deno.
 #
@@ -280,16 +270,16 @@ export function launcherBash(
 #   ./zuke --list        # list every target
 #
 # Ensures Deno is available (installing it on first use if missing), then runs
-# the project's build file (zuke.ts). No global install required.
+# the project's build file (${build}). No global install required.
 #
 ${bootstrapEnvDocs(pin, "—")}`
-    : `# Zuke launcher — runs the project's build file (zuke.ts) with the Deno on PATH.
+    : `# Zuke launcher — runs the project's build file (${build}) with the Deno on PATH.
 #
 #   ./zuke               # run the default target
 #   ./zuke <target>      # run one target and its prerequisites
 #   ./zuke --list        # list every target
 #
-# Requires Deno: ${DENO_INSTALL_DOCS}`;
+${PLAIN_DENO_LAUNCHER} ${DENO_INSTALL_DOCS}`;
   const pinBlock = options.bootstrapDeno ? `\n${bashPin(pin)}` : "";
   return `#!/usr/bin/env bash
 ${LICENSE_HEADER}
@@ -302,88 +292,16 @@ cd "$dir"
 
 ${bashResolveDeno(options, pin)}
 
-${bashEngineRun()}
 # The first run has no lockfile to verify against, so let Deno write one; from
 # then on --frozen fails the build if the module graph changed. Say so when
 # skipping, so a deleted lockfile downgrades verification visibly instead of
 # silently.
+echo "${denoSupportNotice("—")}" >&2
 if [ -f deno.lock ]; then
-  exec "$deno_bin" run -A --frozen zuke.ts "$@"
+  exec "$deno_bin" run -A --frozen ${build} "$@"
 else
   echo "${noLockNotice("—")}" >&2
-  exec "$deno_bin" run -A zuke.ts "$@"
-fi
-`;
-}
-
-/** The field of `zuke.json` naming the `@zuke/engine` release that runs a build with no `zuke.ts`. */
-export const ENGINE_FIELD = "engine";
-
-/**
- * The launchers' message when a root has neither a `zuke.ts` nor an engine
- * version. Single quotes inside, so it sits verbatim in a double-quoted shell
- * or PowerShell string with no escaping to get wrong.
- */
-export function noEngineNotice(): string {
-  return `zuke: no zuke.ts here, and zuke.json names no '${ENGINE_FIELD}' ` +
-    `version to run its 'sdk' build with`;
-}
-
-/**
- * What an `engine` value must look like: one exact release, as a POSIX
- * extended regular expression that bash, PowerShell and JavaScript all read
- * the same way. A range would float the engine between runs.
- */
-export const ENGINE_VERSION_ERE =
-  "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$";
-
-/**
- * The JavaScript the bash launcher runs under `deno eval` to read the field:
- * the string value of `engine` in `zuke.json`, or nothing when it is absent,
- * not a string, or the file is not there to read.
- */
-export const ENGINE_READ =
-  `const c = JSON.parse(Deno.readTextFileSync("zuke.json")); ` +
-  `Deno.stdout.writeSync(new TextEncoder().encode(` +
-  `typeof c.${ENGINE_FIELD} === "string" ? c.${ENGINE_FIELD} : ""))`;
-
-/**
- * The launchers' message when the engine field is not an exact version.
- * `value` is the text as read, or a shell variable the script expands.
- */
-export function badEngineNotice(value: string): string {
-  return `zuke: zuke.json names '${ENGINE_FIELD}': '${value}', which is not ` +
-    `an exact version like 1.2.3`;
-}
-
-/**
- * The bash launcher's engine branch: a root with no `zuke.ts` describes, in
- * `zuke.json`, a build another SDK hosts, and the launcher runs the
- * `@zuke/engine` release that file names. The lockfile notice is not printed
- * here: such a project has no Deno config for Deno to write a lock into.
- */
-function bashEngineRun(): string {
-  return `# No build file: zuke.json describes a build another SDK hosts, run by the
-# @zuke/engine release it names. The lock is named explicitly, since Deno looks
-# for one only beside a Deno config, which such a project has no reason to
-# keep; with no lock there is none to write, so no notice either.
-if [ ! -f zuke.ts ]; then
-  # Read with the Deno just resolved, so the field is parsed as JSON here
-  # exactly as the PowerShell launcher and the zuke command parse it.
-  engine_version="$("$deno_bin" eval '${ENGINE_READ}' 2>/dev/null || true)"
-  if [ -z "$engine_version" ]; then
-    echo "${noEngineNotice()}" >&2
-    exit 1
-  fi
-  engine_version_pattern='${ENGINE_VERSION_ERE}'
-  if ! [[ "$engine_version" =~ $engine_version_pattern ]]; then
-    echo "${badEngineNotice("$engine_version")}" >&2
-    exit 1
-  fi
-  if [ -f deno.lock ]; then
-    exec "$deno_bin" run -A --lock=deno.lock --frozen "jsr:@zuke/engine@$engine_version" "$@"
-  fi
-  exec "$deno_bin" run -A "jsr:@zuke/engine@$engine_version" "$@"
+  exec "$deno_bin" run -A ${build} "$@"
 fi
 `;
 }
@@ -412,7 +330,7 @@ function Resolve-Deno {
 
 $deno = Resolve-Deno
 if (-not $deno) {
-  Write-Host "zuke: Deno not found - installing it now..."
+  [Console]::Error.WriteLine("zuke: Deno not found - installing it now...")
 
   $denoVersion = if ($env:DENO_VERSION) { $env:DENO_VERSION } else { $DefaultDenoVersion }
   if ($denoVersion -eq "latest") {
@@ -421,8 +339,8 @@ if (-not $deno) {
     throw "zuke: DENO_VERSION=latest is not supported: this launcher verifies the " +
       "download against a pinned SHA-256, and ""latest"" has no fixed hash. Set " +
       "DENO_VERSION to an exact release tag (e.g. ${
-    denoReleaseTag(pin)
-  }) plus DENO_SHA256 with that " +
+        denoReleaseTag(pin)
+      }) plus DENO_SHA256 with that " +
       "release's deno-<target>.zip hash, or unset DENO_VERSION to install the " +
       "verified default $DefaultDenoVersion."
   }
@@ -460,28 +378,7 @@ if (-not $deno) {
   New-Item -ItemType Directory -Path $workDir | Out-Null
   $archive = Join-Path $workDir $asset
   try {
-    # The download fetches over the network, which is occasionally flaky (e.g.
-    # a transient 5xx from the CDN). Retry a few times with backoff so a blip
-    # doesn't fail the whole run.
-    $maxAttempts = 4
-    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-      try {
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $archive
-        break
-      } catch {
-        if ($attempt -ge $maxAttempts) {
-          throw "zuke: failed to download Deno after $maxAttempts attempts: $_"
-        }
-        $delay = $attempt * 3
-        Write-Host "zuke: Deno download failed (attempt $attempt/$maxAttempts); retrying in \${delay}s..."
-        Start-Sleep -Seconds $delay
-      }
-    }
-
-    $actualSha256 = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualSha256 -ne $expectedSha256.ToLowerInvariant()) {
-      throw "zuke: checksum mismatch for \${asset}: expected $expectedSha256, got $actualSha256"
-    }
+${pwshFetchVerified("Deno")}
 
     $binDir = Join-Path $env:DENO_INSTALL "bin"
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
@@ -526,6 +423,7 @@ export function launcherPwsh(
   options: LauncherOptions,
   pin: DenoPin = DENO_PIN,
 ): string {
+  const build = buildFileOf(options);
   const purpose = options.bootstrapDeno
     ? `# Zuke bootstrap launcher (PowerShell) - a \`.\\build.ps1\`-style entry point.
 #
@@ -534,16 +432,16 @@ export function launcherPwsh(
 #   .\\zuke.ps1 --list        # list every target
 #
 # Ensures Deno is available (installing it on first use if missing), then runs
-# the project's build file (zuke.ts). No global install required.
+# the project's build file (${build}). No global install required.
 #
 ${bootstrapEnvDocs(pin, "-")}`
-    : `# Zuke launcher (PowerShell) - runs the project's build file (zuke.ts) with the Deno on PATH.
+    : `# Zuke launcher (PowerShell) - runs the project's build file (${build}) with the Deno on PATH.
 #
 #   .\\zuke.ps1               # run the default target
 #   .\\zuke.ps1 <target>      # run one target and its prerequisites
 #   .\\zuke.ps1 --list        # list every target
 #
-# Requires Deno: ${DENO_INSTALL_DOCS}`;
+${PLAIN_DENO_LAUNCHER} ${DENO_INSTALL_DOCS}`;
   const pinBlock = options.bootstrapDeno ? `\n${pwshPin(pin)}` : "";
   return `#!/usr/bin/env pwsh
 ${LICENSE_HEADER}
@@ -561,35 +459,16 @@ ${pwshResolveDeno(options, pin)}
 # then on --frozen fails the build if the module graph changed. Say so when
 # skipping, so a deleted lockfile downgrades verification visibly instead of
 # silently.
-$ownBuild = Test-Path (Join-Path $dir "zuke.ts")
-if ($ownBuild) {
-  $build = (Join-Path $dir "zuke.ts")
-} else {
-  # No build file: zuke.json describes a build another SDK hosts, run by the
-  # @zuke/engine release it names.
-  $engineVersion = ""
-  if (Test-Path (Join-Path $dir "zuke.json")) {
-    $engineVersion = [string](Get-Content (Join-Path $dir "zuke.json") -Raw | ConvertFrom-Json).${ENGINE_FIELD}
-  }
-  if (-not $engineVersion) {
-    throw "${noEngineNotice()}"
-  }
-  if ($engineVersion -notmatch '${ENGINE_VERSION_ERE}') {
-    throw "${badEngineNotice("$engineVersion")}"
-  }
-  $build = "jsr:@zuke/engine@$engineVersion"
-}
 $denoArgs = @("run", "-A")
+# Both notices go to stderr: Write-Warning lands on stdout for a caller that
+# ran this with -File, and stdout is the build's (--list --json, mcp).
+[Console]::Error.WriteLine("${denoSupportNotice("-")}")
 if (Test-Path (Join-Path $dir "deno.lock")) {
-  # Deno finds a lock only beside a Deno config; a hosted build names it.
-  if (-not $ownBuild) {
-    $denoArgs += "--lock=deno.lock"
-  }
   $denoArgs += "--frozen"
-} elseif ($ownBuild) {
-  Write-Warning "${noLockNotice("-")}"
+} else {
+  [Console]::Error.WriteLine("${noLockNotice("-")}")
 }
-$denoArgs += $build
+$denoArgs += (Join-Path $dir "${build}")
 & $deno @denoArgs @args
 exit $LASTEXITCODE
 `;

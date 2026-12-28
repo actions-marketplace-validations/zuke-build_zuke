@@ -38,12 +38,12 @@ with a message naming the fix.
 
 ## Readers
 
-Two tasks return a value instead of an exit code, parsed from
-`deno info --json`: `moduleGraph` hands back the graph rooted at an entrypoint,
-so a build can assert on what it actually pulls in, and `cacheInfo` reports the
-toolchain's cache directories. `deno info` reports one or the other depending on
-whether it was given a module, so each reader refuses the other's shape rather
-than returning a confidently empty result.
+Two tasks return a value instead of an exit code, parsed from `deno info
+--json`: `moduleGraph` hands back the graph rooted at an entrypoint, so a build
+can assert on what it actually pulls in, and `cacheInfo` reports the toolchain's
+cache directories. `deno info` reports one or the other depending on whether it
+was given a module, so each reader refuses the other's shape rather than
+returning a confidently empty result.
 
 ## Paths
 
@@ -52,11 +52,12 @@ Every path argument accepts either a string or an `AbsolutePath` from
 
 ## Deno Deploy
 
-`DenoDeployTasks` wraps `deno deploy` for
-[Deno Deploy](https://deno.com/deploy): `deploy` and `create`, the `env`
-subcommands (`envList`, `envAdd`, `envUpdateValue`, `envUpdateContexts`,
-`envDelete`, `envLoad`), and the read-only `logs`, `deploymentsList`,
-`appsList`, `appsGet`, `orgsList` and `whoami`.
+`DenoDeployTasks` wraps `deno deploy` for [Deno Deploy](https://deno.com/deploy)
+(supported while the service runs: Deno Deploy closes about April 2027):
+`deploy` and `create`, the `env` subcommands (`envList`, `envAdd`,
+`envUpdateValue`, `envUpdateContexts`, `envDelete`, `envLoad`), and the
+read-only `logs`, `deploymentsList`, `appsList`, `appsGet`, `orgsList` and
+`whoami`.
 
 ```ts
 import { DenoDeployTasks } from "@zuke/deno";
@@ -114,10 +115,12 @@ const DenoTasks: DenoTasksApi
 class CoverageThresholdError extends Error
   Raised when measured coverage falls below a configured threshold.
 
-  constructor(readonly failures: string[])
+  constructor(failures: string[])
     Construct the error from one message per metric that fell short.
   override name: string
     The error name, `"CoverageThresholdError"`.
+  readonly failures: string[]
+    One human-readable message per metric that fell short.
 
 class DenoAddSettings extends DenoLockSettings
   Settings for `deno add`.
@@ -200,6 +203,21 @@ class DenoBumpVersionSettings extends DenoSettings
     Release notes file to prepend to in conventional-commits mode (`--release-notes`).
   override protected buildArgs(): string[]
     Assemble the `deno bump-version` argv.
+
+class DenoBundleSettings extends DenoSettings
+  Settings for `deno bundle`.
+
+  script(path: PathLike): this
+    The entrypoint to bundle (required).
+  output(path: PathLike): this
+    The file to write (`--output`); without it the bundle goes to stdout.
+  platform(value: DenoBundlePlatform): this
+    The platform to bundle for (`--platform`). `deno`, the default, leaves
+    `node:` built-ins as imports, which is what a Node program needs too.
+  minify(): this
+    Minify the output (`--minify`).
+  override protected buildArgs(): string[]
+    Assemble the `deno bundle` argv.
 
 class DenoCacheSettings extends DenoSettings
   Settings for `deno cache`.
@@ -1554,6 +1572,8 @@ interface DenoTasksApi
     Run benchmarks: `deno bench`.
   compile(configure?: Configure<DenoCompileSettings>): Promise<CommandOutput>
     Build a self-contained executable: `deno compile`.
+  bundle(configure?: Configure<DenoBundleSettings>): Promise<CommandOutput>
+    Bundle a module and its dependencies into one file: `deno bundle`.
   clean(configure?: Configure<DenoCleanSettings>): Promise<CommandOutput>
     Remove the cache directory: `deno clean`.
   info(configure?: Configure<DenoInfoSettings>): Promise<CommandOutput>
@@ -1587,6 +1607,9 @@ interface DenoTasksApi
     build can assert on what its entry point actually pulls in.
   cacheInfo(configure?: Configure<DenoInfoSettings>): Promise<DenoCacheInfo>
     The toolchain's cache locations, parsed from `deno info --json`.
+
+type DenoBundlePlatform = "deno" | "browser"
+  The platform `deno bundle` builds for (`--platform`).
 
 type DenoCompileTarget = "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "x86_64-pc-windows-msvc" | "x86_64-apple-darwin" | "aarch64-apple-darwin"
   A target triple `deno compile` can cross-compile to, as listed by

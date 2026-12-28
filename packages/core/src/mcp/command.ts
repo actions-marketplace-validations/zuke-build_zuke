@@ -8,6 +8,7 @@
  * @module
  */
 
+import process from "node:process";
 import type { Build } from "../build.ts";
 import { isLoopbackHost } from "../http.ts";
 import { defaultReadEnv, messageOf } from "../internal.ts";
@@ -17,8 +18,8 @@ import { defaultStateHost, type StateStore } from "../state/store.ts";
 import { resolveStateStore } from "../state/resolve.ts";
 import type { BuildRegistry } from "../registry/registry.ts";
 import { resolveBuildRegistry } from "../registry/resolve.ts";
+import type { AwaitedWriter } from "../stdio.ts";
 import {
-  type ByteWriter,
   type JsonRpcResponse,
   type McpRequestContext,
   serveStdio,
@@ -54,6 +55,12 @@ interface McpHandler {
    * the HTTP transport serialises its handling.
    */
   readonly concurrent?: boolean;
+  /**
+   * Which messages a serialising transport handles outside its queue (see
+   * {@link "./http.ts".HttpTransportOptions.unqueued}). The single-build server
+   * sets this for `wait_run`.
+   */
+  unqueued?(message: unknown): boolean;
 }
 
 /** A parsed `--http` bind address. */
@@ -83,7 +90,7 @@ export interface ServeMcpOptions extends McpServerOptions {
   /** The message stream to read (defaults to stdin); injectable for tests. */
   input?: ReadableStream<Uint8Array>;
   /** The sink to write responses to (defaults to stdout); injectable for tests. */
-  output?: ByteWriter;
+  output?: AwaitedWriter;
   /** Suppress the stderr startup banner (used by tests). */
   quiet?: boolean;
   /** Serve over HTTP on this address instead of stdio. */
@@ -114,7 +121,7 @@ function resolveMcpRegistry(
     readEnv,
     host: defaultStateHost,
     defaultDir: absolutePath(
-      findConfigDir(Deno.cwd(), pathExists) ?? Deno.cwd(),
+      findConfigDir(process.cwd(), pathExists) ?? process.cwd(),
     )(".zuke", "builds").path,
     enableDefault: true,
   });
@@ -130,7 +137,7 @@ function resolveMcpStore(
     readEnv,
     host: defaultStateHost,
     defaultDir: absolutePath(
-      findConfigDir(Deno.cwd(), pathExists) ?? Deno.cwd(),
+      findConfigDir(process.cwd(), pathExists) ?? process.cwd(),
     )(".zuke", "runs").path,
     enableDefault: true,
   });
@@ -243,6 +250,7 @@ export async function serveMcp(
     (message, ctx) => server.handleMessage(message, ctx),
     options.input,
     options.output,
+    unqueuedBy(server),
   );
   return 0;
 }
@@ -304,9 +312,18 @@ async function serveMcpHttp(
       signal: options.signal,
       onListen: options.onListen,
       concurrent: server.concurrent,
+      unqueued: unqueuedBy(server),
       authenticator,
       protectedResource,
     },
   );
   return 0;
+}
+
+/**
+ * The messages `server` answers beside a transport's one-at-a-time queue, the
+ * same choice on stdio and HTTP: none, for a server that names none.
+ */
+function unqueuedBy(server: McpHandler): (message: unknown) => boolean {
+  return (message) => server.unqueued?.(message) === true;
 }

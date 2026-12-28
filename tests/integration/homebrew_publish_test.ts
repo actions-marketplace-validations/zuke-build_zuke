@@ -11,7 +11,8 @@
  * @module
  */
 
-import { assertEquals } from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals } from "../_assert.ts";
 import { Build, target } from "../../packages/core/mod.ts";
 import {
   type HomebrewPublishResult,
@@ -48,15 +49,18 @@ function fakeContents(): { fetch: typeof fetch; writes: string[] } {
     const content = atob(body.content);
     files.set(path, content);
     writes.push(path);
-    return Response.json({
-      commit: { sha: `commit-${writes.length}` },
-      content: { sha: await blobSha(content) },
-    }, { status: 201 });
+    return Response.json(
+      {
+        commit: { sha: `commit-${writes.length}` },
+        content: { sha: await blobSha(content) },
+      },
+      { status: 201 },
+    );
   };
   return { fetch: impl, writes };
 }
 
-Deno.test("homebrew: publishing the same formula twice commits once", async () => {
+test("homebrew: publishing the same formula twice commits once", async () => {
   const github = fakeContents();
   const results: HomebrewPublishResult[] = [];
 

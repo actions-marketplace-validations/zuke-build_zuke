@@ -3,15 +3,22 @@
 
 /** Unit: instant and range queries — the exact request, and every result type. */
 
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
   assertRejects,
   assertStringIncludes,
-} from "../../core/tests/_assert.ts";
+} from "../../../tests/_assert.ts";
 import { PrometheusRequestError, PrometheusTasks } from "../mod.ts";
-import { BASE, fakeFetch, queryResult, success, vector } from "./_fetch.ts";
+import {
+  BASE,
+  fakeFetch,
+  queryResult,
+  success,
+  vector,
+} from "../../../tests/support/prometheus/_fetch.ts";
 
-Deno.test("query POSTs a form with every parameter it was given", async () => {
+test("query POSTs a form with every parameter it was given", async () => {
   const fetcher = fakeFetch(() => vector([{ job: "api" }, "1"]));
   await PrometheusTasks.query((s) =>
     s.url(BASE).fetch(fetcher)
@@ -29,16 +36,19 @@ Deno.test("query POSTs a form with every parameter it was given", async () => {
   assertEquals(sent.headers.get("accept"), "application/json");
   assertEquals(sent.redirect, "manual");
   const form = new URLSearchParams(sent.body);
-  assertEquals([...form], [
-    ["query", 'sum(rate(http_requests_total{code=~"5.."}[5m]))'],
-    ["time", "2026-01-02T03:04:05.000Z"],
-    ["timeout", "30s"],
-    ["limit", "10"],
-    ["lookback_delta", "120"],
-  ]);
+  assertEquals(
+    [...form],
+    [
+      ["query", 'sum(rate(http_requests_total{code=~"5.."}[5m]))'],
+      ["time", "2026-01-02T03:04:05.000Z"],
+      ["timeout", "30s"],
+      ["limit", "10"],
+      ["lookback_delta", "120"],
+    ],
+  );
 });
 
-Deno.test("query with httpMethod GET puts the parameters in the URL, encoded", async () => {
+test("query with httpMethod GET puts the parameters in the URL, encoded", async () => {
   const fetcher = fakeFetch(() => vector());
   await PrometheusTasks.query((s) =>
     s.url(BASE).fetch(fetcher).httpMethod("GET").query("a & b = c#d").time(17)
@@ -52,27 +62,33 @@ Deno.test("query with httpMethod GET puts the parameters in the URL, encoded", a
   assertEquals(sent.url.hash, "");
 });
 
-Deno.test("query_range sends its range and answers a typed matrix", async () => {
+test("query_range sends its range and answers a typed matrix", async () => {
   const fetcher = fakeFetch(() =>
-    queryResult("matrix", [{
-      metric: { job: "api" },
-      values: [[1, "1"], [2, "NaN"]],
-      histograms: [[2, { count: "3", sum: "4.5" }]],
-    }, { metric: {}, values: [[1, "+Inf"]] }])
+    queryResult("matrix", [
+      {
+        metric: { job: "api" },
+        values: [[1, "1"], [2, "NaN"]],
+        histograms: [[2, { count: "3", sum: "4.5" }]],
+      },
+      { metric: {}, values: [[1, "+Inf"]] },
+    ])
   );
   const response = await PrometheusTasks.queryRange((s) =>
     s.url(BASE).fetch(fetcher).query("up").start("2026-01-01T00:00:00Z")
       .end(1767225660).step("15s").timeout(5).limit(0).lookbackDelta("1m")
   );
-  assertEquals([...new URLSearchParams(fetcher.sent[0].body)], [
-    ["query", "up"],
-    ["start", "2026-01-01T00:00:00Z"],
-    ["end", "1767225660"],
-    ["step", "15s"],
-    ["timeout", "5"],
-    ["limit", "0"],
-    ["lookback_delta", "1m"],
-  ]);
+  assertEquals(
+    [...new URLSearchParams(fetcher.sent[0].body)],
+    [
+      ["query", "up"],
+      ["start", "2026-01-01T00:00:00Z"],
+      ["end", "1767225660"],
+      ["step", "15s"],
+      ["timeout", "5"],
+      ["limit", "0"],
+      ["lookback_delta", "1m"],
+    ],
+  );
   assertEquals(fetcher.sent[0].url.pathname, "/api/v1/query_range");
   const [first, second] = response.data.result;
   assertEquals(first.metric, { job: "api" });
@@ -86,7 +102,7 @@ Deno.test("query_range sends its range and answers a typed matrix", async () => 
   assertEquals(second.histograms, []);
 });
 
-Deno.test("a matrix series with only native histograms has no float values", async () => {
+test("a matrix series with only native histograms has no float values", async () => {
   const response = await PrometheusTasks.queryRange((s) =>
     s.url(BASE).query("h").start(1).end(2).step(1).fetch(
       fakeFetch(() =>
@@ -102,7 +118,7 @@ Deno.test("a matrix series with only native histograms has no float values", asy
   assertEquals(series.histograms[0].histogram.count, 1);
 });
 
-Deno.test("a range query answering anything but a matrix is refused", async () => {
+test("a range query answering anything but a matrix is refused", async () => {
   await assertRejects(
     () =>
       PrometheusTasks.queryRange((s) =>
@@ -114,7 +130,7 @@ Deno.test("a range query answering anything but a matrix is refused", async () =
   );
 });
 
-Deno.test("a range query without its range or an expression is refused before sending", async () => {
+test("a range query without its range or an expression is refused before sending", async () => {
   const fetcher = fakeFetch(() => vector());
   await assertRejects(
     () =>
@@ -132,7 +148,7 @@ Deno.test("a range query without its range or an expression is refused before se
   assertEquals(fetcher.sent.length, 0);
 });
 
-Deno.test("every result type is parsed: vector, scalar, string, and native histograms", async () => {
+test("every result type is parsed: vector, scalar, string, and native histograms", async () => {
   const answer = async (response: Response) =>
     await PrometheusTasks.query((s) =>
       s.url(BASE).fetch(fakeFetch(() => response)).query("q")
@@ -179,14 +195,14 @@ Deno.test("every result type is parsed: vector, scalar, string, and native histo
   );
 });
 
-Deno.test("warnings and infos come back with the result; absent ones are empty", async () => {
+test("warnings and infos come back with the result; absent ones are empty", async () => {
   const annotated = await PrometheusTasks.query((s) =>
     s.url(BASE).query("q").fetch(
       fakeFetch(() =>
-        success({ resultType: "scalar", result: [1, "1"] }, {
-          warnings: ["PromQL warning: x"],
-          infos: ["PromQL info: y"],
-        })
+        success(
+          { resultType: "scalar", result: [1, "1"] },
+          { warnings: ["PromQL warning: x"], infos: ["PromQL info: y"] },
+        )
       ),
     )
   );
@@ -199,7 +215,7 @@ Deno.test("warnings and infos come back with the result; absent ones are empty",
   assertEquals(plain.infos, []);
 });
 
-Deno.test("a malformed query result names what is wrong", async () => {
+test("a malformed query result names what is wrong", async () => {
   const cases: Array<[unknown, string]> = [
     [
       { resultType: "vector", result: [{ value: [1, 2] }] },
@@ -277,7 +293,7 @@ Deno.test("a malformed query result names what is wrong", async () => {
   }
 });
 
-Deno.test("annotations that are not lists of strings are refused", async () => {
+test("annotations that are not lists of strings are refused", async () => {
   for (const extra of [{ warnings: "x" }, { infos: [1] }]) {
     await assertRejects(
       () =>
@@ -294,7 +310,7 @@ Deno.test("annotations that are not lists of strings are refused", async () => {
   }
 });
 
-Deno.test("query parameters are checked where they are set", async () => {
+test("query parameters are checked where they are set", async () => {
   const cases: Array<[() => unknown, string]> = [
     [
       () => PrometheusTasks.query((s) => s.query("")),

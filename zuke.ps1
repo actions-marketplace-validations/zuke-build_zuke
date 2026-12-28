@@ -9,14 +9,14 @@
 #   .\zuke.ps1 --list        # list every target
 #
 # Ensures Deno is available (installing it on first use if missing), then runs
-# the project's build file (zuke.ts). No global install required.
+# the project's build file (build.ts). No global install required.
 #
 # Honoured environment variables:
 #   DENO_INSTALL   where Deno is installed/looked for (default: ~/.deno)
 #   DENO_VERSION   which Deno to install on bootstrap. Defaults to a pinned,
 #                  known-good version (see below) for reproducible and more
 #                  predictable installs. An override must name an exact release
-#                  tag (e.g. v2.8.3) - "latest" is rejected, because a moving
+#                  tag (e.g. v2.9.8) - "latest" is rejected, because a moving
 #                  target has no checksum to pin - and is only installed if
 #                  DENO_SHA256 also supplies the matching per-platform checksum
 #                  (see below); this launcher never downloads an unverified
@@ -29,17 +29,17 @@ $ErrorActionPreference = "Stop"
 
 # Pinned default so the bootstrap installs a known version rather than whatever
 # "latest" happens to be.
-$DefaultDenoVersion = "2.8.3"
+$DefaultDenoVersion = "2.9.8"
 
 # --- Pinned per-platform checksums for $DefaultDenoVersion ------------------
 # SHA-256 of each `deno-<target>.zip` release asset, from
-# https://github.com/denoland/deno/releases/tag/v2.8.3 (GitHub's own reported
+# https://github.com/denoland/deno/releases/tag/v2.9.8 (GitHub's own reported
 # asset `digest`, cross-checked by downloading and hashing the artifact).
 # Bump *together* with $DefaultDenoVersion: this file is generated from
 # @zuke/cli's deno_pin.ts, so change the pin there and regenerate.
 $DenoChecksums = @{
-  "x86_64-pc-windows-msvc"  = "7fdd1f42e6b0855421ecf27bb406e2492ade1087c85e30ebf0deab6280ea743c"
-  "aarch64-pc-windows-msvc" = "243f478ac577ade1bbd980ecf510607a10ed8cc977b462083ada48e5f6580de1"
+  "x86_64-pc-windows-msvc"  = "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
+  "aarch64-pc-windows-msvc" = "b413b92b735b50c198e8fe3b85af1aa50e29d5f72e229aab701d132286e14cef"
 }
 # -----------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ function Resolve-Deno {
 
 $deno = Resolve-Deno
 if (-not $deno) {
-  Write-Host "zuke: Deno not found - installing it now..."
+  [Console]::Error.WriteLine("zuke: Deno not found - installing it now...")
 
   $denoVersion = if ($env:DENO_VERSION) { $env:DENO_VERSION } else { $DefaultDenoVersion }
   if ($denoVersion -eq "latest") {
@@ -68,7 +68,7 @@ if (-not $deno) {
     # checksum to pin - so name the release you want instead.
     throw "zuke: DENO_VERSION=latest is not supported: this launcher verifies the " +
       "download against a pinned SHA-256, and ""latest"" has no fixed hash. Set " +
-      "DENO_VERSION to an exact release tag (e.g. v2.8.3) plus DENO_SHA256 with that " +
+      "DENO_VERSION to an exact release tag (e.g. v2.9.8) plus DENO_SHA256 with that " +
       "release's deno-<target>.zip hash, or unset DENO_VERSION to install the " +
       "verified default $DefaultDenoVersion."
   }
@@ -119,7 +119,7 @@ if (-not $deno) {
           throw "zuke: failed to download Deno after $maxAttempts attempts: $_"
         }
         $delay = $attempt * 3
-        Write-Host "zuke: Deno download failed (attempt $attempt/$maxAttempts); retrying in ${delay}s..."
+        [Console]::Error.WriteLine("zuke: Deno download failed (attempt $attempt/$maxAttempts); retrying in ${delay}s...")
         Start-Sleep -Seconds $delay
       }
     }
@@ -148,34 +148,15 @@ $env:PATH = (Split-Path -Parent $deno) + [IO.Path]::PathSeparator + $env:PATH
 # then on --frozen fails the build if the module graph changed. Say so when
 # skipping, so a deleted lockfile downgrades verification visibly instead of
 # silently.
-$ownBuild = Test-Path (Join-Path $dir "zuke.ts")
-if ($ownBuild) {
-  $build = (Join-Path $dir "zuke.ts")
-} else {
-  # No build file: zuke.json describes a build another SDK hosts, run by the
-  # @zuke/engine release it names.
-  $engineVersion = ""
-  if (Test-Path (Join-Path $dir "zuke.json")) {
-    $engineVersion = [string](Get-Content (Join-Path $dir "zuke.json") -Raw | ConvertFrom-Json).engine
-  }
-  if (-not $engineVersion) {
-    throw "zuke: no zuke.ts here, and zuke.json names no 'engine' version to run its 'sdk' build with"
-  }
-  if ($engineVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
-    throw "zuke: zuke.json names 'engine': '$engineVersion', which is not an exact version like 1.2.3"
-  }
-  $build = "jsr:@zuke/engine@$engineVersion"
-}
 $denoArgs = @("run", "-A")
+# Both notices go to stderr: Write-Warning lands on stdout for a caller that
+# ran this with -File, and stdout is the build's (--list --json, mcp).
+[Console]::Error.WriteLine("zuke: builds on Deno are supported until October 2027 - run zuke setup --runtime node to move this project to Node.")
 if (Test-Path (Join-Path $dir "deno.lock")) {
-  # Deno finds a lock only beside a Deno config; a hosted build names it.
-  if (-not $ownBuild) {
-    $denoArgs += "--lock=deno.lock"
-  }
   $denoArgs += "--frozen"
-} elseif ($ownBuild) {
-  Write-Warning "zuke: no deno.lock here yet - running without lockfile verification so Deno can write one."
+} else {
+  [Console]::Error.WriteLine("zuke: no deno.lock here yet - running without lockfile verification so Deno can write one.")
 }
-$denoArgs += $build
+$denoArgs += (Join-Path $dir "build.ts")
 & $deno @denoArgs @args
 exit $LASTEXITCODE

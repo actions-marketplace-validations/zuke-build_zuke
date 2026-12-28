@@ -8,6 +8,7 @@
  * @module
  */
 
+import type { NetConnection } from "@zuke/core";
 import { INVALID_PARAMS, isRecord } from "./protocol.ts";
 
 /** A request handler: returns the result, or throws to produce an error. */
@@ -17,9 +18,13 @@ export type RpcHandler = (params: unknown) => unknown | Promise<unknown>;
 export class RpcFailure extends Error {
   /** The error name. */
   override name = "RpcFailure";
+  /** The JSON-RPC error code the remote side answered with. */
+  readonly code: number;
+
   /** Build the failure from the remote error's code and message. */
-  constructor(readonly code: number, message: string) {
+  constructor(code: number, message: string) {
     super(message);
+    this.code = code;
   }
 }
 
@@ -38,7 +43,7 @@ export const MAX_LINE = 16 * 1024 * 1024;
 
 /** The JSON-RPC peer. Call {@link serve} once to start reading. */
 export class Peer {
-  #conn: Deno.Conn;
+  #conn: NetConnection;
   #next = 1;
   #pending = new Map<number, Pending>();
   #handlers = new Map<string, RpcHandler>();
@@ -50,7 +55,7 @@ export class Peer {
   #decoder = new TextDecoder();
 
   /** Wrap an open connection. */
-  constructor(conn: Deno.Conn) {
+  constructor(conn: NetConnection) {
     this.#conn = conn;
   }
 
@@ -207,10 +212,7 @@ export class Peer {
     // with another's bytes.
     this.#writes = this.#writes.then(async () => {
       if (this.#closed) return;
-      let written = 0;
-      while (written < bytes.length) {
-        written += await this.#conn.write(bytes.subarray(written));
-      }
+      await this.#conn.write(bytes);
     }).catch(() => this.close());
     return this.#writes;
   }

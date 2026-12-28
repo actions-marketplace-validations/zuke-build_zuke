@@ -12,20 +12,23 @@
  * @module
  */
 
+import process from "node:process";
+import { mkdirRecursive, writeFile } from "./fs.ts";
 import { graphData, renderGraphHtml } from "./graph_html.ts";
 import { ARTIFACT_DIR, findConfigDir, pathExists } from "./config.ts";
 import { absolutePath } from "./path.ts";
 import type { TargetBuilder } from "./target.ts";
 import { browserCommand } from "./browser.ts";
 import { cliReporter } from "./reporter.ts";
+import { type HostOs, hostOs } from "./host.ts";
+import { runProcess } from "./process.ts";
 
 /** Spawn a detached command (binary + args); used to launch a browser. */
 export type Spawn = (cmd: string, args: string[]) => Promise<void>;
 
 /** The real spawner: run the opener, discarding its output. */
-const denoSpawn: Spawn = async (cmd, args) => {
-  await new Deno.Command(cmd, { args, stdout: "null", stderr: "null" })
-    .output();
+const realSpawn: Spawn = async (cmd, args) => {
+  await runProcess(cmd, { args, stdout: "null", stderr: "null" });
 };
 
 /**
@@ -34,8 +37,8 @@ const denoSpawn: Spawn = async (cmd, args) => {
  */
 export async function openInBrowser(
   target: string,
-  os: typeof Deno.build.os = Deno.build.os,
-  spawn: Spawn = denoSpawn,
+  os: HostOs = hostOs(),
+  spawn: Spawn = realSpawn,
 ): Promise<void> {
   const [cmd, args] = browserCommand(os, target);
   try {
@@ -61,12 +64,12 @@ export interface GraphHost {
   log(message: string): void;
 }
 
-/** The real, `Deno`-backed {@link GraphHost}. */
+/** The real {@link GraphHost}. */
 export const defaultGraphHost: GraphHost = {
-  cwd: () => Deno.cwd(),
+  cwd: () => process.cwd(),
   exists: pathExists,
-  mkdir: (path) => Deno.mkdir(path, { recursive: true }),
-  writeText: (path, content) => Deno.writeTextFile(path, content),
+  mkdir: mkdirRecursive,
+  writeText: writeFile,
   open: (path) => openInBrowser(path),
   log: (message) => cliReporter.info(message),
 };

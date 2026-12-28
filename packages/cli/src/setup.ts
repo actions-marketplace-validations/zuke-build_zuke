@@ -12,21 +12,47 @@
  */
 
 import {
+  binaryMcpEntry,
+  isServerEntry,
   MCP_CONFIG_FILE,
+  MCP_SERVER_NAME,
+  type McpServerEntry,
+  mcpServerEntry,
   mergeMcpConfig,
+  nodeMcpEntry,
   parseMcpConfig,
 } from "./mcp_config.ts";
-import { isRecord } from "./records.ts";
+import { FileTasks, RuntimeTasks } from "@zuke/core";
+import { forgivingField, isRecord, parsedRecord } from "./records.ts";
+import {
+  assertBuildFileName,
+  BUILD_FILE,
+  buildFileNamed,
+  NEW_BUILD_FILE,
+} from "./build_file.ts";
 import { launcherBash, launcherPwsh } from "./launcher.ts";
-import { exists, lstatOrNull } from "./fs.ts";
+import { nodeLauncherBash, nodeLauncherPowerShell } from "./node_launcher.ts";
+import { type ProjectRuntime, runtimeNamed } from "./runtime_field.ts";
+import { binaryLauncherBash, binaryLauncherPwsh } from "./binary_launcher.ts";
+import type { BinaryPin } from "./binary_pin.ts";
+import { lstatOrNull } from "./fs.ts";
 import { output } from "./output.ts";
-import { STARTER_IMPORTS, starterBuild, starterConfig } from "./starter.ts";
+import {
+  PYTHON_BUILD_FILE,
+  STARTER_IMPORTS,
+  starterBuild,
+  starterConfig,
+  starterPythonBuild,
+  starterSdkConfig,
+  zukeNpmDependency,
+} from "./starter.ts";
 
 // Re-exported so the merge guard keeps its historical home for importers.
 export { isRecord };
 
 /**
- * The task names `setup` writes into `deno.json`, with their commands.
+ * The task names `setup` writes into `deno.json`, with their commands, for a
+ * build whose file is `buildFile`.
  *
  * The `zuke` task deliberately omits `--frozen`, unlike the launchers: a task
  * command runs in `deno task`'s own shell, which has no conditionals, so it
@@ -35,12 +61,31 @@ export { isRecord };
  * one. The launcher (`./zuke`, the advertised entry point) does the lockfile
  * check and enforces `--frozen` from the second run onward.
  */
-const DEFAULT_TASKS: ReadonlyArray<readonly [string, string]> = [
-  ["zuke", "deno run -A zuke.ts"],
-  ["fmt", "deno fmt"],
-  ["lint", "deno lint"],
-  ["test", "deno test -A"],
-];
+function defaultTasks(
+  buildFile: string,
+): ReadonlyArray<readonly [string, string]> {
+  return [
+    ["zuke", `deno run -A ${buildFile}`],
+    ["fmt", "deno fmt"],
+    ["lint", "deno lint"],
+    ["test", "deno test -A"],
+  ];
+}
+
+/** The `zuke` task as setup itself writes it, for any build file. */
+const SCAFFOLDED_ZUKE_TASK = /^deno run -A [A-Za-z0-9_.][A-Za-z0-9_.-]*\.ts$/;
+
+/**
+ * Whether `tasks.zuke` is a task setup wrote for another build file than
+ * `buildFile`: the one thing in `tasks` a re-run replaces, so that a project
+ * whose `zuke.json` was pointed at a new build file does not keep a task
+ * running the old one. A task the project wrote itself is never touched.
+ */
+function staleZukeTask(tasks: unknown, buildFile: string): boolean {
+  if (!isRecord(tasks) || typeof tasks.zuke !== "string") return false;
+  return SCAFFOLDED_ZUKE_TASK.test(tasks.zuke) &&
+    tasks.zuke !== `deno run -A ${buildFile}`;
+}
 
 /**
  * The import map entries a scaffolded build needs, keyed by bare specifier.
@@ -94,10 +139,11 @@ export function delegatesImportMap(root: Record<string, unknown>): boolean {
  * Merge the default Zuke tasks and `imports` into a `deno.json` document,
  * preserving the existing content. `existing` is the file text, or `null` to
  * start fresh; `imports` are the bare-specifier mappings the scaffolded build
- * resolves through.
+ * resolves through, and `buildFile` is the file the `zuke` task runs.
  *
  * Merging is additive per key: a task or import the document already declares
- * is left exactly as it is, so a project that has pinned `@zuke/core` to a
+ * is left exactly as it is (but for a `zuke` task setup wrote for another
+ * build file, which follows the build file), so a project that has pinned `@zuke/core` to a
  * specific version keeps that pin. A document that delegates to an external
  * `importMap` keeps that delegation and grows no `imports` block — see
  * {@link delegatesImportMap}; the caller reports the entry as a manual step
@@ -106,6 +152,7 @@ export function delegatesImportMap(root: Record<string, unknown>): boolean {
 export function mergeDenoJson(
   existing: string | null,
   imports: ScaffoldImports,
+  buildFile: string,
 ): string {
   const root: Record<string, unknown> = {};
   if (existing !== null) {
@@ -118,15 +165,18 @@ export function mergeDenoJson(
   if (!delegatesImportMap(root)) {
     mergeMissing(root, "imports", Object.entries(imports));
   }
-  mergeMissing(root, "tasks", DEFAULT_TASKS);
+  if (staleZukeTask(root.tasks, buildFile) && isRecord(root.tasks)) {
+    root.tasks = { ...root.tasks, zuke: `deno run -A ${buildFile}` };
+  }
+  mergeMissing(root, "tasks", defaultTasks(buildFile));
   return `${JSON.stringify(root, null, 2)}\n`;
 }
 
 /**
  * Whether a `deno.json` text already carries everything the scaffold needs.
  *
- * `"present"` means both the `zuke` task and every scaffold import are already
- * declared, so there is nothing to merge.
+ * `"present"` means both the `zuke` task, for this build file, and every
+ * scaffold import are already declared, so there is nothing to merge.
  */
 export type DenoJsonState = "present" | "absent" | "unparseable";
 
@@ -143,6 +193,7 @@ export type DenoJsonState = "present" | "absent" | "unparseable";
 export function denoJsonState(
   text: string,
   imports: ScaffoldImports,
+  buildFile: string,
 ): DenoJsonState {
   let parsed: unknown;
   try {
@@ -151,7 +202,8 @@ export function denoJsonState(
     return "unparseable";
   }
   if (!isRecord(parsed)) return "absent";
-  const hasTask = isRecord(parsed.tasks) && "zuke" in parsed.tasks;
+  const hasTask = isRecord(parsed.tasks) && "zuke" in parsed.tasks &&
+    !staleZukeTask(parsed.tasks, buildFile);
   // A document delegating to an external `importMap` will not grow an
   // `imports` block (it would disable the delegation), so the imports are not
   // something this file is still missing — they are reported as a manual step.
@@ -237,7 +289,7 @@ export interface SetupHost {
  * as a symlink instead of as whatever it points at.
  */
 export const defaultHost: SetupHost = {
-  exists,
+  exists: (path) => FileTasks.exists(path),
   async isDirectory(path: string): Promise<boolean> {
     return (await lstatOrNull(path))?.isDirectory === true;
   },
@@ -245,7 +297,7 @@ export const defaultHost: SetupHost = {
     return (await lstatOrNull(path))?.isSymlink === true;
   },
   readText(path: string): Promise<string> {
-    return Deno.readTextFile(path);
+    return FileTasks.readText(path);
   },
   async writeText(path: string, content: string): Promise<void> {
     // Write beside the destination and rename into place, rather than writing
@@ -255,17 +307,21 @@ export const defaultHost: SetupHost = {
     // pre-write check. The temporary name is created exclusively, so it cannot
     // itself be a link someone left waiting.
     const temp = `${path}.zuke-${crypto.randomUUID().slice(0, 8)}.tmp`;
+    // `--dir` may name a directory that is not there yet; every path written
+    // is that directory joined with a file name.
+    const parent = path.lastIndexOf("/");
+    if (parent > 0) await FileTasks.createDirectory(path.slice(0, parent));
     try {
-      await Deno.writeTextFile(temp, content, { createNew: true });
-      await Deno.rename(temp, path);
+      await FileTasks.writeText(temp, content, (s) => s.createNew());
+      await FileTasks.move(temp, path);
     } catch (error) {
       // Best effort: a failed write may not have created the file at all.
-      await Deno.remove(temp).catch(() => {});
+      await FileTasks.remove(temp).catch(() => {});
       throw error;
     }
   },
   chmod(path: string, mode: number): Promise<void> {
-    return Deno.chmod(path, mode);
+    return FileTasks.chmod(path, mode);
   },
   log(message: string): void {
     output.info(message);
@@ -278,8 +334,14 @@ export interface SetupOptions {
   dir: string;
   /** Overwrite existing files instead of skipping them. */
   force: boolean;
-  /** Build class name for the starter `zuke.ts`. */
+  /** Build class name for the starter build file. */
   name: string;
+  /**
+   * The TypeScript build file's name (`--build-file`). Omitted: the name the
+   * project already has (see {@link existingBuildFile}), or `build.ts` for a
+   * new one. Not for {@link SetupOptions.sdk}, whose build is `build.py`.
+   */
+  buildFile?: string;
   /**
    * The base name for the launcher scripts (`<name>` and `<name>.ps1`).
    * Defaults to `"zuke"`; override it when a `zuke/` directory already occupies
@@ -287,8 +349,10 @@ export interface SetupOptions {
    */
   launcherName?: string;
   /**
-   * The `zuke.ts` contents to write. Defaults to {@link starterBuild}; `zuke
-   * import` passes a build generated from an existing project's tasks instead.
+   * The build file's contents: the `zuke.ts`, or with {@link SetupOptions.sdk}
+   * the `build.py`. Defaults to {@link starterBuild} (or
+   * {@link starterPythonBuild}); `zuke import` passes a build generated from
+   * an existing project's tasks instead.
    */
   buildContent?: string;
   /**
@@ -300,9 +364,11 @@ export interface SetupOptions {
    */
   imports?: ScaffoldImports;
   /**
-   * Scaffold launchers that bootstrap a pinned, checksum-verified Deno when
-   * none is on `PATH` (the default), or plain ones that require Deno and fail
-   * closed when it is missing (`false`). See {@link "./launcher.ts"}.
+   * Scaffold launchers that bootstrap their runtime when it is missing (the
+   * default), or plain ones that require it on `PATH` and fail closed
+   * (`false`). The runtime is a pinned, checksum-verified Deno for a
+   * TypeScript build (see {@link "./launcher.ts"}), and the pinned `zuke`
+   * release for one another SDK hosts (see {@link "./binary_launcher.ts"}).
    */
   bootstrapDeno?: boolean;
   /**
@@ -312,6 +378,31 @@ export interface SetupOptions {
    * inspect them. Omitted: no file is written.
    */
   mcp?: McpSetupOptions;
+  /**
+   * Scaffold a build the Python SDK describes and `@zuke/engine` runs
+   * (`--sdk python`): a starter `build.py` in place of `zuke.ts`, a
+   * `zuke.json` naming `sdk.command` and the engine release, and no
+   * `deno.json`, since the project has no Deno code of its own. Its
+   * launchers run the pinned `zuke` binary, which carries that engine, so
+   * nothing in the project needs Deno. Omitted: a TypeScript build.
+   */
+  sdk?: SdkSetupOptions;
+  /**
+   * The runtime the build file runs on (`--runtime`): `"node"` scaffolds a
+   * `package.json` in place of `deno.json`, a `zuke.json` with
+   * `"runtime": "node"` and launchers that bootstrap Node. Omitted or
+   * `"deno"`: today's Deno project. Not with {@link SetupOptions.sdk}.
+   */
+  runtime?: ProjectRuntime;
+}
+
+/** What `--sdk python` scaffolds against. */
+export interface SdkSetupOptions {
+  /**
+   * The `zuke` release the launchers run; `zuke.json` pins the engine it
+   * carries.
+   */
+  pin: BinaryPin;
 }
 
 /** What `--mcp` writes into `.mcp.json`. */
@@ -364,16 +455,28 @@ interface ScaffoldFile {
   mode?: number;
   /** Whether this file is a launcher (its name comes from `launcherName`). */
   launcher?: boolean;
+  /**
+   * Whether a conversion to Node rewrites this file even when it exists and
+   * `--force` was not given.
+   */
+  converted?: boolean;
 }
+
+/** The line every launcher setup writes opens its description with. */
+const ZUKE_LAUNCHER = /^# Zuke (?:bootstrap )?launcher\b/m;
 
 /** The default launcher base name. */
 export const DEFAULT_LAUNCHER = "zuke";
 
-/** Scaffold file names a launcher must not shadow (the build file and config). */
+/**
+ * Scaffold file names a launcher must not shadow (the config, and the Python
+ * build file; the TypeScript one is named per project).
+ */
 const RESERVED_NON_LAUNCHER = new Set([
-  "zuke.ts",
+  PYTHON_BUILD_FILE,
   "zuke.json",
   "deno.json",
+  "package.json",
   ".gitignore",
   MCP_CONFIG_FILE,
 ]);
@@ -381,9 +484,9 @@ const RESERVED_NON_LAUNCHER = new Set([
 /**
  * Validate a `--launcher-name`: a single path segment (so the launcher can't be
  * written outside the target directory) that doesn't shadow another file setup
- * writes. Throws a friendly error otherwise.
+ * writes, `buildFile` among them. Throws a friendly error otherwise.
  */
-function assertLauncherName(name: string): void {
+function assertLauncherName(name: string, buildFile: string): void {
   // Reject path separators and a colon (a Windows drive/ADS separator), so the
   // launcher can only be a plain file in the target directory.
   if (name === "" || /[\\/:]/.test(name) || name === "." || name === "..") {
@@ -394,7 +497,8 @@ function assertLauncherName(name: string): void {
   }
   // Compare case-insensitively: a case-insensitive filesystem (macOS, Windows)
   // would let `Zuke.ts` shadow the `zuke.ts` setup writes.
-  if (RESERVED_NON_LAUNCHER.has(name.toLowerCase())) {
+  const lower = name.toLowerCase();
+  if (RESERVED_NON_LAUNCHER.has(lower) || lower === buildFile.toLowerCase()) {
     throw new Error(
       `zuke setup: --launcher-name "${name}" would overwrite a file setup ` +
         `writes (the build file or config) — choose a different name.`,
@@ -403,7 +507,116 @@ function assertLauncherName(name: string): void {
 }
 
 /**
- * Scaffold Zuke into `options.dir`: a starter `zuke.ts`, the launcher scripts,
+ * The build file the TypeScript project in `dir` already has: the one its
+ * `zuke.json` names, `zuke.ts` when it names none, and `zuke.ts` too for a
+ * directory that holds one with no `zuke.json` yet. `undefined` for a
+ * directory with neither, which is a new project. A `zuke.json` that is a
+ * link is not read: scaffolding refuses it.
+ *
+ * @throws {Error} when `zuke.json` names a build file that is not a valid name.
+ */
+export async function existingBuildFile(
+  dir: string,
+  host: SetupHost,
+): Promise<string | undefined> {
+  const config = joinPath(dir, "zuke.json");
+  if (await host.exists(config) && !(await host.isSymlink(config))) {
+    return buildFileNamed(await host.readText(config));
+  }
+  return await host.exists(joinPath(dir, BUILD_FILE)) ? BUILD_FILE : undefined;
+}
+
+/**
+ * Whether the project in `dir` is one another SDK hosts: its `zuke.json`
+ * names an `sdk`. A `zuke.json` that is a link is not read.
+ */
+async function hostedBySdk(dir: string, host: SetupHost): Promise<boolean> {
+  const config = joinPath(dir, "zuke.json");
+  return await host.exists(config) && !(await host.isSymlink(config)) &&
+    forgivingField(await host.readText(config), "sdk") !== undefined;
+}
+
+/**
+ * The runtime the TypeScript project in `dir` already runs on: the one its
+ * `zuke.json` names, Deno for one that names none or has a build file and no
+ * `zuke.json` yet. `undefined` for a new project.
+ *
+ * @throws {Error} when `zuke.json` names a runtime Zuke does not run on.
+ */
+export async function existingRuntime(
+  dir: string,
+  host: SetupHost,
+): Promise<ProjectRuntime | undefined> {
+  if (await existingBuildFile(dir, host) === undefined) return undefined;
+  const config = joinPath(dir, "zuke.json");
+  return await host.exists(config) && !(await host.isSymlink(config))
+    ? runtimeNamed(await host.readText(config))
+    : "deno";
+}
+
+/**
+ * Whether `name` in `dir` is a file of the project's own that is not a Zuke
+ * build: it exists and does not import `@zuke/core`. A new project must not
+ * take such a name, because its `zuke.json` would point at an unrelated
+ * script, and `--force` would overwrite it.
+ */
+export async function unrelatedBuildFile(
+  dir: string,
+  name: string,
+  host: SetupHost,
+): Promise<boolean> {
+  const path = joinPath(dir, name);
+  // A link or a directory there is refused by the collision check instead.
+  if (
+    !(await host.exists(path)) || await host.isSymlink(path) ||
+    await host.isDirectory(path)
+  ) {
+    return false;
+  }
+  return !(await host.readText(path)).includes("@zuke/core");
+}
+
+/**
+ * The build file a TypeScript scaffold writes: the one asked for, else the
+ * project's own, else `build.ts`.
+ *
+ * @throws {Error} when the name asked for is not valid, differs from the one
+ * an existing project has, or would take over an unrelated file in a new
+ * project.
+ */
+async function scaffoldBuildFile(
+  options: SetupOptions,
+  host: SetupHost,
+): Promise<string> {
+  const existing = await existingBuildFile(options.dir, host);
+  const asked = options.buildFile === undefined
+    ? undefined
+    : assertBuildFileName(options.buildFile);
+  if (existing !== undefined) {
+    // Setup does not move a build: it would have to overwrite whatever has
+    // the new name. The person renames the file, and setup follows zuke.json.
+    if (asked !== undefined && asked !== existing) {
+      throw new Error(
+        `zuke setup: this project's build file is ${existing}, not ${asked}. ` +
+          `To rename it, rename the file, set "build": "${asked}" in ` +
+          "zuke.json, and re-run zuke setup --force to rewrite the launchers.",
+      );
+    }
+    return existing;
+  }
+  const name = asked ?? NEW_BUILD_FILE;
+  if (await unrelatedBuildFile(options.dir, name, host)) {
+    throw new Error(
+      `zuke setup: ${joinPath(options.dir, name)} already exists and is not ` +
+        "a Zuke build, so it was left alone. Pass --build-file <name> to " +
+        "give the build another name.",
+    );
+  }
+  return name;
+}
+
+/**
+ * Scaffold Zuke into `options.dir`: a starter build file, the launcher scripts,
  * and a `deno.json` task block. Existing files are skipped unless
  * `options.force` is set; `deno.json` is always merged (never clobbered). Fails
  * up front if a target name is occupied by a directory (see
@@ -417,22 +630,88 @@ export async function runSetup(
   const manualSteps: string[] = [];
   const notes: string[] = [];
   const launcher = options.launcherName ?? DEFAULT_LAUNCHER;
-  assertLauncherName(launcher);
-  const variant = { bootstrapDeno: options.bootstrapDeno ?? true };
+  const sdk = options.sdk;
+  const node = options.runtime === "node";
+  if (sdk !== undefined && node) {
+    throw new Error(
+      "zuke setup: --runtime picks the runtime of a TypeScript build; " +
+        "--sdk python builds run on the zuke binary.",
+    );
+  }
+  if (sdk === undefined && await hostedBySdk(options.dir, host)) {
+    throw new Error(
+      "zuke setup: this project's build is hosted by another SDK (zuke.json " +
+        'names an "sdk"), so it has no TypeScript build to scaffold. Re-run ' +
+        "with --sdk python.",
+    );
+  }
+  const was = sdk === undefined
+    ? await existingRuntime(options.dir, host)
+    : undefined;
+  if (was === "node" && !node) {
+    throw new Error(
+      "zuke setup: this project's build runs on Node (zuke.json's " +
+        '"runtime": "node"); setup does not move it back to Deno.',
+    );
+  }
+  // A Deno project asked for Node is converted in place: its launchers and
+  // zuke.json are rewritten whether or not --force is given, since that is
+  // what the conversion is, and its build file and deno.json are kept.
+  const converting = node && was === "deno";
+  if (sdk !== undefined && options.buildFile !== undefined) {
+    throw new Error(
+      "zuke setup: --build-file names a TypeScript build file; a Python " +
+        `build is always ${PYTHON_BUILD_FILE}.`,
+    );
+  }
+  // The build file, the launchers, the task, the MCP entry and zuke.json all
+  // carry the one name. An SDK build has no TypeScript file to name.
+  const buildFile = sdk === undefined
+    ? await scaffoldBuildFile(options, host)
+    : BUILD_FILE;
+  assertLauncherName(launcher, buildFile);
+  const variant = { bootstrapDeno: options.bootstrapDeno ?? true, buildFile };
 
   const scaffold: readonly ScaffoldFile[] = [
-    {
-      name: "zuke.ts",
-      content: options.buildContent ?? starterBuild(options.name),
-    },
+    sdk === undefined
+      ? {
+        name: buildFile,
+        content: options.buildContent ?? starterBuild(options.name),
+      }
+      : {
+        name: PYTHON_BUILD_FILE,
+        content: options.buildContent ?? starterPythonBuild(options.name),
+      },
     {
       name: launcher,
-      content: launcherBash(variant),
+      content: node
+        ? nodeLauncherBash({ buildFile })
+        : sdk === undefined
+        ? launcherBash(variant)
+        : binaryLauncherBash({ download: variant.bootstrapDeno }, sdk.pin),
       mode: 0o755,
       launcher: true,
+      converted: converting,
     },
-    { name: `${launcher}.ps1`, content: launcherPwsh(variant), launcher: true },
-    { name: "zuke.json", content: starterConfig(options.name) },
+    {
+      name: `${launcher}.ps1`,
+      content: node
+        ? nodeLauncherPowerShell({ buildFile })
+        : sdk === undefined
+        ? launcherPwsh(variant)
+        : binaryLauncherPwsh({ download: variant.bootstrapDeno }, sdk.pin),
+      launcher: true,
+      converted: converting,
+    },
+    {
+      name: "zuke.json",
+      content: converting
+        ? await convertedConfig(options.dir, options.name, buildFile, host)
+        : sdk === undefined
+        ? starterConfig(options.name, buildFile, options.runtime)
+        : starterSdkConfig(options.name, sdk.pin.engine),
+      converted: converting,
+    },
   ];
 
   // Fail before writing anything if a target name is occupied by a directory —
@@ -441,9 +720,15 @@ export async function runSetup(
   // setup writes, including the separately-written deno.json and .gitignore.
   const collisionTargets: ReadonlyArray<{ name: string; launcher: boolean }> = [
     ...scaffold.map((s) => ({ name: s.name, launcher: s.launcher === true })),
-    { name: "deno.json", launcher: false },
+    ...(sdk === undefined
+      ? [{ name: node ? "package.json" : "deno.json", launcher: false }]
+      : []),
+    // A conversion reads deno.json's imports, so it is held to the same rule.
+    ...(converting ? [{ name: "deno.json", launcher: false }] : []),
     { name: ".gitignore", launcher: false },
-    ...(options.mcp ? [{ name: MCP_CONFIG_FILE, launcher: false }] : []),
+    ...(options.mcp || converting
+      ? [{ name: MCP_CONFIG_FILE, launcher: false }]
+      : []),
   ];
   for (const item of collisionTargets) {
     const path = joinPath(options.dir, item.name);
@@ -478,7 +763,11 @@ export async function runSetup(
   for (const item of scaffold) {
     const path = joinPath(options.dir, item.name);
     const existed = await host.exists(path);
-    if (existed && !options.force) {
+    // A conversion rewrites zuke.json, and a launcher only when what is there
+    // is one of Zuke's: a file of the project's own at that name is kept.
+    const rewrite = existed && item.converted === true &&
+      (item.launcher !== true || ZUKE_LAUNCHER.test(await host.readText(path)));
+    if (existed && !options.force && !rewrite) {
       host.log(`  skip     ${item.name}  (already exists)`);
       files.push({ path: item.name, status: "skipped" });
       continue;
@@ -496,24 +785,73 @@ export async function runSetup(
     files.push({ path: item.name, status });
   }
 
+  if (node) {
+    // What the build file imports, plus, when converting, what the Deno
+    // project already declared: an imported build brings its own imports.
+    const declared = npmDependencies(
+      Object.keys(options.imports ?? STARTER_IMPORTS),
+    );
+    const dependencies = converting
+      ? [
+        ...new Map([
+          ...declared,
+          ...await convertedDependencies(
+            options.dir,
+            buildFile,
+            host,
+            manualSteps,
+            notes,
+          ),
+        ]),
+      ]
+      : declared;
+    files.push(
+      await setupPackageJson(
+        options.dir,
+        dependencies,
+        host,
+        manualSteps,
+        notes,
+      ),
+    );
+  } else if (sdk === undefined) {
+    files.push(
+      await setupDenoJson(
+        options.dir,
+        options.imports ?? STARTER_IMPORTS,
+        buildFile,
+        host,
+        manualSteps,
+        notes,
+      ),
+    );
+  }
+  if (converting) {
+    const mcp = await convertMcpConfig(options.dir, buildFile, host, notes);
+    if (mcp !== undefined) files.push(mcp);
+  }
   files.push(
-    await setupDenoJson(
+    await setupGitignore(
       options.dir,
-      options.imports ?? STARTER_IMPORTS,
       host,
-      manualSteps,
-      notes,
+      node ? [GITIGNORE_ENTRY, "node_modules/"] : [GITIGNORE_ENTRY],
     ),
   );
-  files.push(await setupGitignore(options.dir, host));
   if (options.mcp) {
     files.push(
       await setupMcpConfig(
         options.dir,
-        options.mcp,
         options.force,
         host,
         notes,
+        // A hosted build is served by the zuke binary, whichever CLI
+        // registered it: its project needs nothing from Deno's stack. A
+        // TypeScript build stays on Deno.
+        node
+          ? nodeMcpEntry(options.mcp.allowRun, buildFile)
+          : sdk === undefined
+          ? mcpServerEntry(options.mcp.allowRun, buildFile)
+          : binaryMcpEntry(options.mcp.allowRun),
       ),
     );
   }
@@ -521,7 +859,8 @@ export async function runSetup(
 }
 
 /**
- * Create or merge `.mcp.json` so the build's MCP server is registered. An
+ * Create or merge `.mcp.json` so the build's MCP server is registered as
+ * `entry`. An
  * existing `zuke` entry is left alone unless `force` is set (it may carry a
  * deliberate `--allow-run` choice); every other server in the file survives
  * either way. An unparseable file is skipped, recorded in `notes` so the
@@ -529,15 +868,18 @@ export async function runSetup(
  */
 async function setupMcpConfig(
   dir: string,
-  mcp: McpSetupOptions,
   force: boolean,
   host: SetupHost,
   notes: string[],
+  entry: McpServerEntry,
 ): Promise<FileResult> {
   const name = MCP_CONFIG_FILE;
   const path = joinPath(dir, name);
   if (!(await host.exists(path))) {
-    await host.writeText(path, mergeMcpConfig({}, mcp.allowRun));
+    await host.writeText(
+      path,
+      mergeMcpConfig({}, entry),
+    );
     host.log(`  create   ${name}`);
     return { path: name, status: "created" };
   }
@@ -559,7 +901,67 @@ async function setupMcpConfig(
     host.log(`  skip     ${name}  (zuke server already registered)`);
     return { path: name, status: "skipped" };
   }
-  await host.writeText(path, mergeMcpConfig(config.document, mcp.allowRun));
+  await host.writeText(
+    path,
+    mergeMcpConfig(config.document, entry),
+  );
+  host.log(`  update   ${name}`);
+  return { path: name, status: "overwritten" };
+}
+
+/**
+ * Point the `zuke` server of a converted project's `.mcp.json` at Node: an
+ * entry that runs the build file with `deno run` becomes `node`, keeping the
+ * arguments after the build file. Any other entry is the project's own and is
+ * left alone with a note; a project with no `.mcp.json`, or no `zuke` server
+ * in it, has nothing to convert.
+ */
+async function convertMcpConfig(
+  dir: string,
+  buildFile: string,
+  host: SetupHost,
+  notes: string[],
+): Promise<FileResult | undefined> {
+  const name = MCP_CONFIG_FILE;
+  const path = joinPath(dir, name);
+  if (!(await host.exists(path))) return undefined;
+  const config = parseMcpConfig(await host.readText(path));
+  if (config.state === "unparseable") {
+    notes.push(
+      `${path} could not be parsed, so its zuke server was not moved to ` +
+        `Node. Point it at node ${buildFile} mcp by hand.`,
+    );
+    return undefined;
+  }
+  const servers = config.document.mcpServers;
+  const entry = isRecord(servers) ? servers[MCP_SERVER_NAME] : undefined;
+  // A bare deno, a path to one, or deno.exe.
+  if (
+    !isServerEntry(entry) || !/(?:^|[\\/])deno(?:\.exe)?$/i.test(entry.command)
+  ) {
+    return undefined;
+  }
+  // Only the form setup writes: any other Deno option, such as --env-file,
+  // has meaning Node would lose, so that entry is the user's to move.
+  const [run, all, file, ...rest] = entry.args;
+  if (
+    run !== "run" || !["-A", "--allow-all"].includes(all) || file !== buildFile
+  ) {
+    notes.push(
+      `${path}'s zuke server runs deno in a way setup does not recognise, ` +
+        `so it was kept. Point it at node ${buildFile} mcp by hand.`,
+    );
+    return undefined;
+  }
+  await host.writeText(
+    path,
+    // The entry's own keys (env, cwd, type) are the user's, and kept.
+    mergeMcpConfig(config.document, {
+      ...entry,
+      command: "node",
+      args: [buildFile, ...rest],
+    }),
+  );
   host.log(`  update   ${name}`);
   return { path: name, status: "overwritten" };
 }
@@ -567,28 +969,223 @@ async function setupMcpConfig(
 /** The line `setup` ensures is present in `.gitignore` for generated output. */
 const GITIGNORE_ENTRY = ".zuke/";
 
-/** Create or update `.gitignore` so the generated `.zuke/` folder is ignored. */
+/**
+ * Create or update `.gitignore` so every one of `entries` is ignored, adding
+ * only the lines it does not already have.
+ */
 async function setupGitignore(
   dir: string,
   host: SetupHost,
+  entries: readonly string[],
 ): Promise<FileResult> {
   const name = ".gitignore";
   const path = joinPath(dir, name);
-  if (!(await host.exists(path))) {
-    await host.writeText(path, `${GITIGNORE_ENTRY}\n`);
-    host.log(`  create   ${name}`);
-    return { path: name, status: "created" };
-  }
-
-  const before = await host.readText(path);
-  if (before.split(/\r?\n/).some((line) => line.trim() === GITIGNORE_ENTRY)) {
-    host.log(`  skip     ${name}  (${GITIGNORE_ENTRY} already ignored)`);
+  const exists = await host.exists(path);
+  const before = exists ? await host.readText(path) : "";
+  const lines = before.split(/\r?\n/).map((line) => line.trim());
+  const missing = entries.filter((entry) => !lines.includes(entry));
+  if (missing.length === 0) {
+    host.log(`  skip     ${name}  (${entries.join(", ")} already ignored)`);
     return { path: name, status: "skipped" };
   }
   const separator = before === "" || before.endsWith("\n") ? "" : "\n";
-  await host.writeText(path, `${before}${separator}${GITIGNORE_ENTRY}\n`);
-  host.log(`  update   ${name}`);
-  return { path: name, status: "overwritten" };
+  await host.writeText(path, `${before}${separator}${missing.join("\n")}\n`);
+  host.log(`  ${exists ? "update" : "create"}   ${name}`);
+  return { path: name, status: exists ? "overwritten" : "created" };
+}
+
+/** The name a new `package.json` takes: the project directory's, as npm spells one. */
+function packageNameFor(dir: string): string {
+  const last =
+    (dir === "." ? RuntimeTasks.cwd() : dir).split(/[\\/]/).filter(Boolean)
+      .at(-1) ?? "";
+  const name = last.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[._-]+/, "");
+  return name === "" ? "zuke-build" : name;
+}
+
+/** A dependency `package.json` declares: its name, and its npm specifier. */
+type NpmDependency = readonly [string, string];
+
+/** The dependency every Node build has: `@zuke/core`, through its npm alias. */
+const STARTER_NPM_DEPENDENCY: NpmDependency = [
+  "@zuke/core",
+  zukeNpmDependency("core"),
+];
+
+/** A Zuke package's bare specifier, `@zuke/<name>`, without a subpath. */
+const ZUKE_PACKAGE = /^@zuke\/([a-z0-9][a-z0-9-]*)$/;
+
+/** An inline `jsr:@zuke/<name>` specifier, with or without a version and subpath. */
+const INLINE_ZUKE_JSR =
+  /["']jsr:@zuke\/([a-z0-9][a-z0-9-]*)(?:@[^"'/]*)?(?:\/[^"']*)?["']/g;
+
+/** The npm alias of each `@zuke/<name>` among `specifiers`; others are dropped. */
+function npmDependencies(specifiers: readonly string[]): NpmDependency[] {
+  return specifiers.flatMap((specifier): NpmDependency[] => {
+    const zuke = ZUKE_PACKAGE.exec(specifier);
+    return zuke === null ? [] : [[specifier, zukeNpmDependency(zuke[1])]];
+  });
+}
+
+/**
+ * The `zuke.json` of the Deno project in `dir`, converted to Node: its own
+ * fields, with `"runtime": "node"`. A project with no `zuke.json` yet gets
+ * none of its own, so it gets the starter one.
+ *
+ * @throws {Error} when `zuke.json` is a link, which setup never reads or
+ * writes through, or not a JSON object, which nothing can merge into without
+ * losing it.
+ */
+async function convertedConfig(
+  dir: string,
+  name: string,
+  buildFile: string,
+  host: SetupHost,
+): Promise<string> {
+  const path = joinPath(dir, "zuke.json");
+  if (!(await host.exists(path))) return starterConfig(name, buildFile, "node");
+  if (await host.isSymlink(path)) {
+    throw new Error(
+      `zuke setup: refusing to convert ${path} — it is a symbolic link. ` +
+        "Replace it with a regular file, then re-run setup.",
+    );
+  }
+  const parsed = parsedRecord(await host.readText(path));
+  if (parsed === undefined) {
+    throw new Error(
+      `zuke setup: ${path} is not a JSON object, so it cannot be converted ` +
+        'to Node. Fix it, or add "runtime": "node" to it by hand.',
+    );
+  }
+  return `${JSON.stringify({ ...parsed, runtime: "node" }, null, 2)}\n`;
+}
+
+/**
+ * The dependencies a Deno project converted to Node declares in
+ * `package.json`: `@zuke/core`, and the npm alias of every other `@zuke/*`
+ * package its `deno.json` imports. What else `deno.json` imports is named in
+ * a note, since npm cannot install it under that name; a build file that
+ * still imports a `jsr:` specifier is a manual step, since Node cannot load
+ * one.
+ */
+async function convertedDependencies(
+  dir: string,
+  buildFile: string,
+  host: SetupHost,
+  steps: string[],
+  notes: string[],
+): Promise<NpmDependency[]> {
+  const build = joinPath(dir, buildFile);
+  const source = await host.readText(build);
+  // A build that inlines its jsr: specifiers declares them nowhere else.
+  const inlined = [...source.matchAll(INLINE_ZUKE_JSR)].map((m) =>
+    `@zuke/${m[1]}`
+  );
+  const dependencies = new Map([
+    STARTER_NPM_DEPENDENCY,
+    ...npmDependencies(inlined),
+  ]);
+  const denoJson = joinPath(dir, "deno.json");
+  if (await host.exists(denoJson)) {
+    const imports = parsedRecord(await host.readText(denoJson))?.imports;
+    const others: string[] = [];
+    for (const specifier of isRecord(imports) ? Object.keys(imports) : []) {
+      const [dependency] = npmDependencies([specifier]);
+      if (dependency === undefined) others.push(specifier);
+      else dependencies.set(...dependency);
+    }
+    notes.push(
+      `${denoJson} is kept, but the build no longer reads it on Node. ` +
+        (others.length === 0
+          ? "Remove it once nothing else uses it."
+          : `If ${buildFile} imports ${
+            others.join(", ")
+          }, add an npm equivalent to package.json.`),
+    );
+  }
+  if (/["']jsr:/.test(source)) {
+    steps.push(
+      `${build} imports a jsr: specifier, which Node cannot load. Import ` +
+        "@zuke/* by bare specifier instead, as package.json declares it.",
+    );
+  }
+  return [...dependencies];
+}
+
+/**
+ * Create or merge `package.json` for a Node project: `type: module` and
+ * `dependencies`, each only when absent. A different `type` is kept and
+ * noted, since a CommonJS package cannot load the starter build; a file that
+ * is not JSON is left alone and reported as a manual step.
+ */
+async function setupPackageJson(
+  dir: string,
+  dependency: readonly NpmDependency[],
+  host: SetupHost,
+  steps: string[],
+  notes: string[],
+): Promise<FileResult> {
+  const name = "package.json";
+  const path = joinPath(dir, name);
+  const exists = await host.exists(path);
+  const root: Record<string, unknown> = {};
+  let original = "";
+  if (exists) {
+    const parsed = parsedRecord(await host.readText(path));
+    // Not JSON, or JSON that is not an object: either way not a manifest setup
+    // can merge into, so it is left exactly as it is.
+    if (parsed === undefined) {
+      host.log(`  skip     ${name}  (not a JSON object, edit by hand)`);
+      steps.push(
+        `${path} is not a JSON object. Add "type": "module" and the ` +
+          `dependencies ${npmDependencyLines(dependency)} — the build will ` +
+          "not run until you do.",
+      );
+      return { path: name, status: "skipped" };
+    }
+    Object.assign(root, parsed);
+    original = JSON.stringify(root);
+  } else {
+    root.name = packageNameFor(dir);
+    root.private = true;
+  }
+  if (root.type === undefined) root.type = "module";
+  else if (root.type !== "module") {
+    notes.push(
+      `${path} has "type": ${JSON.stringify(root.type)}; setup kept it, but ` +
+        'the scaffolded build uses import syntax and needs "type": "module".',
+    );
+  }
+  const declared = root.dependencies;
+  const added = dependency.filter(([dep]) =>
+    !(isRecord(declared) && dep in declared)
+  );
+  mergeMissing(root, "dependencies", dependency);
+  // The launcher runs npm ci, which refuses a lockfile that no longer matches
+  // package.json, so a dependency added beside an existing lock needs one
+  // npm install to record it.
+  const lock = joinPath(dir, "package-lock.json");
+  if (added.length > 0 && await host.exists(lock)) {
+    steps.push(
+      `Run \`npm install --ignore-scripts\` in ${dir} once to add ` +
+        `${added.map(([dep]) => dep).join(", ")} to package-lock.json: ` +
+        "./zuke installs with " +
+        "npm ci, which refuses a lockfile that does not match package.json.",
+    );
+  }
+  if (exists && JSON.stringify(root) === original) {
+    host.log(`  skip     ${name}  (type and dependencies already declared)`);
+    return { path: name, status: "skipped" };
+  }
+  await host.writeText(path, `${JSON.stringify(root, null, 2)}\n`);
+  host.log(`  ${exists ? "update" : "create"}   ${name}`);
+  return { path: name, status: exists ? "overwritten" : "created" };
+}
+
+/** The `dependencies` entries `steps` tells the reader to add, as JSON. */
+function npmDependencyLines(dependencies: readonly NpmDependency[]): string {
+  return dependencies.map(([dep, spec]) => `"${dep}": "${spec}"`).join(", ");
 }
 
 /** The `imports` entries `steps` tells the reader to add, as JSON lines. */
@@ -642,7 +1239,7 @@ async function delegatedMapDeclares(
 
 /**
  * Create or merge `deno.json`, returning what happened to it. `imports` are the
- * bare specifiers the `zuke.ts` written alongside it resolves through, so the
+ * bare specifiers the `buildFile` written alongside it resolves through, so the
  * file is completed whenever any of them is missing — not only when the `zuke`
  * task is.
  *
@@ -660,6 +1257,7 @@ async function delegatedMapDeclares(
 async function setupDenoJson(
   dir: string,
   imports: ScaffoldImports,
+  buildFile: string,
   host: SetupHost,
   steps: string[],
   notes: string[],
@@ -667,19 +1265,21 @@ async function setupDenoJson(
   const name = "deno.json";
   const path = joinPath(dir, name);
   if (!(await host.exists(path))) {
-    await host.writeText(path, mergeDenoJson(null, imports));
+    await host.writeText(path, mergeDenoJson(null, imports, buildFile));
     host.log(`  create   ${name}`);
     return { path: name, status: "created" };
   }
 
   const before = await host.readText(path);
-  const state = denoJsonState(before, imports);
+  const state = denoJsonState(before, imports, buildFile);
   if (state === "unparseable") {
     host.log(`  skip     ${name}  (not plain JSON, edit by hand)`);
     steps.push(
       `${path} has comments or a trailing comma, so it could not be edited ` +
         `without discarding them. Add to its "imports": ` +
-        `${importLines(imports)} — the scaffolded zuke.ts will not run until ` +
+        `${
+          importLines(imports)
+        } — the scaffolded ${buildFile} will not run until ` +
         `you do.`,
     );
     return { path: name, status: "skipped" };
@@ -701,7 +1301,7 @@ async function setupDenoJson(
         `${path} delegates its import map to ${delegated}, which Deno ignores ` +
           `as soon as "imports" appears beside it. Add to that file's ` +
           `"imports" instead: ${importLines(imports)} — the scaffolded ` +
-          `zuke.ts will not run until you do.`,
+          `${buildFile} will not run until you do.`,
       );
     }
   }
@@ -716,7 +1316,7 @@ async function setupDenoJson(
     host.log(`  skip     ${name}  (zuke task and imports already declared)`);
     return { path: name, status: "skipped" };
   }
-  await host.writeText(path, mergeDenoJson(before, imports));
+  await host.writeText(path, mergeDenoJson(before, imports, buildFile));
   host.log(`  update   ${name}`);
   return { path: name, status: "overwritten" };
 }

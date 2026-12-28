@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden and check out with Zuke
-        uses: zuke-build/zuke@213d5234c03e1fedc314159a77b2f680c2d6c8f5 # v1.0.7
+        uses: zuke-build/zuke@bad66f6647ef479c775073b61251981337edbfb7 # v1.0.14
         with:
           egress-policy: audit
           persist-credentials: "false"

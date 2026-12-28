@@ -1,11 +1,12 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
+import { test } from "../../../tests/_testing.ts";
 import {
   assertEquals,
+  assertRejects,
   assertStringIncludes,
-  assertThrows,
-} from "../../core/tests/_assert.ts";
+} from "../../../tests/_assert.ts";
 import {
   defaultDenoHost,
   denoCandidates,
@@ -14,10 +15,11 @@ import {
   pathWithDeno,
   QUIET_DENO_ENV,
   spawnDeno,
+  spawnFirst,
 } from "../src/deno_path.ts";
 import { launcherBash, launcherPwsh } from "../src/launcher.ts";
-import { denoExecutable } from "@zuke/core";
-import { withEnv } from "../../core/tests/_env.ts";
+import { denoExecutable, EnvTasks, FileTasks, RuntimeTasks } from "@zuke/core";
+import { withEnv } from "../../../tests/_env.ts";
 
 /** A {@link DenoHost} whose three answers the test dictates. */
 function host(overrides: Partial<DenoHost> = {}): DenoHost {
@@ -40,43 +42,47 @@ function envHost(
 /** A name no executable on any machine answers to. */
 const MISSING = "zuke-no-such-deno-8f3a1c";
 
-Deno.test("running under deno run, the running executable is the only candidate", () => {
-  // Which executable is Deno is `denoExecutable`'s answer, shared with the
-  // build CLI and the MCP registry rather than decided again here — so under
-  // `deno test` it is this process, with nothing to look up.
-  const candidates = denoCandidates(host({ standalone: () => false }));
-  assertEquals(candidates, [Deno.execPath()]);
-  assertEquals(candidates, [denoExecutable(false)]);
+test({
+  name: "running under deno run, the running executable is the only candidate",
+  denoOnly: "spawns the running deno",
+  fn: () => {
+    // Which executable is Deno is `denoExecutable`'s answer, shared with the
+    // build CLI and the MCP registry rather than decided again here — so under
+    // `deno test` it is this process, with nothing to look up.
+    const candidates = denoCandidates(host({ standalone: () => false }));
+    assertEquals(candidates, [RuntimeTasks.execPath()]);
+    assertEquals(candidates, [denoExecutable(false)]);
+  },
 });
 
-Deno.test("compiled, the first candidate is the shared answer, not a local one", () => {
+test("compiled, the first candidate is the shared answer, not a local one", () => {
   // The bare name the OS resolves on PATH — the same string core returns for a
   // process that is not Deno, so the two cannot drift apart.
   assertEquals(denoCandidates(envHost({}))[0], denoExecutable(true));
 });
 
-Deno.test("compiled, PATH comes first and DENO_INSTALL second", () => {
+test("compiled, PATH comes first and DENO_INSTALL second", () => {
   const candidates = denoCandidates(
     envHost({ DENO_INSTALL: "/opt/zuke-deno", HOME: "/home/ana" }),
   );
   assertEquals(candidates, ["deno", "/opt/zuke-deno/bin/deno"]);
 });
 
-Deno.test("compiled, an unset DENO_INSTALL falls back to ~/.deno", () => {
+test("compiled, an unset DENO_INSTALL falls back to ~/.deno", () => {
   assertEquals(denoCandidates(envHost({ HOME: "/home/ana" })), [
     "deno",
     "/home/ana/.deno/bin/deno",
   ]);
 });
 
-Deno.test("compiled, an empty DENO_INSTALL falls back to ~/.deno", () => {
+test("compiled, an empty DENO_INSTALL falls back to ~/.deno", () => {
   assertEquals(
     denoCandidates(envHost({ DENO_INSTALL: "", HOME: "/home/ana" })),
     ["deno", "/home/ana/.deno/bin/deno"],
   );
 });
 
-Deno.test("compiled on windows, USERPROFILE stands in for HOME and the binary is deno.exe", () => {
+test("compiled on windows, USERPROFILE stands in for HOME and the binary is deno.exe", () => {
   assertEquals(
     denoCandidates(
       envHost({ USERPROFILE: "C:/Users/Ana" }, { windows: () => true }),
@@ -85,32 +91,32 @@ Deno.test("compiled on windows, USERPROFILE stands in for HOME and the binary is
   );
 });
 
-Deno.test("compiled with no home directory at all, PATH is the only candidate", () => {
+test("compiled with no home directory at all, PATH is the only candidate", () => {
   assertEquals(denoCandidates(envHost({})), ["deno"]);
 });
 
-Deno.test("compiled with an empty HOME, PATH is the only candidate", () => {
+test("compiled with an empty HOME, PATH is the only candidate", () => {
   assertEquals(denoCandidates(envHost({ HOME: "" })), ["deno"]);
 });
 
-Deno.test("a bare candidate overlays no PATH", () => {
+test("a bare candidate overlays no PATH", () => {
   assertEquals(pathWithDeno("deno", envHost({ PATH: "/usr/bin" })), {});
 });
 
-Deno.test("a resolved candidate puts its own directory first on PATH", () => {
+test("a resolved candidate puts its own directory first on PATH", () => {
   assertEquals(
     pathWithDeno("/home/ana/.deno/bin/deno", envHost({ PATH: "/usr/bin" })),
     { PATH: "/home/ana/.deno/bin:/usr/bin" },
   );
 });
 
-Deno.test("with no inherited PATH, the candidate's directory is the whole PATH", () => {
+test("with no inherited PATH, the candidate's directory is the whole PATH", () => {
   assertEquals(pathWithDeno("/home/ana/.deno/bin/deno", envHost({})), {
     PATH: "/home/ana/.deno/bin",
   });
 });
 
-Deno.test("a windows PATH is joined with semicolons", () => {
+test("a windows PATH is joined with semicolons", () => {
   assertEquals(
     pathWithDeno(
       "C:\\Users\\Ana\\.deno\\bin\\deno.exe",
@@ -120,21 +126,63 @@ Deno.test("a windows PATH is joined with semicolons", () => {
   );
 });
 
-Deno.test("spawnDeno skips a candidate that is not installed", async () => {
-  // Only the second candidate can have produced this output, so the skip is
-  // what the assertions prove.
-  const child = spawnDeno(
-    ["eval", "console.log('ok')"],
-    { stdout: "piped", stderr: "piped" },
-    [MISSING, Deno.execPath()],
-  );
-  const { code, stdout } = await child.output();
-  assertEquals(code, 0);
-  assertStringIncludes(new TextDecoder().decode(stdout), "ok");
+test({
+  name: "spawnDeno skips a candidate that is not installed",
+  denoOnly: "spawns the running deno",
+  fn: async () => {
+    // Only the second candidate can have produced this output, so the skip is
+    // what the assertions prove.
+    const child = await spawnDeno(
+      ["eval", "console.log('ok')"],
+      { stdout: "piped", stderr: "null" },
+      [MISSING, RuntimeTasks.execPath()],
+    );
+    const [{ code }, stdout] = await Promise.all([
+      child.status,
+      new Response(child.stdout).text(),
+    ]);
+    assertEquals(code, 0);
+    assertStringIncludes(stdout, "ok");
+  },
 });
 
-Deno.test("spawnDeno reports every candidate it tried when none is installed", () => {
-  const error = assertThrows(
+test("spawnFirst spawns what provision installs when every candidate is missing, once", async () => {
+  const seen: Error[] = [];
+  const child = await spawnFirst(
+    ["--version"],
+    { stdout: "piped", stderr: "null" },
+    [MISSING],
+    (tried) => new Error(`tried ${tried.join()}`),
+    (notFound) => {
+      seen.push(notFound);
+      return Promise.resolve(RuntimeTasks.execPath());
+    },
+  );
+  const [{ code }] = await Promise.all([
+    child.status,
+    new Response(child.stdout).text(),
+  ]);
+  assertEquals(code, 0);
+  // The step is handed the error the caller would otherwise see.
+  assertEquals(seen.map((e) => e.message), [`tried ${MISSING}`]);
+});
+
+test("spawnFirst surfaces the error a provision throws", async () => {
+  const declined = new Error("declined");
+  const error = await assertRejects(() =>
+    spawnFirst(
+      ["--version"],
+      {},
+      [MISSING],
+      () => new Error("not found"),
+      () => Promise.reject(declined),
+    )
+  );
+  assertEquals(error, declined);
+});
+
+test("spawnDeno reports every candidate it tried when none is installed", async () => {
+  const error = await assertRejects(
     () => spawnDeno(["--version"], {}, [MISSING, `${MISSING}-2`]),
     DenoNotFoundError,
   );
@@ -143,39 +191,42 @@ Deno.test("spawnDeno reports every candidate it tried when none is installed", (
     [MISSING, `${MISSING}-2`],
   );
   assertStringIncludes(error.message, MISSING);
-  assertStringIncludes(error.message, "./zuke launcher");
+  assertStringIncludes(error.message, "let it install Deno");
+  assertEquals(error.message.includes("./zuke"), false);
 });
 
-Deno.test({
+test({
   name: "spawnDeno surfaces a failure that is not a missing binary",
   // Windows refuses a non-executable file differently, and the point of the
   // branch — do not report "not found" for a candidate that is there — is the
   // same wherever it is proved.
-  ignore: Deno.build.os === "windows",
+  ignore: RuntimeTasks.os() === "windows",
   fn: async () => {
-    const dir = await Deno.makeTempDir({ prefix: "zuke-deno-path-" });
+    const dir = await FileTasks.makeTempDirectory((s) =>
+      s.prefix("zuke-deno-path-")
+    );
     try {
       const notExecutable = `${dir}/deno`;
-      await Deno.writeTextFile(notExecutable, "not a binary\n");
-      const error = assertThrows(() =>
+      await FileTasks.writeText(notExecutable, "not a binary\n");
+      const error = await assertRejects(() =>
         spawnDeno(["--version"], {}, [
           notExecutable,
         ])
       );
       assertEquals(error instanceof DenoNotFoundError, false);
     } finally {
-      await Deno.remove(dir, { recursive: true });
+      await FileTasks.remove(dir, { recursive: true });
     }
   },
 });
 
-Deno.test("the default host answers from the running process", () => {
+test("the default host answers from the running process", () => {
   assertEquals(defaultDenoHost.standalone(), false);
-  assertEquals(defaultDenoHost.windows(), Deno.build.os === "windows");
-  assertEquals(defaultDenoHost.env("PATH"), Deno.env.get("PATH"));
+  assertEquals(defaultDenoHost.windows(), RuntimeTasks.os() === "windows");
+  assertEquals(defaultDenoHost.env("PATH"), EnvTasks.get("PATH"));
 });
 
-Deno.test("compiled, a relative DENO_INSTALL is refused rather than resolved", () => {
+test("compiled, a relative DENO_INSTALL is refused rather than resolved", () => {
   // `absolutePath` refuses a path with no root instead of guessing a base, so
   // the candidate cannot be built — and a crash on the way to spawning a build
   // would be worse than falling back to PATH alone.
@@ -184,11 +235,11 @@ Deno.test("compiled, a relative DENO_INSTALL is refused rather than resolved", (
   ]);
 });
 
-Deno.test("compiled, a relative HOME is refused rather than resolved", () => {
+test("compiled, a relative HOME is refused rather than resolved", () => {
   assertEquals(denoCandidates(envHost({ HOME: "relative" })), ["deno"]);
 });
 
-Deno.test("an empty inherited PATH is not joined onto", () => {
+test("an empty inherited PATH is not joined onto", () => {
   // A zero-length PATH element is the POSIX spelling of "the current
   // directory", so `"<binDir>:"` would put the build's own working directory
   // on every child's PATH.
@@ -200,31 +251,35 @@ Deno.test("an empty inherited PATH is not joined onto", () => {
   );
 });
 
-Deno.test("spawnDeno does not blame Deno for a cwd that is gone", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-deno-path-" });
-  await Deno.remove(dir);
-  const error = assertThrows(() =>
-    spawnDeno(["--version"], { cwd: dir }, [Deno.execPath()])
+test("spawnDeno does not blame Deno for a cwd that is gone", async () => {
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-deno-path-")
+  );
+  await FileTasks.remove(dir);
+  const error = await assertRejects(() =>
+    spawnDeno(["--version"], { cwd: dir }, [RuntimeTasks.execPath()])
   );
   assertEquals(error instanceof DenoNotFoundError, false);
-  assertEquals(error instanceof Deno.errors.NotFound, true);
+  assertEquals(FileTasks.isNotFound(error), true);
 });
 
-Deno.test("spawnDeno does not blame Deno for a cwd that is a file", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-deno-path-" });
+test("spawnDeno does not blame Deno for a cwd that is a file", async () => {
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-deno-path-")
+  );
   try {
     const file = `${dir}/not-a-directory`;
-    await Deno.writeTextFile(file, "");
-    const error = assertThrows(() =>
-      spawnDeno(["--version"], { cwd: file }, [Deno.execPath()])
+    await FileTasks.writeText(file, "");
+    const error = await assertRejects(() =>
+      spawnDeno(["--version"], { cwd: file }, [RuntimeTasks.execPath()])
     );
     assertEquals(error instanceof DenoNotFoundError, false);
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("the compiled order is the one the launchers use in shell", () => {
+test("the compiled order is the one the launchers use in shell", () => {
   // The module doc says the compiled resolution mirrors the launchers. They
   // answer the same question in bash and PowerShell — before Deno exists, so
   // there is no module for either side to import and the two statements of
@@ -255,32 +310,50 @@ Deno.test("the compiled order is the one the launchers use in shell", () => {
   ]);
 });
 
-Deno.test("every spawned Deno skips its update check, so its notice cannot land in our output", async () => {
-  await withEnv({ DENO_NO_UPDATE_CHECK: undefined }, async () => {
-    const child = spawnDeno(
-      ["eval", "console.log(Deno.env.get('DENO_NO_UPDATE_CHECK'))"],
-      { stdout: "piped", stderr: "null" },
-      [Deno.execPath()],
-    );
-    const { stdout } = await child.output();
-    assertEquals(new TextDecoder().decode(stdout).trim(), "1");
-  });
-  assertEquals(QUIET_DENO_ENV, { DENO_NO_UPDATE_CHECK: "1" });
+test({
+  name:
+    "every spawned Deno skips its update check, so its notice cannot land in our output",
+  denoOnly: "spawns the running deno",
+  fn: async () => {
+    await withEnv({ DENO_NO_UPDATE_CHECK: undefined }, async () => {
+      const child = await spawnDeno(
+        ["eval", "console.log(Deno.env.get('DENO_NO_UPDATE_CHECK'))"],
+        { stdout: "piped", stderr: "null" },
+        [RuntimeTasks.execPath()],
+      );
+      const [{ code }, stdout] = await Promise.all([
+        child.status,
+        new Response(child.stdout).text(),
+      ]);
+      assertEquals(code, 0);
+      assertEquals(stdout.trim(), "1");
+    });
+    assertEquals(QUIET_DENO_ENV, { DENO_NO_UPDATE_CHECK: "1" });
+  },
 });
 
-Deno.test("a caller's env reaches the spawned Deno, but cannot turn the update check back on", async () => {
-  const child = spawnDeno(
-    [
-      "eval",
-      "console.log(Deno.env.get('EXTRA'), Deno.env.get('DENO_NO_UPDATE_CHECK'))",
-    ],
-    {
-      stdout: "piped",
-      stderr: "null",
-      env: { EXTRA: "yes", DENO_NO_UPDATE_CHECK: "0" },
-    },
-    [Deno.execPath()],
-  );
-  const { stdout } = await child.output();
-  assertEquals(new TextDecoder().decode(stdout).trim(), "yes 1");
+test({
+  name:
+    "a caller's env reaches the spawned Deno, but cannot turn the update check back on",
+  denoOnly: "spawns the running deno",
+  fn: async () => {
+    const child = await spawnDeno(
+      [
+        "eval",
+        "console.log(Deno.env.get('EXTRA'), Deno.env.get('DENO_NO_UPDATE_CHECK'))",
+      ],
+      {
+        stdout: "piped",
+        stderr: "null",
+        env: { EXTRA: "yes", DENO_NO_UPDATE_CHECK: "0" },
+      },
+      [RuntimeTasks.execPath()],
+    );
+    const [{ code }, stdout] = await Promise.all([
+      child.status,
+      new Response(child.stdout).text(),
+    ]);
+    assertEquals(code, 0);
+    assertEquals(stdout.trim(), "yes 1");
+  },
 });

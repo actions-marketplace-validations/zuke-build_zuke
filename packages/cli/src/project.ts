@@ -3,8 +3,9 @@
 
 /**
  * What the global CLI's project commands share: `relock`, `cache`, `add` and
- * `remove` each run a `deno` command in the project root, so that working on
- * a Zuke project needs only `zuke`.
+ * `remove` each run a `deno` command in the project root — or an `npm` one,
+ * in a project whose build runs on Node — so that working on a Zuke project
+ * needs only `zuke`.
  *
  * They are the CLI's own rather than the build's because they must work
  * whatever core the project is on — including one too old, or too broken, to
@@ -14,8 +15,18 @@
  * @module
  */
 
-import { spawnDeno } from "./deno_path.ts";
-import { BUILD_FILE, type BuildProbe, locateBuild } from "./dispatch.ts";
+import { FileTasks, RuntimeTasks } from "@zuke/core";
+import { denoCandidates, spawnDeno } from "./deno_path.ts";
+import { resolveNode } from "./node_path.ts";
+import { npmInProject } from "./node_modules.ts";
+import { runNpm } from "./npm_path.ts";
+import { output } from "./output.ts";
+import { provisionDeno, provisionNode } from "./runtime_install.ts";
+import {
+  type BuildLocation,
+  type BuildProbe,
+  locateBuild,
+} from "./dispatch.ts";
 import { acceptsMinimumDependencyAge } from "./upgrade.ts";
 
 /**
@@ -23,6 +34,12 @@ import { acceptsMinimumDependencyAge } from "./upgrade.ts";
  * are testable without a real `deno`.
  */
 export interface ProjectHost {
+  /**
+   * What is at `path`, not following a link: a regular `file`, nothing
+   * (`missing`), or `other` — a directory, or a link, which a write would
+   * follow out of the project.
+   */
+  entry(path: string): Promise<"file" | "missing" | "other">;
   /** Read a text file, rejecting when it cannot be read. */
   readText(path: string): Promise<string>;
   /** Write a text file, replacing what is there. */
@@ -31,38 +48,85 @@ export interface ProjectHost {
   remove(path: string): Promise<void>;
   /** Run `deno <denoArgs>` in `cwd`, returning its exit code. */
   deno(denoArgs: string[], cwd: string): Promise<number>;
+  /**
+   * Run `npm <npmArgs>` in `cwd`, a Node project's root, returning its exit
+   * code. It changes `node_modules`, so it waits for another install there.
+   */
+  npm(npmArgs: string[], cwd: string): Promise<number>;
+  /**
+   * Run `npm <npmArgs>` as {@link ProjectHost.npm} does, for arguments that
+   * write the lockfile alone. It touches no `node_modules`, so it waits for no
+   * install: `zuke relock` has emptied the lockfile by the time it runs this,
+   * and must not leave it so. A host without it runs {@link ProjectHost.npm}.
+   */
+  npmLockOnly?(npmArgs: string[], cwd: string): Promise<number>;
   /** The version of the Deno that runs the command. */
   denoVersion(): string;
 }
 
-/** The real {@link ProjectHost}: the file system, and `deno` in the root. */
+/** The real {@link ProjectHost}: the file system, and `deno` or `npm` in the root. */
 export const defaultProjectHost: ProjectHost = {
-  readText: (path) => Deno.readTextFile(path),
-  writeText: (path, text) => Deno.writeTextFile(path, text),
-  remove: (path) => Deno.remove(path),
+  entry: async (path) => {
+    try {
+      return (await FileTasks.lstat(path)).isFile ? "file" : "other";
+    } catch (error) {
+      if (FileTasks.isNotFound(error)) return "missing";
+      throw error;
+    }
+  },
+  readText: (path) => FileTasks.readText(path),
+  writeText: (path, text) => FileTasks.writeText(path, text),
+  remove: async (path) => {
+    await FileTasks.remove(path);
+  },
   deno: async (denoArgs, cwd) => {
-    const child = spawnDeno(denoArgs, {
-      cwd,
-      stdin: "null",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+    const child = await spawnDeno(
+      denoArgs,
+      {
+        cwd,
+        stdin: "null",
+        stdout: "inherit",
+        stderr: "inherit",
+      },
+      denoCandidates(),
+      provisionDeno(),
+    );
     return (await child.status).code;
   },
-  denoVersion: () => Deno.version.deno,
+  npm: async (npmArgs, cwd) =>
+    await npmInProject(cwd, () => Promise.resolve(npmArgs), {
+      node: await resolveNode(cwd, provisionNode()),
+      notice: (line) => output.error(line),
+      stdout: "inherit",
+    }),
+  npmLockOnly: async (npmArgs, cwd) =>
+    await runNpm(
+      npmArgs,
+      cwd,
+      { node: await resolveNode(cwd, provisionNode()), stdout: "inherit" },
+      async (child) => (await child.status).code,
+    ),
+  // The cli runs on Deno, so the runtime is the Deno that runs the command.
+  denoVersion: () => RuntimeTasks.facts().version,
 };
 
 /**
- * The root of the project at or above `cwd`, through the trust gate.
+ * The project at or above `cwd`, through the trust gate: its root, and the
+ * build file its `zuke.json` names.
  *
- * @throws {Error} naming `command` when there is no project, or when the
- * trust gate refuses the one there is.
+ * Every caller works on the project's own Deno code — its build file, its
+ * `deno.json` and the lock beside them — so a build another SDK hosts, which
+ * has neither, is refused by name rather than handed to a `deno` command
+ * that fails on a missing build file or writes a `deno.json` nothing reads.
+ *
+ * @throws {Error} naming `command` when there is no project, when the trust
+ * gate refuses the one there is, or when it is a build another SDK hosts.
  */
-export async function projectRoot(
+export async function projectLocation(
   cwd: string,
   probe: BuildProbe,
   command: string,
-): Promise<string> {
+): Promise<BuildLocation> {
   const location = await locateBuild(cwd, probe);
   if (location === null) {
     throw new Error(
@@ -70,13 +134,22 @@ export async function projectRoot(
         "there is no project to work on.",
     );
   }
-  return location.root;
+  if (location.engine !== null) {
+    throw new Error(
+      `zuke ${command}: the project at ${location.root} is a build another ` +
+        `SDK hosts, run on @zuke/engine ${location.engine}, with no ` +
+        `${location.build} or deno.json of its own to work on. Its tool ` +
+        "wrappers come with the SDK (zuke.tools in Python), and " +
+        "zuke upgrade --engine moves the engine it runs on.",
+    );
+  }
+  return location;
 }
 
 /** Flags accepted by the commands that resolve the build's module graph. */
 export interface InstallFlags {
   /**
-   * Entrypoints to resolve beside `zuke.ts` — the other programs that share
+   * Entrypoints to resolve beside the build file — the other programs that share
    * the lock, such as an app's own `main.ts`.
    */
   entrypoints: string[];
@@ -130,7 +203,8 @@ export function parseInstallFlags(
 }
 
 /**
- * The `deno install` argv that resolves the build's module graph — and any
+ * The `deno install` argv that resolves the module graph of `build`, the
+ * project's build file — and any
  * further entrypoints — into the lock, honouring `--min-dep-age` when one was
  * given.
  *
@@ -141,8 +215,9 @@ export function installArgs(
   command: string,
   flags: InstallFlags,
   denoVersion: string,
+  build: string,
 ): string[] {
-  const args = ["install", "--entrypoint", BUILD_FILE, ...flags.entrypoints];
+  const args = ["install", "--entrypoint", build, ...flags.entrypoints];
   if (flags.minDepAge === undefined) return args;
   if (!acceptsMinimumDependencyAge(denoVersion)) {
     throw new Error(
@@ -151,4 +226,21 @@ export function installArgs(
     );
   }
   return [...args, `--minimum-dependency-age=${flags.minDepAge}`];
+}
+
+/**
+ * Refuse what `flags` asks of npm that it cannot do: a Node project's
+ * dependencies are its `package.json`'s, so there are no further entrypoints
+ * to resolve, and `--min-dep-age` is Deno's.
+ *
+ * @throws {Error} naming `command` when either was given.
+ */
+export function nodeInstallFlags(command: string, flags: InstallFlags): void {
+  if (flags.entrypoints.length > 0 || flags.minDepAge !== undefined) {
+    throw new Error(
+      `zuke ${command}: this project's build runs on Node, whose ` +
+        "dependencies are package.json's: it takes only --dry-run, not " +
+        "entrypoints or --min-dep-age.",
+    );
+  }
 }

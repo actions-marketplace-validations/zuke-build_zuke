@@ -1,18 +1,20 @@
 {
   "name": "@zuke/ai",
-  "version": "2.12.1",
+  "version": "2.19.1",
   "license": "MIT",
   "description": "Deep, discussion-driven AI code review for Zuke builds — define a reviewer (Claude/OpenAI/Gemini) with a settings-lambda API and gate targets on a security (or custom) assessment: conventions-aware, adversarially verified findings, and a PR discussion loop where accepted rebuttals stay dismissed, hardened against prompt injection.",
   "exports": {
     ".": "./mod.ts"
   },
   "imports": {
-    "@zuke/core": "jsr:@zuke/core@^1.58.0",
+    "@zuke/claude": "jsr:@zuke/claude@^1.1.2",
+    "@zuke/core": "jsr:@zuke/core@^1.86.0",
     "@zuke/gh": "jsr:@zuke/gh@^1.13.0"
   },
   "publish": {
     "exclude": [
-      "tests/"
+      "tests/",
+      "package.json"
     ]
   }
 }

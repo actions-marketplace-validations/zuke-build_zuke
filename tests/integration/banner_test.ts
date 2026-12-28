@@ -16,13 +16,17 @@
  * @module
  */
 
-import { assertEquals } from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals } from "../_assert.ts";
 import { runCli, withStateDir } from "./_harness.ts";
 import {
   Build,
   defaultStateHost,
+  EnvTasks,
   externalSignal,
   FileSystemStateStore,
+  FileTasks,
+  RuntimeTasks,
   target,
 } from "../../packages/core/mod.ts";
 import { execute } from "../../packages/core/src/executor.ts";
@@ -30,7 +34,7 @@ import { discoverTargets } from "../../packages/core/src/build.ts";
 import { VERSION } from "../../packages/core/src/version.ts";
 
 /** The line every run prints, on CI and off it. */
-const IDENTITY = `zuke ${VERSION} · deno `;
+const IDENTITY = `zuke ${VERSION} · ${RuntimeTasks.facts().name} `;
 
 class Quiet extends Build {
   work = target().description("do nothing").executes(() => {});
@@ -41,17 +45,17 @@ async function withNoBanner(
   value: string,
   fn: () => Promise<void>,
 ): Promise<void> {
-  const previous = Deno.env.get("ZUKE_NO_BANNER");
-  Deno.env.set("ZUKE_NO_BANNER", value);
+  const previous = EnvTasks.get("ZUKE_NO_BANNER");
+  EnvTasks.set("ZUKE_NO_BANNER", value);
   try {
     await fn();
   } finally {
-    if (previous === undefined) Deno.env.delete("ZUKE_NO_BANNER");
-    else Deno.env.set("ZUKE_NO_BANNER", previous);
+    if (previous === undefined) EnvTasks.delete("ZUKE_NO_BANNER");
+    else EnvTasks.set("ZUKE_NO_BANNER", previous);
   }
 }
 
-Deno.test("integration: a run opens with the banner, above the first target", async () => {
+test("integration: a run opens with the banner, above the first target", async () => {
   const { code, out } = await runCli(Quiet, ["work"]);
   assertEquals(code, 0);
 
@@ -63,7 +67,7 @@ Deno.test("integration: a run opens with the banner, above the first target", as
   assertEquals(banner < out.indexOf("work"), true, out);
 });
 
-Deno.test("integration: --no-banner suppresses it, leaving the run intact", async () => {
+test("integration: --no-banner suppresses it, leaving the run intact", async () => {
   const { code, out } = await runCli(Quiet, ["work", "--no-banner"]);
   assertEquals(code, 0);
   assertEquals(out.includes(IDENTITY), false, out);
@@ -72,7 +76,7 @@ Deno.test("integration: --no-banner suppresses it, leaving the run intact", asyn
   assertEquals(out.includes("work"), true, out);
 });
 
-Deno.test("integration: ZUKE_NO_BANNER suppresses it from the environment", async () => {
+test("integration: ZUKE_NO_BANNER suppresses it from the environment", async () => {
   await withNoBanner("1", async () => {
     const { code, out } = await runCli(Quiet, ["work"]);
     assertEquals(code, 0);
@@ -80,7 +84,7 @@ Deno.test("integration: ZUKE_NO_BANNER suppresses it from the environment", asyn
   });
 });
 
-Deno.test("integration: ZUKE_NO_BANNER=false means what it says", async () => {
+test("integration: ZUKE_NO_BANNER=false means what it says", async () => {
   // The conventional "not set" values must not read as "suppress", or a shell
   // exporting ZUKE_NO_BANNER=false would silently turn the banner off.
   for (const value of ["false", "0", ""]) {
@@ -91,7 +95,7 @@ Deno.test("integration: ZUKE_NO_BANNER=false means what it says", async () => {
   }
 });
 
-Deno.test("integration: --no-banner beats ZUKE_NO_BANNER=false", async () => {
+test("integration: --no-banner beats ZUKE_NO_BANNER=false", async () => {
   // The explicit flag is the caller's decision for this run; the variable is
   // the shell's standing preference.
   await withNoBanner("false", async () => {
@@ -100,7 +104,7 @@ Deno.test("integration: --no-banner beats ZUKE_NO_BANNER=false", async () => {
   });
 });
 
-Deno.test("integration: an embedded execute() gets no banner in its own sink", async () => {
+test("integration: an embedded execute() gets no banner in its own sink", async () => {
   // A caller that supplies a reporter is embedding the executor. Painting the
   // wordmark into somebody else's sink is not core's decision to make — the
   // same reasoning that gates the job-summary write on writing to the console.
@@ -123,22 +127,24 @@ Deno.test("integration: an embedded execute() gets no banner in its own sink", a
   assertEquals(lines.some((l) => l.includes("work")), true);
 });
 
-Deno.test("integration: a hostile cwd cannot inject a workflow command", async () => {
+test("integration: a hostile cwd cannot inject a workflow command", async () => {
   // The banner prints the working directory, which this process did not
   // author. Two shapes reach a runner as a live command if the line skips the
   // escaping sink: the legacy `##[` marker, which counts anywhere in a line,
   // and a newline in the name, which makes the next physical line start with
   // `::`. Both are why the banner goes through `messages`, not `reporter`.
-  if (Deno.build.os === "windows") return; // Neither name is legal there.
+  if (RuntimeTasks.os() === "windows") return; // Neither name is legal there.
   for (const name of ["##[error]INJECTED", "tail\n::error::INJECTED"]) {
-    const parent = await Deno.makeTempDir({ prefix: "zuke-banner-cwd-" });
+    const parent = await FileTasks.makeTempDirectory((s) =>
+      s.prefix("zuke-banner-cwd-")
+    );
     const hostile = `${parent}/${name}`;
-    const previousCwd = Deno.cwd();
-    const previousActions = Deno.env.get("GITHUB_ACTIONS");
+    const previousCwd = RuntimeTasks.cwd();
+    const previousActions = EnvTasks.get("GITHUB_ACTIONS");
     try {
-      await Deno.mkdir(hostile);
-      Deno.chdir(hostile);
-      Deno.env.set("GITHUB_ACTIONS", "true");
+      await FileTasks.createDirectory(hostile, { recursive: false });
+      RuntimeTasks.chdir(hostile);
+      EnvTasks.set("GITHUB_ACTIONS", "true");
 
       const { out } = await runCli(Quiet, ["work"]);
       assertEquals(out.includes("##[error]"), false, out);
@@ -149,15 +155,15 @@ Deno.test("integration: a hostile cwd cannot inject a workflow command", async (
         out,
       );
     } finally {
-      Deno.chdir(previousCwd);
-      if (previousActions === undefined) Deno.env.delete("GITHUB_ACTIONS");
-      else Deno.env.set("GITHUB_ACTIONS", previousActions);
-      await Deno.remove(parent, { recursive: true });
+      RuntimeTasks.chdir(previousCwd);
+      if (previousActions === undefined) EnvTasks.delete("GITHUB_ACTIONS");
+      else EnvTasks.set("GITHUB_ACTIONS", previousActions);
+      await FileTasks.remove(parent, { recursive: true });
     }
   }
 });
 
-Deno.test("integration: --no-banner is honoured on resume too", async () => {
+test("integration: --no-banner is honoured on resume too", async () => {
   // `resume` builds its own options object, so a flag the run path respects
   // can be silently dropped on the resume path -- parsed, accepted, ignored.
   class Gated extends Build {
@@ -189,21 +195,21 @@ async function withPlainEnv(
 ): Promise<void> {
   const saved = new Map<string, string | undefined>();
   for (const [name, value] of Object.entries(values)) {
-    saved.set(name, Deno.env.get(name));
-    if (value === undefined) Deno.env.delete(name);
-    else Deno.env.set(name, value);
+    saved.set(name, EnvTasks.get(name));
+    if (value === undefined) EnvTasks.delete(name);
+    else EnvTasks.set(name, value);
   }
   try {
     await fn();
   } finally {
     for (const [name, value] of saved) {
-      if (value === undefined) Deno.env.delete(name);
-      else Deno.env.set(name, value);
+      if (value === undefined) EnvTasks.delete(name);
+      else EnvTasks.set(name, value);
     }
   }
 }
 
-Deno.test("integration: --plain is one level above --no-banner, and the run still reports", async () => {
+test("integration: --plain is one level above --no-banner, and the run still reports", async () => {
   const { code, out } = await runCli(Quiet, ["work", "--plain"]);
   assertEquals(code, 0);
   assertEquals(out.includes(IDENTITY), false, out);
@@ -211,7 +217,7 @@ Deno.test("integration: --plain is one level above --no-banner, and the run stil
   assertEquals(out.includes("work"), true, out);
 });
 
-Deno.test("integration: ZUKE_PLAIN suppresses the banner from the environment", async () => {
+test("integration: ZUKE_PLAIN suppresses the banner from the environment", async () => {
   await withPlainEnv({ ZUKE_PLAIN: "1", ZUKE_NO_BANNER: "false" }, async () => {
     const { code, out } = await runCli(Quiet, ["work"]);
     assertEquals(code, 0);
@@ -227,7 +233,7 @@ Deno.test("integration: ZUKE_PLAIN suppresses the banner from the environment", 
   );
 });
 
-Deno.test("integration: --plain is honoured on resume too", async () => {
+test("integration: --plain is honoured on resume too", async () => {
   class Gated extends Build {
     gate = target().waitsFor((s) => s.on(externalSignal("approved")));
   }
@@ -249,7 +255,7 @@ Deno.test("integration: --plain is honoured on resume too", async () => {
   });
 });
 
-Deno.test("integration: informational commands through a pipe stay plain", async () => {
+test("integration: informational commands through a pipe stay plain", async () => {
   // The harness captures output, which is what a pipe is: no terminal, so no
   // rich form, and --version is the bare number a script reads.
   const version = await runCli(Quiet, ["--version"]);

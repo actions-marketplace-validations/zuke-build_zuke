@@ -8,10 +8,8 @@
  * @module
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../core/tests/_assert.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertStringIncludes } from "../../../tests/_assert.ts";
 import {
   consoleLines,
   formatUsage,
@@ -22,7 +20,7 @@ import {
   toMarkdown,
 } from "../src/report.ts";
 import type { Assessment } from "../src/types.ts";
-import { repoRoot } from "@zuke/core";
+import { FileTasks, ProcessTasks, repoRoot, RuntimeTasks } from "@zuke/core";
 
 /** A small assessment with one located, fingerprinted finding. */
 const ASSESSMENT: Assessment = {
@@ -41,7 +39,7 @@ const ASSESSMENT: Assessment = {
   ],
 };
 
-Deno.test("formatUsage renders only the counts the provider reported", () => {
+test("formatUsage renders only the counts the provider reported", () => {
   assertEquals(formatUsage(undefined), undefined);
   // A usage object with no counts at all is not an empty line — it is nothing.
   assertEquals(formatUsage({}), undefined);
@@ -52,7 +50,7 @@ Deno.test("formatUsage renders only the counts the provider reported", () => {
   );
 });
 
-Deno.test("reviewStartLine echoes the gate and the comment flag", () => {
+test("reviewStartLine echoes the gate and the comment flag", () => {
   assertEquals(
     reviewStartLine("sec", {
       target: "deploy",
@@ -75,7 +73,7 @@ Deno.test("reviewStartLine echoes the gate and the comment flag", () => {
   );
 });
 
-Deno.test("consoleLines prints ids and locations only where they exist", () => {
+test("consoleLines prints ids and locations only where they exist", () => {
   const lines = consoleLines("sec", ASSESSMENT);
   assertEquals(lines[0], "[sec] score 6/10 (medium) — 2 finding(s)");
   // The located, fingerprinted finding carries both suffixes …
@@ -85,7 +83,7 @@ Deno.test("consoleLines prints ids and locations only where they exist", () => {
   assertEquals(lines[3], "  one real issue");
 });
 
-Deno.test("consoleLines audits suppressed, refuted, dismissed, and fixed findings", () => {
+test("consoleLines audits suppressed, refuted, dismissed, and fixed findings", () => {
   const lines = consoleLines("sec", ASSESSMENT, undefined, {
     suppressed: 2,
     suppressedFindings: [
@@ -133,7 +131,7 @@ Deno.test("consoleLines audits suppressed, refuted, dismissed, and fixed finding
   assertStringIncludes(text, "  note: a bounded pass");
 });
 
-Deno.test("toMarkdown fills missing audit fields with an em dash", () => {
+test("toMarkdown fills missing audit fields with an em dash", () => {
   const md = toMarkdown("sec", "deploy", ASSESSMENT, undefined, {
     refuted: [{ finding: { title: "not real", severity: "low" } }],
     dismissed: [{ finding: { title: "quietly gone", severity: "low" } }],
@@ -149,7 +147,7 @@ Deno.test("toMarkdown fills missing audit fields with an em dash", () => {
   assertStringIncludes(md, "- pass skipped for budget");
 });
 
-Deno.test("a verified finding carries its verdict; a refutation relabels the summary", () => {
+test("a verified finding carries its verdict; a refutation relabels the summary", () => {
   const assessment: Assessment = {
     score: 6,
     severity: "medium",
@@ -187,7 +185,7 @@ Deno.test("a verified finding carries its verdict; a refutation relabels the sum
   assertEquals(clean.includes("written before verification"), false);
 });
 
-Deno.test("toMarkdown names the dismisser, the reason, and the rewording", () => {
+test("toMarkdown names the dismisser, the reason, and the rewording", () => {
   const md = toMarkdown("sec", "deploy", ASSESSMENT, undefined, {
     dismissed: [{
       finding: { title: "argued away", severity: "low", id: "d1" },
@@ -202,7 +200,7 @@ Deno.test("toMarkdown names the dismisser, the reason, and the rewording", () =>
   );
 });
 
-Deno.test("a newline in a finding title cannot break out of its table row", () => {
+test("a newline in a finding title cannot break out of its table row", () => {
   // The reviewer's table row is one line. A title starting with a newline used
   // to end the row and continue as top-level Markdown — a forged "## Approved"
   // heading published inside the reviewer's own comment.
@@ -216,7 +214,7 @@ Deno.test("a newline in a finding title cannot break out of its table row", () =
   assertEquals(md.includes("\n## Approved"), false);
 });
 
-Deno.test("skipMarkdown neutralises the reason like any untrusted value", () => {
+test("skipMarkdown neutralises the reason like any untrusted value", () => {
   const md = skipMarkdown("sec", "deploy", "no <!-- zuke-ai-state:x --> key");
   assertEquals(md.includes("<!--"), false);
   assertStringIncludes(
@@ -226,73 +224,76 @@ Deno.test("skipMarkdown neutralises the reason like any untrusted value", () => 
   assertEquals(skipConsoleLine("sec", "no key"), "[sec] skipped — no key");
 });
 
-Deno.test("writeStepSummary is a silent no-op without env access", async () => {
-  // The writer is best-effort: in a sandbox that denies env access it must
-  // return without throwing — and without writing — even when the variable
-  // actually points at a writable file.
-  const dir = await Deno.makeTempDir({ prefix: "zuke-report-" });
-  const summary = `${dir}/summary.md`;
-  const script = `${dir}/probe.ts`;
-  const moduleUrl = new URL("../src/report.ts", import.meta.url).href;
-  await Deno.writeTextFile(
-    script,
-    [
-      "// Copyright (c) 2026 the Zuke contributors",
-      "// SPDX-License-Identifier: MIT",
-      `import { writeStepSummary } from "${moduleUrl}";`,
-      'writeStepSummary("# never lands");',
-      'console.log("survived");',
-    ].join("\n"),
-  );
-  try {
-    const output = await new Deno.Command(Deno.execPath(), {
-      // No permissions at all: Deno.env.get throws inside the writer.
-      //
-      // The workspace config is passed because the probe script lives in a temp
-      // directory, and this module now delegates to `@zuke/core` rather than
-      // carrying its own copy of the writer — so its bare specifier needs the
-      // import map that a published consumer would get from the registry. The
-      // property under test is unchanged: no permissions, no throw, no write.
-      // The probe script sits in a temp directory, so it needs the workspace
-      // import map handed to it — this module delegates to `@zuke/core` rather
-      // than carrying its own copy of the writer, and a published consumer
-      // would get that resolution from the registry.
-      //
-      // Resolved through `repoRoot`, which walks up to the config file, rather
-      // than by counting `..` from this file: the count silently breaks if the
-      // test ever moves, and the failure would look like the behaviour under
-      // test regressing. Not a URL's `pathname` either — that is
-      // percent-encoded and puts a slash before a Windows drive letter, so a
-      // repository path with a space, or the Windows leg of the matrix, would
-      // not find the file.
-      args: [
-        "run",
-        "--quiet",
-        "--no-check",
-        "--config",
-        repoRoot("deno.json").path,
-        script,
-      ],
-      env: { GITHUB_STEP_SUMMARY: summary, NO_COLOR: "1" },
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(new TextDecoder().decode(output.stdout).trim(), "survived");
-    assertEquals(output.code, 0);
-    // The summary file was never created — the writer bailed before writing.
-    let exists = true;
+test({
+  name: "writeStepSummary is a silent no-op without env access",
+  denoOnly: "runs a script with no Deno permissions",
+  fn: async () => {
+    // The writer is best-effort: in a sandbox that denies env access it must
+    // return without throwing — and without writing — even when the variable
+    // actually points at a writable file.
+    const dir = await FileTasks.makeTempDirectory((s) =>
+      s.prefix("zuke-report-")
+    );
+    const summary = `${dir}/summary.md`;
+    const script = `${dir}/probe.ts`;
+    const moduleUrl = new URL("../src/report.ts", import.meta.url).href;
+    await FileTasks.writeText(
+      script,
+      [
+        "// Copyright (c) 2026 the Zuke contributors",
+        "// SPDX-License-Identifier: MIT",
+        `import { writeStepSummary } from "${moduleUrl}";`,
+        'writeStepSummary("# never lands");',
+        'console.log("survived");',
+      ].join("\n"),
+    );
     try {
-      await Deno.stat(summary);
-    } catch {
-      exists = false;
+      const output = await ProcessTasks.run(RuntimeTasks.execPath(), (s) =>
+        // No permissions at all: reading the environment throws inside the writer.
+        //
+        // The workspace config is passed because the probe script lives in a temp
+        // directory, and this module now delegates to `@zuke/core` rather than
+        // carrying its own copy of the writer — so its bare specifier needs the
+        // import map that a published consumer would get from the registry. The
+        // property under test is unchanged: no permissions, no throw, no write.
+        // The probe script sits in a temp directory, so it needs the workspace
+        // import map handed to it — this module delegates to `@zuke/core` rather
+        // than carrying its own copy of the writer, and a published consumer
+        // would get that resolution from the registry.
+        //
+        // Resolved through `repoRoot`, which walks up to the config file, rather
+        // than by counting `..` from this file: the count silently breaks if the
+        // test ever moves, and the failure would look like the behaviour under
+        // test regressing. Not a URL's `pathname` either — that is
+        // percent-encoded and puts a slash before a Windows drive letter, so a
+        // repository path with a space, or the Windows leg of the matrix, would
+        // not find the file.
+        s.args(
+          "run",
+          "--quiet",
+          "--no-check",
+          "--config",
+          repoRoot("deno.json").path,
+          script,
+        ).env("GITHUB_STEP_SUMMARY", summary).env("NO_COLOR", "1")
+          .stdout("piped").stderr("piped"));
+      assertEquals(new TextDecoder().decode(output.stdout).trim(), "survived");
+      assertEquals(output.code, 0);
+      // The summary file was never created — the writer bailed before writing.
+      let exists = true;
+      try {
+        await FileTasks.stat(summary);
+      } catch {
+        exists = false;
+      }
+      assertEquals(exists, false);
+    } finally {
+      await FileTasks.remove(dir, { recursive: true });
     }
-    assertEquals(exists, false);
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
+  },
 });
 
-Deno.test("an earlier-round refutation is labelled as standing, not fresh", () => {
+test("an earlier-round refutation is labelled as standing, not fresh", () => {
   const assessment: Assessment = {
     score: 0,
     severity: "none",
@@ -331,7 +332,7 @@ Deno.test("an earlier-round refutation is labelled as standing, not fresh", () =
   );
 });
 
-Deno.test("an accepted finding is listed under its own heading, apart from the argued ones", () => {
+test("an accepted finding is listed under its own heading, apart from the argued ones", () => {
   const md = toMarkdown("sec", "deploy", ASSESSMENT, undefined, {
     dismissed: [
       {
@@ -377,7 +378,7 @@ Deno.test("an accepted finding is listed under its own heading, apart from the a
   );
 });
 
-Deno.test("the Commands panel is collapsed, names the mention, and appears only when asked for", () => {
+test("the Commands panel is collapsed, names the mention, and appears only when asked for", () => {
   const md = toMarkdown("sec", "deploy", ASSESSMENT, undefined, {
     discussion: true,
     commands: { mention: "@zuke-build", onDemand: true },
@@ -412,4 +413,18 @@ Deno.test("the Commands panel is collapsed, names the mention, and appears only 
     discussion: true,
   });
   assertEquals(without.includes("<summary>Commands</summary>"), false);
+});
+
+test("toMarkdown: a decision that did not go through is shown under the heading, escaped", () => {
+  const md = toMarkdown("sec", "deploy", ASSESSMENT, undefined, {
+    decision: "did not approve: a | b",
+  });
+  assertStringIncludes(
+    md,
+    "## 🔎 sec — `deploy`\n\n⚠️ **Review decision:** did not approve: a \\| b",
+  );
+  assertEquals(
+    toMarkdown("sec", "deploy", ASSESSMENT).includes("Review decision"),
+    false,
+  );
 });

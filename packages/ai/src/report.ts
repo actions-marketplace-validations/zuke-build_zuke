@@ -36,7 +36,7 @@ export interface ReviewStart {
 /**
  * The line announcing a review is starting, echoing its key settings so a slow
  * run reads as work-in-progress rather than a hang. For example:
- * `[security review] reviewing "deploy" — openai/gpt-5.4-mini · gate score>8 · comment`.
+ * `[security review] reviewing "deploy" — openai/gpt-6-luna · gate score>8 · comment`.
  */
 export function reviewStartLine(name: string, start: ReviewStart): string {
   const bits = [`${start.provider}/${start.model}`, `gate ${start.gate}`];
@@ -134,6 +134,20 @@ export interface ReportExtras {
    * as "nothing matched".
    */
   notes?: string[];
+  /**
+   * Why the review decision `.approve()` asks for did not go as the review
+   * would have it — no approval, a withdrawn one, a request that did not
+   * land. Shown under the heading, so it is not left to the job log.
+   */
+  decision?: string;
+}
+
+/**
+ * The line a comment shows when the review decision did not go as the review
+ * would have it, `problem` saying why.
+ */
+export function decisionLine(problem: string): string {
+  return `⚠️ **Review decision:** ${cell(problem)}`;
 }
 
 /** What the Commands panel lists. */
@@ -263,7 +277,10 @@ export function toMarkdown(
   usage?: Usage,
   extras: ReportExtras = {},
 ): string {
-  return `## 🔎 ${name} — \`${target}\`\n\n` +
+  const decision = extras.decision === undefined
+    ? ""
+    : `${decisionLine(extras.decision)}\n\n`;
+  return `## 🔎 ${name} — \`${target}\`\n\n${decision}` +
     reportBody(assessment, usage, extras);
 }
 

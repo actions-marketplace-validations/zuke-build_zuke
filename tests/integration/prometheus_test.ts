@@ -9,15 +9,13 @@
  * unhealthy one.
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import { Build, parameter, target } from "../../packages/core/mod.ts";
 import { PrometheusTasks } from "../../packages/prometheus/mod.ts";
 import { canary, prometheus } from "../../packages/canary/mod.ts";
-import { FakePlatform } from "../../packages/canary/tests/_platform.ts";
-import { fakeFetch, vector } from "../../packages/prometheus/tests/_fetch.ts";
+import { FakePlatform } from "../support/canary/_platform.ts";
+import { fakeFetch, vector } from "../support/prometheus/_fetch.ts";
 import { runCli, withoutMaskDirectives, withStateDir } from "./_harness.ts";
 
 /** What the fake Prometheus answers; set per test. */
@@ -43,7 +41,7 @@ class Gate extends Build {
     });
 }
 
-Deno.test("a build gates on a metric read through PrometheusTasks", async () => {
+test("a build gates on a metric read through PrometheusTasks", async () => {
   prom = fakeFetch(() => answer());
   answer = () => vector([{}, "0.001"]);
   const passed = await runCli(Gate, ["gate", "--token", TOKEN]);
@@ -57,14 +55,17 @@ Deno.test("a build gates on a metric read through PrometheusTasks", async () => 
   assertStringIncludes(failed.out + failed.err, "error ratio 0.3 above 0.01");
 });
 
-Deno.test("a Prometheus refusal echoing the token never prints it", async () => {
+test("a Prometheus refusal echoing the token never prints it", async () => {
   prom = fakeFetch(() => answer());
   answer = () =>
-    Response.json({
-      status: "error",
-      errorType: "bad_data",
-      error: `invalid token ${TOKEN}`,
-    }, { status: 401 });
+    Response.json(
+      {
+        status: "error",
+        errorType: "bad_data",
+        error: `invalid token ${TOKEN}`,
+      },
+      { status: 401 },
+    );
   const { code, out, err } = await runCli(Gate, ["gate", "--token", TOKEN]);
   assertEquals(code, 1);
   assertStringIncludes(out + err, "HTTP 401 (bad_data)");
@@ -87,15 +88,17 @@ class Deploy extends Build {
       abort: (ctx) => platform.abort(ctx),
     })
       .steps(10)
-      .analysis(prometheus((p) =>
-        p.name("error ratio").url("https://prom.example")
-          .query('sum(rate(errors{rev="canary"}[5m])) or vector(0)')
-          .header("Authorization", `Bearer ${TOKEN}`).max(0.01).fetch(prom)
-      ))
+      .analysis(
+        prometheus((p) =>
+          p.name("error ratio").url("https://prom.example")
+            .query('sum(rate(errors{rev="canary"}[5m])) or vector(0)')
+            .header("Authorization", `Bearer ${TOKEN}`).max(0.01).fetch(prom)
+        ),
+      )
   );
 }
 
-Deno.test("canary's prometheus analysis promotes a healthy candidate", async () => {
+test("canary's prometheus analysis promotes a healthy candidate", async () => {
   platform = new FakePlatform();
   prom = fakeFetch(() => answer());
   answer = () => vector([{ rev: "canary" }, "0.001"]);
@@ -123,14 +126,16 @@ class InCluster extends Build {
       abort: (ctx) => platform.abort(ctx),
     })
       .steps(10)
-      .analysis(prometheus((p) =>
-        p.name("error ratio").url("http://prometheus.monitoring.svc:9090")
-          .query("sum(rate(errors[5m])) or vector(0)").max(0.01).fetch(prom)
-      ))
+      .analysis(
+        prometheus((p) =>
+          p.name("error ratio").url("http://prometheus.monitoring.svc:9090")
+            .query("sum(rate(errors[5m])) or vector(0)").max(0.01).fetch(prom)
+        ),
+      )
   );
 }
 
-Deno.test("canary queries an unauthenticated in-cluster http Prometheus", async () => {
+test("canary queries an unauthenticated in-cluster http Prometheus", async () => {
   platform = new FakePlatform();
   prom = fakeFetch(() => answer());
   answer = () => vector([{}, "0"]);
@@ -144,7 +149,7 @@ Deno.test("canary queries an unauthenticated in-cluster http Prometheus", async 
   });
 });
 
-Deno.test("canary's prometheus analysis rolls an unhealthy candidate back", async () => {
+test("canary's prometheus analysis rolls an unhealthy candidate back", async () => {
   platform = new FakePlatform();
   prom = fakeFetch(() => answer());
   answer = () => vector([{ rev: "canary" }, "0.3"]);

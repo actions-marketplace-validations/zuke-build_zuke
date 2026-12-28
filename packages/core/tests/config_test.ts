@@ -1,7 +1,9 @@
 // Copyright (c) 2026 the Zuke contributors
 // SPDX-License-Identifier: MIT
 
-import { assertEquals, assertThrows } from "./_assert.ts";
+import { FileTasks, RuntimeTasks } from "../mod.ts";
+import { test } from "../../../tests/_testing.ts";
+import { assertEquals, assertThrows } from "../../../tests/_assert.ts";
 import { absolutePath } from "../src/path.ts";
 import {
   CONFIG_FILE,
@@ -10,9 +12,9 @@ import {
   repoRoot,
   repoRootFrom,
 } from "../src/config.ts";
-import { withTempCwd } from "./_temp.ts";
+import { withTempCwd } from "../../../tests/_temp.ts";
 
-Deno.test("findConfigDir returns the directory holding zuke.json", () => {
+test("findConfigDir returns the directory holding zuke.json", () => {
   const dir = findConfigDir(
     "/a/b/c",
     (p) => p === `/a/b/c/${CONFIG_FILE}`,
@@ -20,16 +22,16 @@ Deno.test("findConfigDir returns the directory holding zuke.json", () => {
   assertEquals(dir, "/a/b/c");
 });
 
-Deno.test("findConfigDir walks up to an ancestor", () => {
+test("findConfigDir walks up to an ancestor", () => {
   const dir = findConfigDir("/a/b/c", (p) => p === `/a/${CONFIG_FILE}`);
   assertEquals(dir, "/a");
 });
 
-Deno.test("findConfigDir returns null when nothing is found", () => {
+test("findConfigDir returns null when nothing is found", () => {
   assertEquals(findConfigDir("/a/b", () => false), null);
 });
 
-Deno.test("repoRootFrom resolves the root and joins segments", () => {
+test("repoRootFrom resolves the root and joins segments", () => {
   const exists = (p: string) => p === `/proj/${CONFIG_FILE}`;
   assertEquals(repoRootFrom("/proj/pkg", exists, []).path, "/proj");
   assertEquals(
@@ -38,7 +40,7 @@ Deno.test("repoRootFrom resolves the root and joins segments", () => {
   );
 });
 
-Deno.test("repoRootFrom throws a helpful error when not found", () => {
+test("repoRootFrom throws a helpful error when not found", () => {
   assertThrows(
     () => repoRootFrom("/x", () => false, []),
     Error,
@@ -46,38 +48,38 @@ Deno.test("repoRootFrom throws a helpful error when not found", () => {
   );
 });
 
-Deno.test("pathExists reports existence and rethrows other errors", async () => {
-  const file = await Deno.makeTempFile();
+test("pathExists reports existence and rethrows other errors", async () => {
+  const file = await FileTasks.makeTempFile();
   try {
     assertEquals(pathExists(file), true);
     assertEquals(pathExists(`${file}-missing`), false);
-    if (Deno.build.os !== "windows") {
+    if (RuntimeTasks.os() !== "windows") {
       // Treating a file as a directory yields NotADirectory, not NotFound.
       assertThrows(() => pathExists(`${file}/child`));
     }
   } finally {
-    await Deno.remove(file);
+    await FileTasks.remove(file);
   }
 });
 
-Deno.test("repoRoot resolves from the current working directory", async () => {
-  const dir = await Deno.makeTempDir();
-  const original = Deno.cwd();
+test("repoRoot resolves from the current working directory", async () => {
+  const dir = await FileTasks.makeTempDirectory();
+  const original = RuntimeTasks.cwd();
   try {
-    await Deno.writeTextFile(`${dir}/${CONFIG_FILE}`, "{}\n");
-    Deno.chdir(dir);
+    await FileTasks.writeText(`${dir}/${CONFIG_FILE}`, "{}\n");
+    RuntimeTasks.chdir(dir);
     // Normalise the cwd the way AbsolutePath does (forward slashes), so the
     // assertion holds on Windows where Deno.cwd() uses backslashes.
-    const here = absolutePath(Deno.cwd()).path;
+    const here = absolutePath(RuntimeTasks.cwd()).path;
     assertEquals(repoRoot().path, here);
     assertEquals(repoRoot("src", "x.ts").path, `${here}/src/x.ts`);
   } finally {
-    Deno.chdir(original);
-    await Deno.remove(dir, { recursive: true });
+    RuntimeTasks.chdir(original);
+    await FileTasks.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("repoRoot throws when no config exists above the cwd", async () => {
+test("repoRoot throws when no config exists above the cwd", async () => {
   await withTempCwd(() => {
     assertThrows(() => repoRoot(), Error, "could not find zuke.json");
   });

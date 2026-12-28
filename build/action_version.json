@@ -1,6 +1,6 @@
 {
-  "ref": "zuke-build/zuke@213d5234c03e1fedc314159a77b2f680c2d6c8f5",
-  "version": "v1.0.7",
+  "ref": "zuke-build/zuke@bad66f6647ef479c775073b61251981337edbfb7",
+  "version": "v1.0.14",
   "inputs": [
     "target",
     "egress-policy",
@@ -9,7 +9,8 @@
     "fetch-depth",
     "ref",
     "deno-version",
+    "node-version",
     "actions-cache"
   ],
-  "digest": "dbcd55a76b79c51b4dfd680859189329d162bb0720c58faef0f2b1727bdec56d"
+  "digest": "031ca627a78e8927c10db107df2aa6cf6c26466ce7fa0f2fa315920c2a15c1c8"
 }

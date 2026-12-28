@@ -92,8 +92,10 @@ export async function packPackage(
       .outputDirectory(directory)
   );
   const packed: string[] = [];
-  for await (const entry of Deno.readDir(directory)) {
-    if (entry.isFile && entry.name.endsWith(".nupkg")) packed.push(entry.name);
+  for (const entry of await FileTasks.readDirectory(directory)) {
+    if (entry.isFile && entry.name.endsWith(".nupkg")) {
+      packed.push(entry.name);
+    }
   }
   const [nupkg] = packed;
   if (nupkg === undefined || packed.length > 1) {
@@ -129,7 +131,7 @@ export async function runAll(
 
 /** A fresh temporary directory, its prefix naming what it is for. */
 export function stagingDirectory(purpose: string): Promise<string> {
-  return Deno.makeTempDir({ prefix: `zuke-choco-${purpose}-` });
+  return FileTasks.makeTempDirectory((s) => s.prefix(`zuke-choco-${purpose}-`));
 }
 
 /** Remove a staging directory and everything in it. */

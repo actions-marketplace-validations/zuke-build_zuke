@@ -14,11 +14,9 @@
  * @module
  */
 
-import { type GithubContext, githubHeaders } from "./github.ts";
+import type { GithubContext } from "./github.ts";
+import { githubHeaders, githubPullUrl } from "./github_api.ts";
 import { headSha, listReviewComments } from "./github_threads.ts";
-
-/** The GitHub REST API origin. */
-const API = "https://api.github.com";
 
 /** One inline suggestion anchored to a line range on the PR's new file. */
 export interface Suggestion {
@@ -88,8 +86,7 @@ export async function postSuggestions(
   const sha = await headSha(context, doFetch);
   if (sha === undefined) return 0;
   const seen = await existingKeys(context, doFetch);
-  const url =
-    `${API}/repos/${context.owner}/${context.repo}/pulls/${context.pull}/comments`;
+  const url = `${githubPullUrl(context)}/comments`;
   let created = 0;
   for (const s of suggestions) {
     if (seen.has(s.key)) continue;

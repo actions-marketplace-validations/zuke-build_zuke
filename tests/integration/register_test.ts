@@ -7,13 +7,13 @@
  * separate reader can load, keeps secrets out, and is idempotent.
  */
 
-import {
-  assertEquals,
-  assertStringIncludes,
-} from "../../packages/core/tests/_assert.ts";
+import { test } from "../_testing.ts";
+import { assertEquals, assertStringIncludes } from "../_assert.ts";
 import {
   Build,
+  EnvTasks,
   FileSystemBuildRegistry,
+  FileTasks,
   parameter,
   target,
 } from "../../packages/core/mod.ts";
@@ -30,19 +30,21 @@ class RegBuild extends Build {
 async function withRegistryDir(
   fn: (dir: string) => Promise<void>,
 ): Promise<void> {
-  const dir = await Deno.makeTempDir({ prefix: "zuke-reg-it-" });
-  const prev = Deno.env.get("ZUKE_REGISTRY_DIR");
-  Deno.env.set("ZUKE_REGISTRY_DIR", dir);
+  const dir = await FileTasks.makeTempDirectory((s) =>
+    s.prefix("zuke-reg-it-")
+  );
+  const prev = EnvTasks.get("ZUKE_REGISTRY_DIR");
+  EnvTasks.set("ZUKE_REGISTRY_DIR", dir);
   try {
     await fn(dir);
   } finally {
-    if (prev === undefined) Deno.env.delete("ZUKE_REGISTRY_DIR");
-    else Deno.env.set("ZUKE_REGISTRY_DIR", prev);
-    await Deno.remove(dir, { recursive: true });
+    if (prev === undefined) EnvTasks.delete("ZUKE_REGISTRY_DIR");
+    else EnvTasks.set("ZUKE_REGISTRY_DIR", prev);
+    await FileTasks.remove(dir, { recursive: true });
   }
 }
 
-Deno.test("zuke register writes a descriptor a reader can load", async () => {
+test("zuke register writes a descriptor a reader can load", async () => {
   await withRegistryDir(async (dir) => {
     const first = await runCli(RegBuild, ["register"]);
     assertEquals(first.code, 0);
@@ -73,14 +75,14 @@ Deno.test("zuke register writes a descriptor a reader can load", async () => {
   });
 });
 
-Deno.test("zuke register recovers from a mutex marker a killed register left behind", async () => {
+test("zuke register recovers from a mutex marker a killed register left behind", async () => {
   await withRegistryDir(async (dir) => {
     // A previous `zuke register` was killed mid-write: its lock marker is still
     // there, stamped long enough ago to be past the mutex TTL. Every later
     // register used to wedge and fail until a human deleted the file; the shared
     // mutex reclaims it instead.
     const marker = `${dir}/RegBuild.json.lock`;
-    await Deno.writeTextFile(marker, String(Date.now() - 600_000));
+    await FileTasks.writeText(marker, String(Date.now() - 600_000));
 
     const res = await runCli(RegBuild, ["register"]);
     assertEquals(res.code, 0, res.err);
@@ -95,14 +97,14 @@ Deno.test("zuke register recovers from a mutex marker a killed register left beh
 /** Whether `path` exists, for asserting a marker was cleaned up. */
 async function exists(path: string): Promise<boolean> {
   try {
-    await Deno.lstat(path);
+    await FileTasks.lstat(path);
     return true;
   } catch {
     return false;
   }
 }
 
-Deno.test("zuke register --json prints the written descriptor", async () => {
+test("zuke register --json prints the written descriptor", async () => {
   await withRegistryDir(async () => {
     const res = await runCli(RegBuild, ["register", "--json"]);
     assertEquals(res.code, 0);

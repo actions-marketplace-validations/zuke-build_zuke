@@ -36,6 +36,13 @@ export interface ReservedCommand {
   readonly detail?: string;
 }
 
+/**
+ * The `--mask-output` run flag: mask secrets in what target bodies print. One
+ * name for the flag's spec entry, its parser and `zuke mcp --registry`, which
+ * passes it to every build it spawns and refuses one that does not list it.
+ */
+export const MASK_OUTPUT_FLAG = "--mask-output";
+
 /** The `graph` command: render the dependency graph. */
 export const GRAPH_COMMAND = "graph";
 
@@ -66,7 +73,7 @@ export const REGISTER_COMMAND = "register";
 /** The `doc` command: print a package's API docs, isolated from the repo. */
 export const DOC_COMMAND = "doc";
 
-/** The `outdated` command: report JSR packages the lock resolves behind. */
+/** The `outdated` command: report packages the lock resolves behind. */
 export const OUTDATED_COMMAND = "outdated";
 
 /** Every reserved command, in help and completion order. */
@@ -158,10 +165,11 @@ export const RESERVED_COMMANDS: readonly ReservedCommand[] = [
   },
   {
     name: OUTDATED_COMMAND,
-    description: "Report JSR packages the lock resolves behind their latest",
+    description:
+      "Report the packages the lock resolves behind their latest (deno.lock or package-lock.json)",
     usage: ["outdated [--update [<package>...]] [--exit-code]"],
     detail:
-      "Compares what the lock resolves against each package's latest release, and with --update moves them up.\n\nIt needs the network, which is why it is a command rather than a line in --list: those stay offline and instant. It exists because a build whose specifiers are written inline, such as jsr:@zuke/git@^1, gets no signal from deno outdated at all — that reads manifests, and an inline specifier is in no manifest.",
+      "Compares what the lock resolves against each package's latest release, and with --update moves them up. On Deno it reads deno.lock and asks JSR; on Node it reads package-lock.json for the dependencies package.json declares and asks the npm registry, and --update and --min-dep-age do not apply (zuke relock re-resolves package-lock.json).\n\nIt needs the network, which is why it is a command rather than a line in --list: those stay offline and instant. It exists because a build whose specifiers are written inline, such as jsr:@zuke/git@^1, gets no signal from deno outdated at all — that reads manifests, and an inline specifier is in no manifest.",
   },
 ];
 
@@ -257,6 +265,13 @@ export const BUILTIN_FLAGS: readonly BuiltinFlag[] = [
     description: "Plain output: no banner or colour (also ZUKE_PLAIN)",
     detail:
       "Plain output: no opening banner and no colour, and informational commands (--version, --help, --list, graph) print exactly what they print into a pipe, so --version is a bare number. A run keeps its target rules and summary table. ZUKE_PLAIN=1 does the same from the environment. It implies --no-banner. Decoration is already dropped on CI and when stdout is not a terminal.",
+  },
+  {
+    name: MASK_OUTPUT_FLAG,
+    section: "output",
+    description: "Mask secrets in what target bodies print, too",
+    detail:
+      "Mask every secret parameter's value, and every value registered as secret while the run goes on, in what the target bodies print — their commands' output and their console — not only in Zuke's own lines, which are always masked. The value of every environment variable whose name marks it as a credential (GITHUB_TOKEN, DB_PASSWORD) is masked there too. Output is passed on a whole line at a time. zuke mcp --registry passes it to every build it spawns.",
   },
   {
     name: "--no-remote-cache",
@@ -380,7 +395,7 @@ export const BUILTIN_FLAGS: readonly BuiltinFlag[] = [
       "With outdated --update, another module graph sharing the lock",
     command: "outdated",
     detail:
-      "Re-resolve this file's module graph too, alongside the build's own; repeat it for each. A lock that also serves other entrypoints (a workspace member's own zuke.ts, say) is only fully rewritten when every graph is re-resolved, so name them all. Without it, an update that would leave another graph's records short is refused and the lock restored.",
+      "Re-resolve this file's module graph too, alongside the build's own; repeat it for each. A lock that also serves other entrypoints (a workspace member's own build file, say) is only fully rewritten when every graph is re-resolved, so name them all. Without it, an update that would leave another graph's records short is refused and the lock restored.",
   },
   {
     name: "--exit-code",
